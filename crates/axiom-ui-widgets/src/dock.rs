@@ -149,7 +149,10 @@ impl DockController {
     /// Begin dragging a pane, saving a snapshot for cancel/restore.
     pub fn begin_drag(&mut self, pane_id: &str) -> Result<(), UiError> {
         if !self.workspace.contains_pane(pane_id) {
-            return Err(UiError::code("unknown_pane", format!("unknown pane '{pane_id}'")));
+            return Err(UiError::code(
+                "unknown_pane",
+                format!("unknown pane '{pane_id}'"),
+            ));
         }
         self.drag_backup = Some(self.workspace.clone());
         self.drag_preview = None;
@@ -205,7 +208,10 @@ impl DockController {
         }
         let mut draft = self.workspace.clone();
         if !remove_pane_from_workspace(&mut draft, pane_id) {
-            return Err(UiError::code("unknown_pane", format!("unknown pane '{pane_id}'")));
+            return Err(UiError::code(
+                "unknown_pane",
+                format!("unknown pane '{pane_id}'"),
+            ));
         }
         if !insert_pane_into_workspace(&mut draft, pane_id, target_pane, zone) {
             return Err(UiError::code(
@@ -235,7 +241,10 @@ impl DockController {
         }
         let mut draft = self.workspace.clone();
         if !remove_pane_from_workspace(&mut draft, pane_id) {
-            return Err(UiError::code("unknown_pane", format!("unknown pane '{pane_id}'")));
+            return Err(UiError::code(
+                "unknown_pane",
+                format!("unknown pane '{pane_id}'"),
+            ));
         }
         draft.windows.push(FloatingPane {
             surface_id,
@@ -267,17 +276,26 @@ impl DockController {
 impl DockWorkspace {
     pub fn validate(&self) -> Result<(), UiError> {
         if self.v != 1 {
-            return Err(UiError::code("unsupported_version", format!("dock v={} != 1", self.v)));
+            return Err(UiError::code(
+                "unsupported_version",
+                format!("dock v={} != 1", self.v),
+            ));
         }
         let mut seen = IndexSet::new();
         validate_node(&self.main, &mut seen, 0)?;
         let mut surfaces = IndexSet::new();
         for w in &self.windows {
             if !surfaces.insert(w.surface_id) {
-                return Err(UiError::code("duplicate_surface", "duplicate floating surface_id"));
+                return Err(UiError::code(
+                    "duplicate_surface",
+                    "duplicate floating surface_id",
+                ));
             }
             if !w.bounds.is_positive() {
-                return Err(UiError::code("invalid_bounds", "floating bounds must be positive"));
+                return Err(UiError::code(
+                    "invalid_bounds",
+                    "floating bounds must be positive",
+                ));
             }
             validate_node(&w.root, &mut seen, 0)?;
         }
@@ -303,9 +321,16 @@ impl DockWorkspace {
     }
 }
 
-fn validate_node(node: &DockNode, seen: &mut IndexSet<String>, depth: usize) -> Result<(), UiError> {
+fn validate_node(
+    node: &DockNode,
+    seen: &mut IndexSet<String>,
+    depth: usize,
+) -> Result<(), UiError> {
     if depth > 32 {
-        return Err(UiError::code("dock_depth", "dock tree exceeded depth limit"));
+        return Err(UiError::code(
+            "dock_depth",
+            "dock tree exceeded depth limit",
+        ));
     }
     match node {
         DockNode::Split {
@@ -315,14 +340,20 @@ fn validate_node(node: &DockNode, seen: &mut IndexSet<String>, depth: usize) -> 
             ..
         } => {
             if !ratio.is_finite() || *ratio <= 0.0 || *ratio >= 1.0 {
-                return Err(UiError::code("invalid_ratio", format!("bad split ratio {ratio}")));
+                return Err(UiError::code(
+                    "invalid_ratio",
+                    format!("bad split ratio {ratio}"),
+                ));
             }
             validate_node(first, seen, depth + 1)?;
             validate_node(second, seen, depth + 1)?;
         }
         DockNode::TabGroup { selected, panes } => {
             if panes.is_empty() {
-                return Err(UiError::code("empty_tab_group", "tab group cannot be empty"));
+                return Err(UiError::code(
+                    "empty_tab_group",
+                    "tab group cannot be empty",
+                ));
             }
             if *selected >= panes.len() {
                 return Err(UiError::code("invalid_tab", "selected tab out of range"));

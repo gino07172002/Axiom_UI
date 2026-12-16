@@ -43,7 +43,10 @@ impl Constraints {
     }
 
     pub fn clamp(self, w: f32, h: f32) -> (f32, f32) {
-        (w.clamp(self.min_w, self.max_w), h.clamp(self.min_h, self.max_h))
+        (
+            w.clamp(self.min_w, self.max_w),
+            h.clamp(self.min_h, self.max_h),
+        )
     }
 }
 
@@ -151,7 +154,13 @@ impl Default for LayoutStyle {
 
 /// Optional text intrinsic measurement hook so Layout uses identical font metrics to Rendering (`REND-07`).
 pub trait TextMeasurer: Send + Sync {
-    fn measure_text(&self, text: &str, font_family: &str, font_size: f32, max_width: Option<f32>) -> (f32, f32);
+    fn measure_text(
+        &self,
+        text: &str,
+        font_family: &str,
+        font_size: f32,
+        max_width: Option<f32>,
+    ) -> (f32, f32);
 }
 
 /// Deterministic heuristic fallback text measurer when no native font is injected.
@@ -159,7 +168,13 @@ pub trait TextMeasurer: Send + Sync {
 pub struct HeuristicTextMeasurer;
 
 impl TextMeasurer for HeuristicTextMeasurer {
-    fn measure_text(&self, text: &str, _font_family: &str, font_size: f32, max_width: Option<f32>) -> (f32, f32) {
+    fn measure_text(
+        &self,
+        text: &str,
+        _font_family: &str,
+        font_size: f32,
+        max_width: Option<f32>,
+    ) -> (f32, f32) {
         let mut line_w = 0.0f32;
         let mut max_line_w = 0.0f32;
         let mut lines = 1usize;
@@ -231,12 +246,7 @@ pub trait CustomLayoutAlgorithm: Send + Sync {
         child_sizes: &[(f32, f32)],
     ) -> (f32, f32);
 
-    fn arrange(
-        &self,
-        node: &LayoutNode,
-        rect: Rect,
-        child_sizes: &[(f32, f32)],
-    ) -> Vec<Rect>;
+    fn arrange(&self, node: &LayoutNode, rect: Rect, child_sizes: &[(f32, f32)]) -> Vec<Rect>;
 }
 
 /// Registry holding pluggable layout algorithms without modifying parser/core (`LAY-02`).
@@ -250,11 +260,7 @@ impl LayoutRegistry {
         Self::default()
     }
 
-    pub fn register(
-        &mut self,
-        name: impl Into<String>,
-        algo: Arc<dyn CustomLayoutAlgorithm>,
-    ) {
+    pub fn register(&mut self, name: impl Into<String>, algo: Arc<dyn CustomLayoutAlgorithm>) {
         self.custom.insert(name.into(), algo);
     }
 
@@ -279,7 +285,13 @@ pub fn compute_layout(
     validate_constraint_cycles(root)?;
     let mut out = LayoutOutput::default();
     let root_constraints = Constraints::tight(viewport.w, viewport.h);
-    measure_node(root, root_constraints, registry, measurer, &mut out.measured)?;
+    measure_node(
+        root,
+        root_constraints,
+        registry,
+        measurer,
+        &mut out.measured,
+    )?;
     arrange_node(root, viewport, registry, &out.measured, &mut out.rects)?;
     Ok(out)
 }
@@ -395,7 +407,13 @@ fn measure_node(
     let child_constraints = Constraints::loose(inner_max_w, inner_max_h);
     let mut child_sizes = Vec::with_capacity(node.children.len());
     for c in &node.children {
-        child_sizes.push(measure_node(c, child_constraints, registry, measurer, measured)?);
+        child_sizes.push(measure_node(
+            c,
+            child_constraints,
+            registry,
+            measurer,
+            measured,
+        )?);
     }
 
     let (content_w, content_h) = if let Some(custom) = registry.get(&s.algorithm) {
@@ -515,8 +533,13 @@ fn arrange_node(
             for (c, &(mw, mh)) in node.children.iter().zip(&child_sizes) {
                 let cw = resolve_dim(c.style.width, inner.w, c.style.min_width, c.style.max_width)
                     .unwrap_or(if c.style.flex_grow > 0.0 { inner.w } else { mw });
-                let ch = resolve_dim(c.style.height, inner.h, c.style.min_height, c.style.max_height)
-                    .unwrap_or(if c.style.flex_grow > 0.0 { inner.h } else { mh });
+                let ch = resolve_dim(
+                    c.style.height,
+                    inner.h,
+                    c.style.min_height,
+                    c.style.max_height,
+                )
+                .unwrap_or(if c.style.flex_grow > 0.0 { inner.h } else { mh });
                 let anchor = c.style.anchor.unwrap_or(Anchor::TopLeft);
                 let (ax, ay) = match anchor {
                     Anchor::TopLeft => (inner.x, inner.y),
@@ -570,11 +593,25 @@ fn arrange_flex(
     for &i in &vis_indices {
         let c = &node.children[i];
         let m = if is_row {
-            resolve_dim(c.style.width, inner.w, c.style.min_width, c.style.max_width)
-                .unwrap_or(if c.style.flex_grow > 0.0 { 0.0 } else { child_sizes[i].0 })
+            resolve_dim(c.style.width, inner.w, c.style.min_width, c.style.max_width).unwrap_or(
+                if c.style.flex_grow > 0.0 {
+                    0.0
+                } else {
+                    child_sizes[i].0
+                },
+            )
         } else {
-            resolve_dim(c.style.height, inner.h, c.style.min_height, c.style.max_height)
-                .unwrap_or(if c.style.flex_grow > 0.0 { 0.0 } else { child_sizes[i].1 })
+            resolve_dim(
+                c.style.height,
+                inner.h,
+                c.style.min_height,
+                c.style.max_height,
+            )
+            .unwrap_or(if c.style.flex_grow > 0.0 {
+                0.0
+            } else {
+                child_sizes[i].1
+            })
         };
         base_main.push(m);
         total_fixed += m;
@@ -621,7 +658,12 @@ fn arrange_flex(
         let c = &node.children[i];
         let main_sz = main_sizes[k];
         let cross_explicit = if is_row {
-            resolve_dim(c.style.height, inner.h, c.style.min_height, c.style.max_height)
+            resolve_dim(
+                c.style.height,
+                inner.h,
+                c.style.min_height,
+                c.style.max_height,
+            )
         } else {
             resolve_dim(c.style.width, inner.w, c.style.min_width, c.style.max_width)
         };

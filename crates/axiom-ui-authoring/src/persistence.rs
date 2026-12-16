@@ -19,7 +19,10 @@ pub struct PersistedEnvelope {
     pub journal: Vec<JournalEvent>,
 }
 
-fn compute_payload_sha256(doc: &AuthorDocument, journal: &[JournalEvent]) -> Result<String, UiError> {
+fn compute_payload_sha256(
+    doc: &AuthorDocument,
+    journal: &[JournalEvent],
+) -> Result<String, UiError> {
     let bytes = serde_json::to_vec(&(doc, journal))
         .map_err(|e| UiError::code("serialize_error", format!("failed to serialize: {e}")))?;
     let mut hasher = Sha256::new();
@@ -33,9 +36,9 @@ fn compute_payload_sha256(doc: &AuthorDocument, journal: &[JournalEvent]) -> Res
 /// Writes to a sibling temporary file, fsyncs, and replaces the target path.
 /// If any I/O error occurs, the previous on-disk file and in-memory revision remain intact.
 pub fn save_store_atomic(store: &DocumentStore, path: &Path) -> Result<(), UiError> {
-    let parent = path.parent().ok_or_else(|| {
-        UiError::code("io_error", "persistence path has no parent directory")
-    })?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| UiError::code("io_error", "persistence path has no parent directory"))?;
     if !parent.exists() {
         return Err(UiError::code(
             "io_error",
@@ -93,7 +96,10 @@ pub fn save_store_atomic(store: &DocumentStore, path: &Path) -> Result<(), UiErr
         if let Err(e) = fs::rename(&tmp_path, path) {
             let _ = fs::rename(&bak_path, path);
             let _ = fs::remove_file(&tmp_path);
-            return Err(UiError::code("io_error", format!("failed atomic replace: {e}")));
+            return Err(UiError::code(
+                "io_error",
+                format!("failed atomic replace: {e}"),
+            ));
         }
         let _ = fs::remove_file(&bak_path);
     } else {
@@ -108,8 +114,12 @@ pub fn save_store_atomic(store: &DocumentStore, path: &Path) -> Result<(), UiErr
 
 /// Load a persisted document, verify checksum & schema version, and replay the journal to prove determinism.
 pub fn load_store_verified(path: &Path, catalog: Catalog) -> Result<DocumentStore, UiError> {
-    let bytes = fs::read(path)
-        .map_err(|e| UiError::code("io_error", format!("failed to read '{}': {e}", path.display())))?;
+    let bytes = fs::read(path).map_err(|e| {
+        UiError::code(
+            "io_error",
+            format!("failed to read '{}': {e}", path.display()),
+        )
+    })?;
     let env: PersistedEnvelope = serde_json::from_slice(&bytes)
         .map_err(|e| UiError::code("corrupt_file", format!("invalid persisted JSON: {e}")))?;
 

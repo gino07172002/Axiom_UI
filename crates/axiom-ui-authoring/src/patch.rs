@@ -89,11 +89,7 @@ pub struct PatchTransaction {
 }
 
 impl PatchTransaction {
-    pub fn document(
-        document_id: impl Into<String>,
-        expected_rev: u64,
-        ops: Vec<PatchOp>,
-    ) -> Self {
+    pub fn document(document_id: impl Into<String>, expected_rev: u64, ops: Vec<PatchOp>) -> Self {
         Self {
             scope: EditScope::DocumentNode,
             document_id: document_id.into(),
@@ -456,17 +452,26 @@ fn apply_op(doc: &mut AuthorDocument, op: &PatchOp, catalog: &Catalog) -> Result
             if idx > parent.children.len() {
                 return Err(UiError::code(
                     "invalid_index",
-                    format!("insert index {idx} out of bounds (len={})", parent.children.len()),
+                    format!(
+                        "insert index {idx} out of bounds (len={})",
+                        parent.children.len()
+                    ),
                 ));
             }
             parent.children.insert(idx, node.clone());
         }
         PatchOp::RemoveNode { id } => {
             if doc.root.id.as_deref() == Some(id.as_str()) {
-                return Err(UiError::code("cannot_remove_root", "cannot remove root node"));
+                return Err(UiError::code(
+                    "cannot_remove_root",
+                    "cannot remove root node",
+                ));
             }
             if take_node_by_id(&mut doc.root, id).is_none() {
-                return Err(UiError::code("unknown_id", format!("unknown node ID '#{id}'")));
+                return Err(UiError::code(
+                    "unknown_id",
+                    format!("unknown node ID '#{id}'"),
+                ));
             }
         }
         PatchOp::MoveNode {
@@ -494,15 +499,17 @@ fn apply_op(doc: &mut AuthorDocument, op: &PatchOp, catalog: &Catalog) -> Result
                     format!("unknown destination parent ID '#{new_parent_id}'"),
                 ));
             }
-            let extracted = take_node_by_id(&mut doc.root, id).ok_or_else(|| {
-                UiError::code("unknown_id", format!("unknown node ID '#{id}'"))
-            })?;
+            let extracted = take_node_by_id(&mut doc.root, id)
+                .ok_or_else(|| UiError::code("unknown_id", format!("unknown node ID '#{id}'")))?;
             let dst = doc.root.find_by_id_mut(new_parent_id).unwrap();
             let idx = index.unwrap_or(dst.children.len());
             if idx > dst.children.len() {
                 return Err(UiError::code(
                     "invalid_index",
-                    format!("move index {idx} out of bounds (len={})", dst.children.len()),
+                    format!(
+                        "move index {idx} out of bounds (len={})",
+                        dst.children.len()
+                    ),
                 ));
             }
             dst.children.insert(idx, extracted);
@@ -562,7 +569,12 @@ pub fn parse_patch_aul(
     let owned: Vec<(u32, String)> = src
         .split('\n')
         .enumerate()
-        .map(|(i, l)| ((i + 1) as u32, l.strip_suffix('\r').unwrap_or(l).to_string()))
+        .map(|(i, l)| {
+            (
+                (i + 1) as u32,
+                l.strip_suffix('\r').unwrap_or(l).to_string(),
+            )
+        })
         .filter(|(_, l)| !l.trim().is_empty() && !l.trim().starts_with("//"))
         .collect();
     if owned.is_empty() {
@@ -587,10 +599,10 @@ pub fn parse_patch_aul(
     let mut expected_rev: Option<u64> = None;
     for tok in &hdr_tokens {
         if let Some(r) = tok.strip_prefix("rev=") {
-            expected_rev = Some(
-                r.parse::<u64>()
-                    .map_err(|_| UiError::with_span("syntax_error", "invalid rev number", hdr_span))?,
-            );
+            expected_rev =
+                Some(r.parse::<u64>().map_err(|_| {
+                    UiError::with_span("syntax_error", "invalid rev number", hdr_span)
+                })?);
         } else {
             scope = match tok.as_str() {
                 "document" => EditScope::DocumentNode,

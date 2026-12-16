@@ -107,3 +107,28 @@ Toolchain: `rustc 1.99.1` / `cargo 1.99.1` (Windows GNU / MinGW64, caches pinned
   - `cargo clippy --workspace --all-targets --offline -- -D warnings` -> **PASS** (0 warnings).
   - `CONFORMANCE.csv`: `LAY-02`, `REND-08`, `REND-09`, `ANIM-01`, `VIS-01`, `VIS-02`, `VIS-03` -> **Native-pass** (**42/48 total IDs**, **33/36 P0 IDs passing**).
 - **Open items entering M6:** Implement incremental dirty graph + full-recompute oracle (`PERF-01`), release-mode 600-frame native CPU/GPU benchmark suite (`PERF-02`), bounded read-only AI inspection API (`AI-01`), tokenizer benchmark report (`AI-02`), and 2 unseen extension widgets without core grammar/IR edits (`INT-02`).
+
+
+### M6 — Incremental Invalidation, Release Performance Stress, AI Inspection/Tokenization & Unseen Extension Convergence (2026-12-16)
+- **Implemented:**
+  - `axiom-ui-core::incremental`: `IncrementalScene`, `RetainedNode`, `IncrementalCounters`, and full-recompute oracle (`PERF-01`) proving dirty recompute matches full recompute while fixed-size leaf paint updates cause **0** unrelated sibling relayouts.
+  - `axiom-ui-authoring::inspect`: Strictly read-only `AiInspector` (`tree`, `find`, `inspect`, `style`, `why`, `diff`) with bounded depth/limit, stable IDs, explicit scope & revision, and zero hidden mutation (`AI-01`).
+  - `axiom-ui-widgets::examples::m6_benchmarks`: Release-mode benchmark suite (`PERF-02`, `AI-02`) generating `docs/evidence/m6/perf_release_report.json` and `docs/evidence/m6/token_report.json`.
+  - `axiom-ui-widgets::tests::m6_conformance`: `PERF-01`, `AI-01`, `AI-02`, and `INT-02` implementing two brand-new unseen controls (`CurveEditor` cubic Bezier handle editor + `RadialColorPicker` polar HSV wheel) purely via `Catalog` + `ComposableProgram` DSL with **zero** core grammar, IR, or renderer modifications, rendered on hardware `wgpu 24`.
+- **Reproducible tests & verification:**
+  - `cargo test -p axiom-ui-widgets --test m6_conformance --offline -- --nocapture`: 4/4 test groups PASS (`2.21s`, debug).
+  - `cargo run --release -p axiom-ui-widgets --example m6_benchmarks --offline`: PASS on real hardware GPU.
+- **Measured release performance (`release` profile, `rustc 1.99.1`, `NVIDIA GeForce MX150` Vulkan, 600 frames):**
+  - Studio Editor `1920×1080` GPU encode+submit: `median = 3.001 ms`, `p95 = 4.230 ms`, `p99 = 4.984 ms`, `draw_calls = 46`, `triangles = 2,716`, `offscreen_bytes = 0`.
+  - `10,000` mounted nodes @ 120 Hz telemetry updates: `median = 0.059 ms`, `p95 = 0.078 ms`, `p99 = 0.098 ms`, `total_layout_recomputes = 0`.
+  - `1,000` concurrent animations: `median = 0.004 ms`, `p95 = 0.024 ms`, `p99 = 0.039 ms`.
+  - `100,000`-row virtual list scroll: `max_mounted_rows = 27`, `median = 0.001 ms`, `p95 = 0.002 ms`, `p99 = 0.004 ms`.
+- **Token benchmark (`deterministic_cl100k_style_local_v1` over identical compiled IR):**
+  - `editor`: AUL `437` tokens (`1,803 B`) vs compact JSON IR `5,762` tokens (`10,596 B`) (`-92.4%`).
+  - `dashboard`: AUL `374` tokens (`1,618 B`) vs compact JSON IR `5,099` tokens (`9,330 B`) (`-92.7%`).
+  - `game`: AUL `329` tokens (`1,227 B`) vs compact JSON IR `3,617` tokens (`6,609 B`) (`-90.9%`).
+  - Local patch scaling: constant `13` tokens (`O(1)`) across `10` / `100` / `1,000` / `10,000` nodes (while full AUL grows `106` -> `109,006` tokens).
+- **Actual GPU screenshot evidence (visually inspected):**
+  - `docs/evidence/m6/m6_unseen_extensions_gpu.png` — `CurveEditor` + `RadialColorPicker` rendered cleanly on `wgpu 24`.
+- **Conformance progressed:** `PERF-01`, `PERF-02`, `AI-01`, `INT-02` -> `Native-pass`; `AI-02` -> `Partial-native` (honestly noting external live LLM API task trials require API keys/external runs).
+- **Open items entering M7:** Implement `axiom-ui-axiom-adapter` (`INT-01`: `ui.document` v1/v2 lowering, `RuntimeCommand` bus, `observe.ui_layout`, `egui` coexistence/fallback contract, real `D:\rust_learn\content\*` verification, GPU render screenshot, and `docs/MIGRATION-GUIDE.md`); GPU hardware timestamp query readback in render passes and external live LLM API `AI-02` benchmark remain explicitly tracked future gates.

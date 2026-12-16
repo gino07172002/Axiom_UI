@@ -7,6 +7,7 @@ pub mod catalog;
 pub mod display_list;
 pub mod expr;
 pub mod hit;
+pub mod incremental;
 pub mod ir;
 pub mod layout;
 pub mod runtime;
@@ -24,6 +25,7 @@ pub use display_list::{
 };
 pub use expr::{eval_expr, parse_expr, ExprAst, ExprEnv, ExprVal};
 pub use hit::{hit_test, HitNode};
+pub use incremental::{IncrementalCounters, IncrementalScene, RetainedNode};
 pub use ir::{
     AuthorDocument, AxisMapping, BehaviorCmd, BehaviorDef, BehaviorUse, CompiledTemplate,
     ComponentDef, ComponentParam, Easing, InteractionState, IrNode, ParamType, PropValue,
@@ -41,7 +43,9 @@ pub use runtime::{
     HostWriteCommand, InstanceId, InstanceSpec, InstanceTree, LifecycleEvent, LiveInstance,
     PropResolution, ProvenanceStep, ReactiveGraph, RecognizerState, UiEvent,
 };
-pub use skin::{parse_skins_json, validate_skin, ControlSnapshot, SkinEventLog, SkinnedControlPair};
+pub use skin::{
+    parse_skins_json, validate_skin, ControlSnapshot, SkinEventLog, SkinnedControlPair,
+};
 pub use types::{
     linear_to_srgb, point_in_polygon, srgb_to_linear, ActionRef, Affine2D, Color, ColorProfile,
     Diagnostic, DirtyFlags, FillRule, GradientStop, Insets, Length, LinearGradient, Rect, Severity,

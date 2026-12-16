@@ -188,7 +188,13 @@ pub fn build_responsive_dashboard(
     content.children = vec![hdr, kpi_grid, chart_grid, table];
     root.children.push(content);
 
-    let lo = compute_layout(&root, Rect::new(0.0, 0.0, logical_w, logical_h), &reg, measurer).unwrap();
+    let lo = compute_layout(
+        &root,
+        Rect::new(0.0, 0.0, logical_w, logical_h),
+        &reg,
+        measurer,
+    )
+    .unwrap();
 
     // Verify ZERO horizontal overflow on every laid-out box (`VIS-02`)
     let mut overflow = false;
@@ -303,7 +309,10 @@ pub fn build_responsive_dashboard(
             dl.push(DisplayCmd::DrawGeometry {
                 shape: Shape::rounded_rect(r.x, r.y, r.w, r.h, 8.0),
                 fill: Some(PaintFill::Solid(c_card)),
-                stroke: Some(StrokeStyle { color: c_border, width: 1.0 }),
+                stroke: Some(StrokeStyle {
+                    color: c_border,
+                    width: 1.0,
+                }),
                 shadow: None,
                 antialias: true,
             });
@@ -351,7 +360,10 @@ pub fn build_responsive_dashboard(
         dl.push(DisplayCmd::DrawGeometry {
             shape: Shape::rounded_rect(r.x, r.y, r.w, r.h, 8.0),
             fill: Some(PaintFill::Solid(c_card)),
-            stroke: Some(StrokeStyle { color: c_border, width: 1.0 }),
+            stroke: Some(StrokeStyle {
+                color: c_border,
+                width: 1.0,
+            }),
             shadow: None,
             antialias: true,
         });
@@ -382,7 +394,10 @@ pub fn build_responsive_dashboard(
                 y1,
                 x2,
                 y2,
-                stroke: StrokeStyle { color: c_blue, width: 2.5 },
+                stroke: StrokeStyle {
+                    color: c_blue,
+                    width: 2.5,
+                },
             });
             dl.push(DisplayCmd::DrawGeometry {
                 shape: Shape::circle(x2, y2, 3.5),
@@ -399,7 +414,10 @@ pub fn build_responsive_dashboard(
         dl.push(DisplayCmd::DrawGeometry {
             shape: Shape::rounded_rect(r.x, r.y, r.w, r.h, 8.0),
             fill: Some(PaintFill::Solid(c_card)),
-            stroke: Some(StrokeStyle { color: c_border, width: 1.0 }),
+            stroke: Some(StrokeStyle {
+                color: c_border,
+                width: 1.0,
+            }),
             shadow: None,
             antialias: true,
         });
@@ -425,7 +443,10 @@ pub fn build_responsive_dashboard(
             r: rad,
             start_deg: -90.0,
             end_deg: split_deg,
-            stroke: StrokeStyle { color: c_blue, width: 12.0 },
+            stroke: StrokeStyle {
+                color: c_blue,
+                width: 12.0,
+            },
         });
         dl.push(DisplayCmd::DrawArc {
             cx,
@@ -433,7 +454,10 @@ pub fn build_responsive_dashboard(
             r: rad,
             start_deg: split_deg,
             end_deg: 270.0,
-            stroke: StrokeStyle { color: Color::parse("#c7d8f5").unwrap(), width: 12.0 },
+            stroke: StrokeStyle {
+                color: Color::parse("#c7d8f5").unwrap(),
+                width: 12.0,
+            },
         });
         dl.push(DisplayCmd::DrawGlyphRun {
             font_family: "sans-serif".into(),
@@ -455,7 +479,10 @@ pub fn build_responsive_dashboard(
             dl.push(DisplayCmd::DrawGeometry {
                 shape: Shape::rounded_rect(r.x, r.y, r.w, r.h, 8.0),
                 fill: Some(PaintFill::Solid(c_card)),
-                stroke: Some(StrokeStyle { color: c_border, width: 1.0 }),
+                stroke: Some(StrokeStyle {
+                    color: c_border,
+                    width: 1.0,
+                }),
                 shadow: None,
                 antialias: true,
             });
@@ -622,8 +649,14 @@ pub fn build_aaa_game_ui_display_list(
                 gradient: LinearGradient {
                     angle_deg: 45.0,
                     stops: vec![
-                        GradientStop { offset: 0.0, color: Color::parse("#8a6126").unwrap() },
-                        GradientStop { offset: 1.0, color: Color::parse("#f8dfa0").unwrap() },
+                        GradientStop {
+                            offset: 0.0,
+                            color: Color::parse("#8a6126").unwrap(),
+                        },
+                        GradientStop {
+                            offset: 1.0,
+                            color: Color::parse("#f8dfa0").unwrap(),
+                        },
                     ],
                 },
             }),
@@ -654,9 +687,18 @@ pub fn build_aaa_game_ui_display_list(
             gradient: LinearGradient {
                 angle_deg: 110.0,
                 stops: vec![
-                    GradientStop { offset: 0.0, color: Color::parse("#9b7336").unwrap() },
-                    GradientStop { offset: 0.5, color: Color::parse("#ebd391").unwrap() },
-                    GradientStop { offset: 1.0, color: Color::parse("#9c7234").unwrap() },
+                    GradientStop {
+                        offset: 0.0,
+                        color: Color::parse("#9b7336").unwrap(),
+                    },
+                    GradientStop {
+                        offset: 0.5,
+                        color: Color::parse("#ebd391").unwrap(),
+                    },
+                    GradientStop {
+                        offset: 1.0,
+                        color: Color::parse("#9c7234").unwrap(),
+                    },
                 ],
             },
         }),

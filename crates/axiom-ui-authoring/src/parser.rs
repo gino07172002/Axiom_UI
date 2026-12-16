@@ -3,8 +3,8 @@
 use axiom_ui_core::{
     catalog::{parse_duration_ms, parse_typed_literal},
     ActionRef, AuthorDocument, BehaviorCmd, BehaviorDef, BehaviorUse, Catalog, ComponentDef,
-    ComponentParam, Easing, InteractionState, IrNode, ParamType, PropValue, RepeatSpec,
-    SourceSpan, StateRule, StyleDef, TransitionRule, TypedValue, UiError, ValueType,
+    ComponentParam, Easing, InteractionState, IrNode, ParamType, PropValue, RepeatSpec, SourceSpan,
+    StateRule, StyleDef, TransitionRule, TypedValue, UiError, ValueType,
 };
 use indexmap::IndexMap;
 
@@ -55,11 +55,7 @@ pub fn tokenize_line(s: &str, span: SourceSpan) -> Result<Vec<String>, UiError> 
             ')' => {
                 paren_depth -= 1;
                 if paren_depth < 0 {
-                    return Err(UiError::with_span(
-                        "syntax_error",
-                        "unmatched ')'",
-                        span,
-                    ));
+                    return Err(UiError::with_span("syntax_error", "unmatched ')'", span));
                 }
                 cur.push(ch);
             }
@@ -70,11 +66,7 @@ pub fn tokenize_line(s: &str, span: SourceSpan) -> Result<Vec<String>, UiError> 
             ']' => {
                 bracket_depth -= 1;
                 if bracket_depth < 0 {
-                    return Err(UiError::with_span(
-                        "syntax_error",
-                        "unmatched ']'",
-                        span,
-                    ));
+                    return Err(UiError::with_span("syntax_error", "unmatched ']'", span));
                 }
                 cur.push(ch);
             }
@@ -126,7 +118,13 @@ fn preprocess_lines(src: &str) -> Result<Vec<RawLine>, UiError> {
             return Err(UiError::with_span(
                 "indentation_error",
                 "tabs are forbidden in AUL; use two spaces per indentation level",
-                SourceSpan::new(line_no, 1, leading_ws.len() as u32 + 1, byte_offset, byte_offset + leading_ws.len()),
+                SourceSpan::new(
+                    line_no,
+                    1,
+                    leading_ws.len() as u32 + 1,
+                    byte_offset,
+                    byte_offset + leading_ws.len(),
+                ),
             ));
         }
         let indent = leading_ws.len();
@@ -134,7 +132,13 @@ fn preprocess_lines(src: &str) -> Result<Vec<RawLine>, UiError> {
             return Err(UiError::with_span(
                 "indentation_error",
                 format!("indentation must be a multiple of 2 spaces (found {indent})"),
-                SourceSpan::new(line_no, 1, indent as u32 + 1, byte_offset, byte_offset + indent),
+                SourceSpan::new(
+                    line_no,
+                    1,
+                    indent as u32 + 1,
+                    byte_offset,
+                    byte_offset + indent,
+                ),
             ));
         }
         // Reject `#` as comment at line start
@@ -557,7 +561,10 @@ fn parse_component_def(item: &IndentedNode, catalog: &Catalog) -> Result<Compone
                 ));
             }
             let (ptype_str, default_val) = if let Some((t, def)) = ptype_raw.split_once('=') {
-                (t.trim(), Some(parse_generic_prop_value(def.trim(), item.span)?))
+                (
+                    t.trim(),
+                    Some(parse_generic_prop_value(def.trim(), item.span)?),
+                )
             } else {
                 (ptype_raw.trim(), None)
             };
@@ -877,8 +884,11 @@ fn parse_ir_node(item: &IndentedNode, catalog: &Catalog) -> Result<IrNode, UiErr
                 span: Some(child.span),
             });
         } else if child_tokens[0] == "transition" {
-            node.transitions
-                .push(parse_transition_tokens(&child_tokens[1..], child.span, catalog)?);
+            node.transitions.push(parse_transition_tokens(
+                &child_tokens[1..],
+                child.span,
+                catalog,
+            )?);
         } else if child_tokens[0] == "on" {
             parse_on_block(child, &mut node.handlers)?;
         } else if child_tokens[0] == "use" {
@@ -1059,8 +1069,8 @@ fn parse_transition_tokens(
             )
         })?
         .to_string();
-    let duration_ms = parse_duration_ms(&tokens[1])
-        .map_err(|e| UiError::with_span("invalid_value", e, span))?;
+    let duration_ms =
+        parse_duration_ms(&tokens[1]).map_err(|e| UiError::with_span("invalid_value", e, span))?;
     let easing = match tokens.get(2).map(String::as_str) {
         None | Some("ease-out") | Some("ease_out") => Easing::EaseOutCubic,
         Some("linear") => Easing::Linear,
@@ -1095,9 +1105,7 @@ pub fn parse_kv_prop(
             span,
         ));
     };
-    if !valid_ident(raw_key)
-        || matches!(raw_key, "__proto__" | "constructor" | "prototype")
-    {
+    if !valid_ident(raw_key) || matches!(raw_key, "__proto__" | "constructor" | "prototype") {
         return Err(UiError::with_span(
             "invalid_property",
             format!("invalid property name '{raw_key}'"),
@@ -1195,9 +1203,6 @@ pub fn valid_id(id: &str) -> bool {
 pub fn valid_binding_path(path: &str) -> bool {
     !path.is_empty()
         && path.split('.').all(|seg| {
-            !seg.is_empty()
-                && seg
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            !seg.is_empty() && seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         })
 }

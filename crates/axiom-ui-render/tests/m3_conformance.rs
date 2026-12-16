@@ -214,9 +214,9 @@ fn hit01_affine_inverse_singular_nested_clips_and_polygon_cutout() {
 
     // Transformed hit uses inverse world coordinates
     let xf = Affine2D::trs(90.0, 40.0, 2.0, 0.4);
-    let xformed = HitNode::new("root")
-        .with_matrix(xf)
-        .with_children(vec![HitNode::new("x").with_shape(Shape::rect(0.0, 0.0, 20.0, 20.0))]);
+    let xformed = HitNode::new("root").with_matrix(xf).with_children(vec![
+        HitNode::new("x").with_shape(Shape::rect(0.0, 0.0, 20.0, 20.0))
+    ]);
     assert_eq!(
         hit_test(&xformed, xf.transform_point([10.0, 10.0])).as_deref(),
         Some("x")
@@ -367,10 +367,28 @@ fn rend02_to_rend06_cpu_reference_and_native_wgpu_gpu_fixtures() {
     let (gpu_ga, _) = gpu_srgb
         .render_offscreen_readback(&gpu_ctx, &ga_srgb, &fonts, 1.0, None)
         .unwrap();
-    for (tag, img) in [("CPU sRGB groupAlpha", &cpu_ga), ("GPU sRGB groupAlpha", &gpu_ga)] {
-        expect_rgba_tol(img.pixel(15, 15), [255, 127, 127, 255], 1, &format!("{tag} single"));
-        expect_rgba_tol(img.pixel(40, 30), [255, 127, 127, 255], 1, &format!("{tag} overlap"));
-        expect_rgba_tol(img.pixel(90, 65), [255, 255, 255, 255], 1, &format!("{tag} bg"));
+    for (tag, img) in [
+        ("CPU sRGB groupAlpha", &cpu_ga),
+        ("GPU sRGB groupAlpha", &gpu_ga),
+    ] {
+        expect_rgba_tol(
+            img.pixel(15, 15),
+            [255, 127, 127, 255],
+            1,
+            &format!("{tag} single"),
+        );
+        expect_rgba_tol(
+            img.pixel(40, 30),
+            [255, 127, 127, 255],
+            1,
+            &format!("{tag} overlap"),
+        );
+        expect_rgba_tol(
+            img.pixel(90, 65),
+            [255, 255, 255, 255],
+            1,
+            &format!("{tag} bg"),
+        );
     }
 
     let ga_lin = fixture_group_alpha(ColorProfile::LinearPremultiplied);
@@ -383,9 +401,23 @@ fn rend02_to_rend06_cpu_reference_and_native_wgpu_gpu_fixtures() {
         ("CPU Linear groupAlpha", &cpu_ga_lin),
         ("GPU Linear groupAlpha", &gpu_ga_lin),
     ] {
-        expect_rgba_tol(img.pixel(15, 15), [255, 188, 188, 255], 1, &format!("{tag} single"));
-        expect_rgba_tol(img.pixel(40, 30), [255, 188, 188, 255], 1, &format!("{tag} overlap"));
-        assert_eq!(img.pixel(15, 15), img.pixel(40, 30), "{tag} overlap == single");
+        expect_rgba_tol(
+            img.pixel(15, 15),
+            [255, 188, 188, 255],
+            1,
+            &format!("{tag} single"),
+        );
+        expect_rgba_tol(
+            img.pixel(40, 30),
+            [255, 188, 188, 255],
+            1,
+            &format!("{tag} overlap"),
+        );
+        assert_eq!(
+            img.pixel(15, 15),
+            img.pixel(40, 30),
+            "{tag} overlap == single"
+        );
     }
 
     // --- REND-03: nestedClip + Group transform ---
@@ -395,9 +427,24 @@ fn rend02_to_rend06_cpu_reference_and_native_wgpu_gpu_fixtures() {
         .render_offscreen_readback(&gpu_ctx, &nc, &fonts, 1.0, None)
         .unwrap();
     for (tag, img) in [("CPU nestedClip", &cpu_nc), ("GPU nestedClip", &gpu_nc)] {
-        expect_rgba_tol(img.pixel(25, 25), [0, 128, 255, 255], 1, &format!("{tag} inside"));
-        expect_rgba_tol(img.pixel(15, 15), [255, 255, 255, 255], 1, &format!("{tag} out1"));
-        expect_rgba_tol(img.pixel(55, 55), [255, 255, 255, 255], 1, &format!("{tag} out2"));
+        expect_rgba_tol(
+            img.pixel(25, 25),
+            [0, 128, 255, 255],
+            1,
+            &format!("{tag} inside"),
+        );
+        expect_rgba_tol(
+            img.pixel(15, 15),
+            [255, 255, 255, 255],
+            1,
+            &format!("{tag} out1"),
+        );
+        expect_rgba_tol(
+            img.pixel(55, 55),
+            [255, 255, 255, 255],
+            1,
+            &format!("{tag} out2"),
+        );
     }
 
     // --- REND-04: layer alpha mask ---
@@ -407,9 +454,24 @@ fn rend02_to_rend06_cpu_reference_and_native_wgpu_gpu_fixtures() {
         .render_offscreen_readback(&gpu_ctx, &mk, &fonts, 1.0, None)
         .unwrap();
     for (tag, img) in [("CPU mask", &cpu_mk), ("GPU mask", &gpu_mk)] {
-        expect_rgba_tol(img.pixel(48, 36), [243, 187, 85, 255], 1, &format!("{tag} inside"));
-        expect_rgba_tol(img.pixel(5, 5), [23, 37, 54, 255], 1, &format!("{tag} corner"));
-        expect_rgba_tol(img.pixel(48, 5), [23, 37, 54, 255], 1, &format!("{tag} top"));
+        expect_rgba_tol(
+            img.pixel(48, 36),
+            [243, 187, 85, 255],
+            1,
+            &format!("{tag} inside"),
+        );
+        expect_rgba_tol(
+            img.pixel(5, 5),
+            [23, 37, 54, 255],
+            1,
+            &format!("{tag} corner"),
+        );
+        expect_rgba_tol(
+            img.pixel(48, 5),
+            [23, 37, 54, 255],
+            1,
+            &format!("{tag} top"),
+        );
     }
 
     // --- REND-05: multiply blend ---
@@ -419,8 +481,18 @@ fn rend02_to_rend06_cpu_reference_and_native_wgpu_gpu_fixtures() {
         .render_offscreen_readback(&gpu_ctx, &mul, &fonts, 1.0, None)
         .unwrap();
     for (tag, img) in [("CPU multiply", &cpu_mul), ("GPU multiply", &gpu_mul)] {
-        expect_rgba_tol(img.pixel(48, 36), [128, 128, 128, 255], 1, &format!("{tag} inside"));
-        expect_rgba_tol(img.pixel(5, 5), [255, 128, 128, 255], 1, &format!("{tag} outside"));
+        expect_rgba_tol(
+            img.pixel(48, 36),
+            [128, 128, 128, 255],
+            1,
+            &format!("{tag} inside"),
+        );
+        expect_rgba_tol(
+            img.pixel(5, 5),
+            [255, 128, 128, 255],
+            1,
+            &format!("{tag} outside"),
+        );
     }
 
     // --- REND-06: linear gradient ---
@@ -434,11 +506,18 @@ fn rend02_to_rend06_cpu_reference_and_native_wgpu_gpu_fixtures() {
         let mid = img.pixel(48, 36);
         let b = img.pixel(94, 70);
         assert!(a[0] < 30 && b[0] > 200, "{tag}: endpoints {a:?} .. {b:?}");
-        assert!(mid[0] > a[0] && mid[0] < b[0], "{tag}: midpoint {mid:?} not monotonic");
+        assert!(
+            mid[0] > a[0] && mid[0] < b[0],
+            "{tag}: midpoint {mid:?} not monotonic"
+        );
     }
 
     // Save composite PNG strip of all 5 native GPU fixtures + 5 native GPU skins to docs/evidence/m3/
-    let strip = stitch_horizontal(&[&gpu_ga, &gpu_nc, &gpu_mk, &gpu_mul, &gpu_grad], 8, Color::rgb(17, 22, 30));
+    let strip = stitch_horizontal(
+        &[&gpu_ga, &gpu_nc, &gpu_mk, &gpu_mul, &gpu_grad],
+        8,
+        Color::rgb(17, 22, 30),
+    );
     strip
         .save_png(&evidence_m3_dir().join("m3_render_fixtures_gpu.png"))
         .unwrap();
@@ -634,8 +713,7 @@ fn count_bright_pixels(img: &CpuImage, x0: u32, y0: u32, x1: u32, y1: u32) -> us
 }
 
 fn stitch_horizontal(imgs: &[&CpuImage], gap: u32, bg: Color) -> CpuImage {
-    let total_w: u32 =
-        imgs.iter().map(|i| i.width).sum::<u32>() + gap * (imgs.len() as u32 + 1);
+    let total_w: u32 = imgs.iter().map(|i| i.width).sum::<u32>() + gap * (imgs.len() as u32 + 1);
     let max_h: u32 = imgs.iter().map(|i| i.height).max().unwrap_or(1) + gap * 2;
     let mut out = CpuImage::new(total_w, max_h);
     fill_bg(&mut out, bg);
@@ -658,7 +736,12 @@ fn stitch_grid(imgs: &[&CpuImage], cols: usize, gap: u32, bg: Color) -> CpuImage
     for (idx, img) in imgs.iter().enumerate() {
         let r = (idx / cols) as u32;
         let c = (idx % cols) as u32;
-        blit(&mut out, img, gap + c * (cell_w + gap), gap + r * (cell_h + gap));
+        blit(
+            &mut out,
+            img,
+            gap + c * (cell_w + gap),
+            gap + r * (cell_h + gap),
+        );
     }
     out
 }

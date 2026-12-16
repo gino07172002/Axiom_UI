@@ -44,7 +44,11 @@ impl StandaloneUiApp for M3StandaloneDemo {
     }
 
     fn build_display_list(&mut self, logical_w: f32, logical_h: f32) -> DisplayList {
-        let mut dl = DisplayList::new(logical_w.max(1.0), logical_h.max(1.0), ColorProfile::LinearPremultiplied);
+        let mut dl = DisplayList::new(
+            logical_w.max(1.0),
+            logical_h.max(1.0),
+            ColorProfile::LinearPremultiplied,
+        );
         dl.push(DisplayCmd::DrawGeometry {
             shape: Shape::rect(0.0, 0.0, logical_w.max(1.0), logical_h.max(1.0)),
             fill: Some(PaintFill::Solid(Color::parse("#23252a").unwrap())),
@@ -103,7 +107,11 @@ impl StandaloneUiApp for M3StandaloneDemo {
         });
         dl.push(DisplayCmd::DrawGlyphRun {
             font_family: "sans-serif".into(),
-            text: format!("Value: {:.0}%   IME: {}", self.slider * 100.0, self.ime_text),
+            text: format!(
+                "Value: {:.0}%   IME: {}",
+                self.slider * 100.0,
+                self.ime_text
+            ),
             x: 24.0,
             y: 220.0,
             size: 13.0,

@@ -119,11 +119,9 @@ impl FloatCanvas {
                 let ub = (px[2] / a).clamp(0.0, 1.0);
                 match self.profile {
                     ColorProfile::SrgbCompatibility => (ur, ug, ub),
-                    ColorProfile::LinearPremultiplied => (
-                        linear_to_srgb(ur),
-                        linear_to_srgb(ug),
-                        linear_to_srgb(ub),
-                    ),
+                    ColorProfile::LinearPremultiplied => {
+                        (linear_to_srgb(ur), linear_to_srgb(ug), linear_to_srgb(ub))
+                    }
                 }
             } else {
                 (0.0, 0.0, 0.0)
@@ -268,7 +266,10 @@ impl<'a> CpuReferenceRenderer<'a> {
                     for f in filters {
                         match *f {
                             FilterOp::Blur { radius } if radius > 0.5 => {
-                                apply_box_blur(&mut off, (radius * self.dpi_scale).round() as usize);
+                                apply_box_blur(
+                                    &mut off,
+                                    (radius * self.dpi_scale).round() as usize,
+                                );
                             }
                             FilterOp::Brightness { factor } => {
                                 for px in &mut off.data {
@@ -331,7 +332,8 @@ impl<'a> CpuReferenceRenderer<'a> {
                         if sh.blur > 0.0 && sh.color.a > 0 {
                             let mut sh_buf =
                                 FloatCanvas::new(canvas.width, canvas.height, canvas.profile);
-                            let sh_xform = world.compose(Affine2D::translate(sh.offset_x, sh.offset_y));
+                            let sh_xform =
+                                world.compose(Affine2D::translate(sh.offset_x, sh.offset_y));
                             self.raster_shape_fill(
                                 &mut sh_buf,
                                 shape,
@@ -340,7 +342,10 @@ impl<'a> CpuReferenceRenderer<'a> {
                                 clips,
                                 *antialias,
                             );
-                            apply_box_blur(&mut sh_buf, (sh.blur * self.dpi_scale * 0.5).round().max(1.0) as usize);
+                            apply_box_blur(
+                                &mut sh_buf,
+                                (sh.blur * self.dpi_scale * 0.5).round().max(1.0) as usize,
+                            );
                             for y in 0..canvas.height {
                                 for x in 0..canvas.width {
                                     let p = sh_buf.data[(y * canvas.width + x) as usize];
@@ -366,7 +371,18 @@ impl<'a> CpuReferenceRenderer<'a> {
                     end_deg,
                     stroke,
                 } => {
-                    self.raster_arc(canvas, *cx, *cy, *r, *start_deg, *end_deg, stroke.color, stroke.width, world, clips);
+                    self.raster_arc(
+                        canvas,
+                        *cx,
+                        *cy,
+                        *r,
+                        *start_deg,
+                        *end_deg,
+                        stroke.color,
+                        stroke.width,
+                        world,
+                        clips,
+                    );
                 }
                 DisplayCmd::DrawLine {
                     x1,
@@ -375,7 +391,15 @@ impl<'a> CpuReferenceRenderer<'a> {
                     y2,
                     stroke,
                 } => {
-                    self.raster_segment(canvas, [*x1, *y1], [*x2, *y2], stroke.color, stroke.width, world, clips);
+                    self.raster_segment(
+                        canvas,
+                        [*x1, *y1],
+                        [*x2, *y2],
+                        stroke.color,
+                        stroke.width,
+                        world,
+                        clips,
+                    );
                 }
                 DisplayCmd::DrawGlyphRun {
                     font_family,
@@ -387,7 +411,18 @@ impl<'a> CpuReferenceRenderer<'a> {
                     align,
                     ..
                 } => {
-                    self.raster_text(canvas, font_family, text, *x, *y, *size, *color, *align, world, clips);
+                    self.raster_text(
+                        canvas,
+                        font_family,
+                        text,
+                        *x,
+                        *y,
+                        *size,
+                        *color,
+                        *align,
+                        world,
+                        clips,
+                    );
                 }
                 DisplayCmd::DrawImage {
                     texture,
@@ -398,9 +433,13 @@ impl<'a> CpuReferenceRenderer<'a> {
                 } => {
                     if let Some(img) = self.images.get(texture) {
                         if let Some(ns) = nine_slice {
-                            self.raster_nine_slice(canvas, img, *src_rect, *dst_rect, *tint, ns, world, clips);
+                            self.raster_nine_slice(
+                                canvas, img, *src_rect, *dst_rect, *tint, ns, world, clips,
+                            );
                         } else {
-                            self.raster_image_blit(canvas, img, *src_rect, *dst_rect, *tint, world, clips);
+                            self.raster_image_blit(
+                                canvas, img, *src_rect, *dst_rect, *tint, world, clips,
+                            );
                         }
                     }
                 }
@@ -455,8 +494,12 @@ impl<'a> CpuReferenceRenderer<'a> {
         let bounds = world.transform_rect_bounds(shape.bounds());
         let x0 = (bounds.x.floor() as i32).max(0) as u32;
         let y0 = (bounds.y.floor() as i32).max(0) as u32;
-        let x1 = (bounds.right().ceil() as i32).min(canvas.width as i32).max(0) as u32;
-        let y1 = (bounds.bottom().ceil() as i32).min(canvas.height as i32).max(0) as u32;
+        let x1 = (bounds.right().ceil() as i32)
+            .min(canvas.width as i32)
+            .max(0) as u32;
+        let y1 = (bounds.bottom().ceil() as i32)
+            .min(canvas.height as i32)
+            .max(0) as u32;
 
         for y in y0..y1 {
             for x in x0..x1 {
@@ -469,7 +512,11 @@ impl<'a> CpuReferenceRenderer<'a> {
                     shape_coverage(shape, FillRule::EvenOdd, inv, x as f32, y as f32)
                 } else {
                     let lp = inv.transform_point([px, py]);
-                    if shape.contains_point(lp[0], lp[1]) { 1.0 } else { 0.0 }
+                    if shape.contains_point(lp[0], lp[1]) {
+                        1.0
+                    } else {
+                        0.0
+                    }
                 };
                 if cov <= 0.0 {
                     continue;
@@ -480,8 +527,8 @@ impl<'a> CpuReferenceRenderer<'a> {
                         let lp = inv.transform_point([px, py]);
                         let dx = rect.w.max(1e-4);
                         let dy = rect.h.max(1e-4);
-                        let t = ((lp[0] - rect.x) * dx + (lp[1] - rect.y) * dy)
-                            / (dx * dx + dy * dy);
+                        let t =
+                            ((lp[0] - rect.x) * dx + (lp[1] - rect.y) * dy) / (dx * dx + dy * dy);
                         gradient.sample(t)
                     }
                 };
@@ -508,7 +555,15 @@ impl<'a> CpuReferenceRenderer<'a> {
             return;
         }
         for i in 0..pts.len() {
-            self.raster_segment(canvas, pts[i], pts[(i + 1) % pts.len()], color, width, world, clips);
+            self.raster_segment(
+                canvas,
+                pts[i],
+                pts[(i + 1) % pts.len()],
+                color,
+                width,
+                world,
+                clips,
+            );
         }
     }
 
@@ -656,8 +711,12 @@ impl<'a> CpuReferenceRenderer<'a> {
         let bounds = world.transform_rect_bounds(dst_rect);
         let x0 = (bounds.x.floor() as i32).max(0) as u32;
         let y0 = (bounds.y.floor() as i32).max(0) as u32;
-        let x1 = (bounds.right().ceil() as i32).min(canvas.width as i32).max(0) as u32;
-        let y1 = (bounds.bottom().ceil() as i32).min(canvas.height as i32).max(0) as u32;
+        let x1 = (bounds.right().ceil() as i32)
+            .min(canvas.width as i32)
+            .max(0) as u32;
+        let y1 = (bounds.bottom().ceil() as i32)
+            .min(canvas.height as i32)
+            .max(0) as u32;
 
         for y in y0..y1 {
             for x in x0..x1 {
@@ -672,8 +731,12 @@ impl<'a> CpuReferenceRenderer<'a> {
                 }
                 let u = ((lp[0] - dst_rect.x) / dst_rect.w.max(1e-4)).clamp(0.0, 0.9999);
                 let v = ((lp[1] - dst_rect.y) / dst_rect.h.max(1e-4)).clamp(0.0, 0.9999);
-                let sx = (src_rect.x + u * src_rect.w).floor().clamp(0.0, (img.width - 1) as f32) as u32;
-                let sy = (src_rect.y + v * src_rect.h).floor().clamp(0.0, (img.height - 1) as f32) as u32;
+                let sx = (src_rect.x + u * src_rect.w)
+                    .floor()
+                    .clamp(0.0, (img.width - 1) as f32) as u32;
+                let sy = (src_rect.y + v * src_rect.h)
+                    .floor()
+                    .clamp(0.0, (img.height - 1) as f32) as u32;
                 let p = img.pixel(sx, sy);
                 let tinted = Color::rgba(
                     ((p[0] as u16 * tint.r as u16) / 255) as u8,
@@ -702,18 +765,46 @@ impl<'a> CpuReferenceRenderer<'a> {
         let [ml, mt, mr, mb] = ns.margins.map(|m| m as f32);
         let sx = [src.x, src.x + ml, src.right() - mr, src.right()];
         let sy = [src.y, src.y + mt, src.bottom() - mb, src.bottom()];
-        let scale_x = if ml + mr > dst.w { dst.w / (ml + mr).max(1e-4) } else { 1.0 };
-        let scale_y = if mt + mb > dst.h { dst.h / (mt + mb).max(1e-4) } else { 1.0 };
-        let dx = [dst.x, dst.x + ml * scale_x, dst.right() - mr * scale_x, dst.right()];
-        let dy = [dst.y, dst.y + mt * scale_y, dst.bottom() - mb * scale_y, dst.bottom()];
+        let scale_x = if ml + mr > dst.w {
+            dst.w / (ml + mr).max(1e-4)
+        } else {
+            1.0
+        };
+        let scale_y = if mt + mb > dst.h {
+            dst.h / (mt + mb).max(1e-4)
+        } else {
+            1.0
+        };
+        let dx = [
+            dst.x,
+            dst.x + ml * scale_x,
+            dst.right() - mr * scale_x,
+            dst.right(),
+        ];
+        let dy = [
+            dst.y,
+            dst.y + mt * scale_y,
+            dst.bottom() - mb * scale_y,
+            dst.bottom(),
+        ];
 
         for row in 0..3 {
             for col in 0..3 {
                 if row == 1 && col == 1 && ns.center == NineSliceCenter::Hidden {
                     continue;
                 }
-                let sr = Rect::new(sx[col], sy[row], (sx[col + 1] - sx[col]).max(0.0), (sy[row + 1] - sy[row]).max(0.0));
-                let dr = Rect::new(dx[col], dy[row], (dx[col + 1] - dx[col]).max(0.0), (dy[row + 1] - dy[row]).max(0.0));
+                let sr = Rect::new(
+                    sx[col],
+                    sy[row],
+                    (sx[col + 1] - sx[col]).max(0.0),
+                    (sy[row + 1] - sy[row]).max(0.0),
+                );
+                let dr = Rect::new(
+                    dx[col],
+                    dy[row],
+                    (dx[col + 1] - dx[col]).max(0.0),
+                    (dy[row + 1] - dy[row]).max(0.0),
+                );
                 if sr.is_positive() && dr.is_positive() {
                     self.raster_image_blit(canvas, img, sr, dr, tint, world, clips);
                 }

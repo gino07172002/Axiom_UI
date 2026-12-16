@@ -135,7 +135,10 @@ impl InstanceTree {
             preorder: &mut Vec<InstanceId>,
         ) -> Result<(), UiError> {
             if s.id.author_id.is_empty() {
-                return Err(UiError::code("invalid_id", "instance author_id cannot be empty"));
+                return Err(UiError::code(
+                    "invalid_id",
+                    "instance author_id cannot be empty",
+                ));
             }
             if next.contains_key(&s.id) {
                 return Err(UiError::code(
@@ -226,7 +229,10 @@ impl InstanceTree {
     pub fn set_focus(&mut self, id: Option<InstanceId>) -> Result<(), UiError> {
         if let Some(ref target) = id {
             if !self.nodes.contains_key(target) {
-                return Err(UiError::code("unknown_focus", format!("unknown focus {:?}", target)));
+                return Err(UiError::code(
+                    "unknown_focus",
+                    format!("unknown focus {:?}", target),
+                ));
             }
         }
         self.focus = id;
@@ -314,10 +320,10 @@ pub fn resolve_property(prop: &str, input: &CascadeInput) -> Result<PropResoluti
     let mut trace = Vec::new();
 
     let apply_layer = |layer: String,
-                           map: &IndexMap<String, TypedValue>,
-                           value: &mut Option<TypedValue>,
-                           source: &mut String,
-                           trace: &mut Vec<ProvenanceStep>| {
+                       map: &IndexMap<String, TypedValue>,
+                       value: &mut Option<TypedValue>,
+                       source: &mut String,
+                       trace: &mut Vec<ProvenanceStep>| {
         if let Some(v) = map.get(prop) {
             *value = Some(v.clone());
             *source = layer.clone();
@@ -328,8 +334,20 @@ pub fn resolve_property(prop: &str, input: &CascadeInput) -> Result<PropResoluti
         }
     };
 
-    apply_layer("default".into(), &input.defaults, &mut value, &mut source, &mut trace);
-    apply_layer("theme".into(), &input.theme, &mut value, &mut source, &mut trace);
+    apply_layer(
+        "default".into(),
+        &input.defaults,
+        &mut value,
+        &mut source,
+        &mut trace,
+    );
+    apply_layer(
+        "theme".into(),
+        &input.theme,
+        &mut value,
+        &mut source,
+        &mut trace,
+    );
     for (idx, (name, st)) in input.styles.iter().enumerate() {
         apply_layer(
             format!("style:{idx}:{name}"),
@@ -339,8 +357,20 @@ pub fn resolve_property(prop: &str, input: &CascadeInput) -> Result<PropResoluti
             &mut trace,
         );
     }
-    apply_layer("local".into(), &input.local, &mut value, &mut source, &mut trace);
-    apply_layer("binding".into(), &input.binding, &mut value, &mut source, &mut trace);
+    apply_layer(
+        "local".into(),
+        &input.local,
+        &mut value,
+        &mut source,
+        &mut trace,
+    );
+    apply_layer(
+        "binding".into(),
+        &input.binding,
+        &mut value,
+        &mut source,
+        &mut trace,
+    );
 
     // Deterministic state precedence: Normal < Selected < Hover < Focus < Pressed < Disabled.
     // When `disabled` is true, interactive hover/focus/pressed overrides are suppressed.
@@ -373,7 +403,10 @@ pub fn resolve_property(prop: &str, input: &CascadeInput) -> Result<PropResoluti
     }
 
     let base = value.ok_or_else(|| {
-        UiError::code("unresolved_property", format!("property '{prop}' has no value/default"))
+        UiError::code(
+            "unresolved_property",
+            format!("property '{prop}' has no value/default"),
+        )
     })?;
 
     // Disabled boolean itself cannot be re-enabled by an animation overlay (`SPECIFICATION.md` §7.2)
@@ -436,7 +469,10 @@ pub fn resolve_property(prop: &str, input: &CascadeInput) -> Result<PropResoluti
                     })?;
                     let out = b_num * a_num;
                     if !out.is_finite() {
-                        return Err(UiError::code("invalid_animation", "nonfinite multiply result"));
+                        return Err(UiError::code(
+                            "invalid_animation",
+                            "nonfinite multiply result",
+                        ));
                     }
                     cur = TypedValue::Float(out);
                     source = format!("animation:multiply:{}", anim.id);
@@ -541,7 +577,10 @@ impl ReactiveGraph {
         ) -> Result<TypedValue, UiError> {
             if done.contains(k) || !graph.computed.contains_key(k) {
                 return out.get(k).cloned().ok_or_else(|| {
-                    UiError::code("unknown_dependency", format!("unknown binding dependency '{k}'"))
+                    UiError::code(
+                        "unknown_dependency",
+                        format!("unknown binding dependency '{k}'"),
+                    )
                 });
             }
             if visiting.contains(k) {

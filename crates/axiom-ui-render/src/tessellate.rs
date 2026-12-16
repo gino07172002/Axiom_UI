@@ -282,5 +282,7 @@ pub fn tessellate_arc_stroke(
             [cx + r * a.cos(), cy + r * a.sin()]
         })
         .collect();
-    tessellate_polyline_stroke(&pts, false, width, transform, color, profile, verts, indices);
+    tessellate_polyline_stroke(
+        &pts, false, width, transform, color, profile, verts, indices,
+    );
 }

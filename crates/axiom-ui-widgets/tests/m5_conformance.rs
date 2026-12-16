@@ -4,8 +4,7 @@ use axiom_ui_core::{
     compute_layout, hit_test, parse_skins_json, resolve_property, state_map, AnimComposeMode,
     AnimationEngine, CascadeInput, ClockDomain, Color, ColorProfile, DisplayCmd, DisplayList,
     DomainProjection, Easing, HitNode, LayoutNode, LayoutRegistry, NineSlice, NineSliceCenter,
-    Rect, ResourceHandle, Shape, SkinnedControlPair, TypedValue, Vec3,
-    WorldSurfacePlane,
+    Rect, ResourceHandle, Shape, SkinnedControlPair, TypedValue, Vec3, WorldSurfacePlane,
 };
 use axiom_ui_platform::UiNavEvent;
 use axiom_ui_render::{
@@ -67,9 +66,12 @@ fn lay02_domain_pan_zoom_and_custom_radial_path_layouts() {
 
     let mut rad_root = LayoutNode::new("wheel", "radial");
     for i in 0..4 {
-        rad_root.children.push(LayoutNode::leaf(format!("s{i}"), 20.0, 20.0));
+        rad_root
+            .children
+            .push(LayoutNode::leaf(format!("s{i}"), 20.0, 20.0));
     }
-    let rad_out = compute_layout(&rad_root, Rect::new(0.0, 0.0, 200.0, 200.0), &reg, &fonts).unwrap();
+    let rad_out =
+        compute_layout(&rad_root, Rect::new(0.0, 0.0, 200.0, 200.0), &reg, &fonts).unwrap();
     // Top item (index 0 @ -90deg) at center_x=100, y=100-80=20 => rect (90, 10, 20, 20)
     assert!((rad_out.rects["s0"].x - 90.0).abs() < 0.5);
     assert!((rad_out.rects["s0"].y - 10.0).abs() < 0.5);
@@ -78,9 +80,12 @@ fn lay02_domain_pan_zoom_and_custom_radial_path_layouts() {
 
     let mut path_root = LayoutNode::new("curve", "path");
     for i in 0..3 {
-        path_root.children.push(LayoutNode::leaf(format!("p{i}"), 10.0, 10.0));
+        path_root
+            .children
+            .push(LayoutNode::leaf(format!("p{i}"), 10.0, 10.0));
     }
-    let path_out = compute_layout(&path_root, Rect::new(0.0, 0.0, 240.0, 100.0), &reg, &fonts).unwrap();
+    let path_out =
+        compute_layout(&path_root, Rect::new(0.0, 0.0, 240.0, 100.0), &reg, &fonts).unwrap();
     assert!((path_out.rects["p1"].x - 95.0).abs() < 0.5);
     assert!((path_out.rects["p1"].y - 45.0).abs() < 0.5);
 }
@@ -202,12 +207,19 @@ fn anim01_retarget_reverse_spring_ordering_clocks_unmount_and_hot_reload() {
 fn rend08_and_rend09_wgsl_validation_9slice_external_surface_and_world_ray_mapping() {
     // 1. Naga WGSL validation rejects broken shader, accepts valid material (`REND-08`)
     assert!(validate_wgsl_material(DEFAULT_HOLO_MATERIAL_WGSL).is_ok());
-    assert!(validate_wgsl_material("@fragment fn bad() -> @location(0) vec4<f32> { return broken; }").is_err());
+    assert!(validate_wgsl_material(
+        "@fragment fn bad() -> @location(0) vec4<f32> { return broken; }"
+    )
+    .is_err());
 
     // 2. Glow/shadow does NOT expand hit region (`REND-08`, `ADR-006`)
-    let hit_tree = HitNode::new("root").with_children(vec![HitNode::new("glow_btn")
-        .with_shape(Shape::rect(50.0, 50.0, 100.0, 40.0))]);
-    assert_eq!(hit_test(&hit_tree, [100.0, 70.0]).as_deref(), Some("glow_btn"));
+    let hit_tree = HitNode::new("root").with_children(vec![
+        HitNode::new("glow_btn").with_shape(Shape::rect(50.0, 50.0, 100.0, 40.0))
+    ]);
+    assert_eq!(
+        hit_test(&hit_tree, [100.0, 70.0]).as_deref(),
+        Some("glow_btn")
+    );
     assert_eq!(hit_test(&hit_tree, [44.0, 70.0]), None); // Inside 14px glow halo, outside hit shape!
 
     // 3. World-space UI surface ray mapping (`REND-09`)
@@ -243,18 +255,33 @@ fn rend08_and_rend09_wgsl_validation_9slice_external_surface_and_world_ray_mappi
         for x in 0..16u32 {
             let border = !(4..12).contains(&x) || !(4..12).contains(&y);
             let i = ((y * 16 + x) * 4) as usize;
-            let col = if border { [220, 180, 90, 255] } else { [32, 46, 68, 255] };
+            let col = if border {
+                [220, 180, 90, 255]
+            } else {
+                [32, 46, 68, 255]
+            };
             frame_rgba[i..i + 4].copy_from_slice(&col);
         }
     }
     let ns_handle = ResourceHandle::new(10, 1);
-    gpu.upload_rgba_texture(&gpu_ctx.device, &gpu_ctx.queue, ns_handle, 16, 16, &frame_rgba);
+    gpu.upload_rgba_texture(
+        &gpu_ctx.device,
+        &gpu_ctx.queue,
+        ns_handle,
+        16,
+        16,
+        &frame_rgba,
+    );
 
     // Create real offscreen GPU RenderTexture (128x128), then resize to 256x256
     let make_rt = |sz: u32| -> wgpu::Texture {
         let tex = gpu_ctx.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("ext_3d_rt"),
-            size: wgpu::Extent3d { width: sz, height: sz, depth_or_array_layers: 1 },
+            size: wgpu::Extent3d {
+                width: sz,
+                height: sz,
+                depth_or_array_layers: 1,
+            },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -276,7 +303,11 @@ fn rend08_and_rend09_wgsl_validation_9slice_external_surface_and_world_ray_mappi
                 bytes_per_row: Some(sz * 4),
                 rows_per_image: Some(sz),
             },
-            wgpu::Extent3d { width: sz, height: sz, depth_or_array_layers: 1 },
+            wgpu::Extent3d {
+                width: sz,
+                height: sz,
+                depth_or_array_layers: 1,
+            },
         );
         tex
     };
@@ -354,7 +385,10 @@ fn vis01_vis02_vis03_gallery_responsive_dashboard_and_aaa_game_ui_gpu() {
         let (img2, _) = gpu
             .render_offscreen_readback(&gpu_ctx, &dl, &fonts, 1.5, Some(Color::rgb(17, 22, 30)))
             .unwrap();
-        assert_eq!(img1.rgba, img2.rgba, "VIS-01 non-deterministic render on {name}");
+        assert_eq!(
+            img1.rgba, img2.rgba,
+            "VIS-01 non-deterministic render on {name}"
+        );
         gallery_imgs.push(img1);
     }
     let grefs: Vec<&CpuImage> = gallery_imgs.iter().collect();
@@ -365,7 +399,11 @@ fn vis01_vis02_vis03_gallery_responsive_dashboard_and_aaa_game_ui_gpu() {
     // --- VIS-02: Responsive Dashboard at 320 / 768 / 1440 logical widths & 100%-200% DPI ---
     let dash_data = DashboardData::default();
     let mut dash_imgs = Vec::new();
-    for &(w, h, dpi) in &[(320.0f32, 640.0f32, 1.0f32), (768.0, 640.0, 1.0), (1440.0, 640.0, 1.0)] {
+    for &(w, h, dpi) in &[
+        (320.0f32, 640.0f32, 1.0f32),
+        (768.0, 640.0, 1.0),
+        (1440.0, 640.0, 1.0),
+    ] {
         let (dl, overflow) = build_responsive_dashboard(&dash_data, w, h, &fonts);
         assert!(!overflow, "VIS-02 layout overflow detected at width={w}");
         let (img, _) = gpu
@@ -389,7 +427,11 @@ fn vis01_vis02_vis03_gallery_responsive_dashboard_and_aaa_game_ui_gpu() {
     // --- VIS-03: AAA Game UI with 3D RenderTexture, WGSL Material, Mask, Non-Rect Hit & Gamepad ---
     let rt_tex = gpu_ctx.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("aaa_3d_preview"),
-        size: wgpu::Extent3d { width: 480, height: 270, depth_or_array_layers: 1 },
+        size: wgpu::Extent3d {
+            width: 480,
+            height: 270,
+            depth_or_array_layers: 1,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -411,7 +453,11 @@ fn vis01_vis02_vis03_gallery_responsive_dashboard_and_aaa_game_ui_gpu() {
             bytes_per_row: Some(480 * 4),
             rows_per_image: Some(270),
         },
-        wgpu::Extent3d { width: 480, height: 270, depth_or_array_layers: 1 },
+        wgpu::Extent3d {
+            width: 480,
+            height: 270,
+            depth_or_array_layers: 1,
+        },
     );
     let rt_handle = ResourceHandle::new(99, 1);
     gpu.bind_external_surface(
@@ -439,8 +485,14 @@ fn vis01_vis02_vis03_gallery_responsive_dashboard_and_aaa_game_ui_gpu() {
         HitNode::new("world_bg").with_shape(Shape::rect(0.0, 0.0, 960.0, 540.0)),
         HitNode::new("equip_btn").with_shape(Shape::polygon(equip_poly)),
     ]);
-    assert_eq!(hit_test(&game_hit, [130.0, 290.0]).as_deref(), Some("equip_btn"));
-    assert_eq!(hit_test(&game_hit, [33.0, 260.0]).as_deref(), Some("world_bg"));
+    assert_eq!(
+        hit_test(&game_hit, [130.0, 290.0]).as_deref(),
+        Some("equip_btn")
+    );
+    assert_eq!(
+        hit_test(&game_hit, [33.0, 260.0]).as_deref(),
+        Some("world_bg")
+    );
 
     let aaa_dl = build_aaa_game_ui_display_list(0, 1.0, rt_handle, 960.0, 540.0);
     let (aaa_img, stats) = gpu
@@ -529,7 +581,12 @@ fn stitch_grid(imgs: &[&CpuImage], cols: usize, gap: u32, bg: Color) -> CpuImage
     for (idx, img) in imgs.iter().enumerate() {
         let r = (idx / cols) as u32;
         let c = (idx % cols) as u32;
-        blit(&mut out, img, gap + c * (cell_w + gap), gap + r * (cell_h + gap));
+        blit(
+            &mut out,
+            img,
+            gap + c * (cell_w + gap),
+            gap + r * (cell_h + gap),
+        );
     }
     out
 }

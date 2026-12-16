@@ -45,7 +45,11 @@ pub fn format_document(doc: &AuthorDocument) -> String {
                 s
             })
             .collect();
-        out.push_str(&format!("component {}({}):\n", comp.name, params.join(", ")));
+        out.push_str(&format!(
+            "component {}({}):\n",
+            comp.name,
+            params.join(", ")
+        ));
         format_node(&comp.root, 1, &mut out);
     }
 
@@ -168,7 +172,11 @@ fn format_node(node: &IrNode, depth: usize, out: &mut String) {
         if args.is_empty() {
             out.push_str(&format!("{child_indent}use {}\n", bu.name));
         } else {
-            out.push_str(&format!("{child_indent}use {} {}\n", bu.name, args.join(" ")));
+            out.push_str(&format!(
+                "{child_indent}use {} {}\n",
+                bu.name,
+                args.join(" ")
+            ));
         }
     }
     for (evt, cmds) in &node.handlers {

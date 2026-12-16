@@ -245,7 +245,12 @@ impl FocusAndShortcutManager {
         }
     }
 
-    pub fn register_shortcut(&mut self, scope: ShortcutScope, chord: impl Into<String>, cmd: impl Into<String>) {
+    pub fn register_shortcut(
+        &mut self,
+        scope: ShortcutScope,
+        chord: impl Into<String>,
+        cmd: impl Into<String>,
+    ) {
         self.shortcuts.insert((scope, chord.into()), cmd.into());
     }
 
@@ -534,7 +539,10 @@ pub fn build_studio_editor_display_list(
         y1: menubar_h,
         x2: w,
         y2: menubar_h,
-        stroke: StrokeStyle { color: c_border, width: 1.0 },
+        stroke: StrokeStyle {
+            color: c_border,
+            width: 1.0,
+        },
     });
     dl.push(DisplayCmd::DrawGlyphRun {
         font_family: "sans-serif".into(),
@@ -548,7 +556,10 @@ pub fn build_studio_editor_display_list(
         max_width: None,
         glyphs: vec![],
     });
-    for (idx, m) in ["File", "Edit", "Scene", "View", "Window", "Help"].iter().enumerate() {
+    for (idx, m) in ["File", "Edit", "Scene", "View", "Window", "Help"]
+        .iter()
+        .enumerate()
+    {
         dl.push(DisplayCmd::DrawGlyphRun {
             font_family: "sans-serif".into(),
             text: (*m).into(),
@@ -590,7 +601,10 @@ pub fn build_studio_editor_display_list(
         y1: toolbar_y + toolbar_h,
         x2: w,
         y2: toolbar_y + toolbar_h,
-        stroke: StrokeStyle { color: c_border, width: 1.0 },
+        stroke: StrokeStyle {
+            color: c_border,
+            width: 1.0,
+        },
     });
     for (idx, tool) in ["Select", "Move", "Rotate", "Scale"].iter().enumerate() {
         let bx = 10.0 + idx as f32 * 60.0;
@@ -598,7 +612,10 @@ pub fn build_studio_editor_display_list(
         dl.push(DisplayCmd::DrawGeometry {
             shape: Shape::rounded_rect(bx, toolbar_y + 4.0, 54.0, 22.0, 2.0),
             fill: Some(PaintFill::Solid(if active { c_accent } else { c_bar })),
-            stroke: Some(StrokeStyle { color: c_border, width: 1.0 }),
+            stroke: Some(StrokeStyle {
+                color: c_border,
+                width: 1.0,
+            }),
             shadow: None,
             antialias: true,
         });
@@ -619,7 +636,10 @@ pub fn build_studio_editor_display_list(
     dl.push(DisplayCmd::DrawGeometry {
         shape: Shape::rounded_rect(w * 0.5 - 36.0, toolbar_y + 4.0, 72.0, 22.0, 2.0),
         fill: Some(PaintFill::Solid(Color::parse("#2f6b47").unwrap())),
-        stroke: Some(StrokeStyle { color: Color::parse("#48a16b").unwrap(), width: 1.0 }),
+        stroke: Some(StrokeStyle {
+            color: Color::parse("#48a16b").unwrap(),
+            width: 1.0,
+        }),
         shadow: None,
         antialias: true,
     });
@@ -638,7 +658,12 @@ pub fn build_studio_editor_display_list(
 
     // 3. Dock Area
     let status_h = 22.0;
-    let dock_bounds = Rect::new(0.0, toolbar_y + toolbar_h + 1.0, w, h - toolbar_y - toolbar_h - status_h - 2.0);
+    let dock_bounds = Rect::new(
+        0.0,
+        toolbar_y + toolbar_h + 1.0,
+        w,
+        h - toolbar_y - toolbar_h - status_h - 2.0,
+    );
     let pane_rects = dock.compute_pane_rects(dock_bounds);
 
     // Draw each docked TabGroup container
@@ -662,7 +687,10 @@ pub fn build_studio_editor_display_list(
             dl.push(DisplayCmd::DrawGeometry {
                 shape: Shape::rect(tx, rect.y + 2.0, tw, 22.0),
                 fill: Some(PaintFill::Solid(if is_sel { c_panel } else { c_hdr })),
-                stroke: Some(StrokeStyle { color: c_border, width: 1.0 }),
+                stroke: Some(StrokeStyle {
+                    color: c_border,
+                    width: 1.0,
+                }),
                 shadow: None,
                 antialias: false,
             });
@@ -700,7 +728,10 @@ pub fn build_studio_editor_display_list(
             dl.push(DisplayCmd::DrawGeometry {
                 shape: Shape::rect(body.x, body.y, body.w, body.h),
                 fill: Some(PaintFill::Solid(Color::parse("#171c24").unwrap())),
-                stroke: Some(StrokeStyle { color: c_border, width: 1.0 }),
+                stroke: Some(StrokeStyle {
+                    color: c_border,
+                    width: 1.0,
+                }),
                 shadow: None,
                 antialias: false,
             });
@@ -713,7 +744,10 @@ pub fn build_studio_editor_display_list(
                     y1: body.y,
                     x2: gx,
                     y2: body.bottom(),
-                    stroke: StrokeStyle { color: grid_c, width: 1.0 },
+                    stroke: StrokeStyle {
+                        color: grid_c,
+                        width: 1.0,
+                    },
                 });
             }
             for j in 1..6 {
@@ -723,23 +757,44 @@ pub fn build_studio_editor_display_list(
                     y1: gy,
                     x2: body.right(),
                     y2: gy,
-                    stroke: StrokeStyle { color: grid_c, width: 1.0 },
+                    stroke: StrokeStyle {
+                        color: grid_c,
+                        width: 1.0,
+                    },
                 });
             }
             // 3D Axis gizmo preview in center
             let cx = body.x + body.w * 0.5;
             let cy = body.y + body.h * 0.52;
             dl.push(DisplayCmd::DrawLine {
-                x1: cx, y1: cy, x2: cx + 56.0, y2: cy + 10.0,
-                stroke: StrokeStyle { color: Color::parse("#e05252").unwrap(), width: 2.0 },
+                x1: cx,
+                y1: cy,
+                x2: cx + 56.0,
+                y2: cy + 10.0,
+                stroke: StrokeStyle {
+                    color: Color::parse("#e05252").unwrap(),
+                    width: 2.0,
+                },
             });
             dl.push(DisplayCmd::DrawLine {
-                x1: cx, y1: cy, x2: cx, y2: cy - 58.0,
-                stroke: StrokeStyle { color: Color::parse("#59b86c").unwrap(), width: 2.0 },
+                x1: cx,
+                y1: cy,
+                x2: cx,
+                y2: cy - 58.0,
+                stroke: StrokeStyle {
+                    color: Color::parse("#59b86c").unwrap(),
+                    width: 2.0,
+                },
             });
             dl.push(DisplayCmd::DrawLine {
-                x1: cx, y1: cy, x2: cx - 44.0, y2: cy + 24.0,
-                stroke: StrokeStyle { color: Color::parse("#4d8ee0").unwrap(), width: 2.0 },
+                x1: cx,
+                y1: cy,
+                x2: cx - 44.0,
+                y2: cy + 24.0,
+                stroke: StrokeStyle {
+                    color: Color::parse("#4d8ee0").unwrap(),
+                    width: 2.0,
+                },
             });
             dl.push(DisplayCmd::DrawGlyphRun {
                 font_family: "monospace".into(),
@@ -757,7 +812,10 @@ pub fn build_studio_editor_display_list(
             dl.push(DisplayCmd::DrawGeometry {
                 shape: Shape::rect(body.x, body.y, body.w, body.h),
                 fill: Some(PaintFill::Solid(c_panel)),
-                stroke: Some(StrokeStyle { color: c_border, width: 1.0 }),
+                stroke: Some(StrokeStyle {
+                    color: c_border,
+                    width: 1.0,
+                }),
                 shadow: None,
                 antialias: false,
             });
@@ -765,9 +823,18 @@ pub fn build_studio_editor_display_list(
                 "Hierarchy" => {
                     // Search box
                     dl.push(DisplayCmd::DrawGeometry {
-                        shape: Shape::rounded_rect(body.x + 6.0, body.y + 6.0, body.w - 12.0, 22.0, 2.0),
+                        shape: Shape::rounded_rect(
+                            body.x + 6.0,
+                            body.y + 6.0,
+                            body.w - 12.0,
+                            22.0,
+                            2.0,
+                        ),
                         fill: Some(PaintFill::Solid(c_field)),
-                        stroke: Some(StrokeStyle { color: c_border, width: 1.0 }),
+                        stroke: Some(StrokeStyle {
+                            color: c_border,
+                            width: 1.0,
+                        }),
                         shadow: None,
                         antialias: true,
                     });
@@ -799,7 +866,11 @@ pub fn build_studio_editor_display_list(
                             });
                         }
                         let prefix = if row.has_children {
-                            if tree.expanded.contains(&row.id) { "v " } else { "> " }
+                            if tree.expanded.contains(&row.id) {
+                                "v "
+                            } else {
+                                "> "
+                            }
                         } else {
                             "  "
                         };
@@ -876,7 +947,10 @@ pub fn build_studio_editor_display_list(
                         dl.push(DisplayCmd::DrawGeometry {
                             shape: Shape::rounded_rect(fx, ry + 1.0, fw, 20.0, 2.0),
                             fill: Some(PaintFill::Solid(c_field)),
-                            stroke: Some(StrokeStyle { color: c_border, width: 1.0 }),
+                            stroke: Some(StrokeStyle {
+                                color: c_border,
+                                width: 1.0,
+                            }),
                             shadow: None,
                             antialias: true,
                         });
@@ -949,11 +1023,17 @@ pub fn build_studio_editor_display_list(
         y1: sy,
         x2: w,
         y2: sy,
-        stroke: StrokeStyle { color: c_border, width: 1.0 },
+        stroke: StrokeStyle {
+            color: c_border,
+            width: 1.0,
+        },
     });
     dl.push(DisplayCmd::DrawGlyphRun {
         font_family: "sans-serif".into(),
-        text: format!("Ready · {} docked panes · Axiom UI Native", pane_rects.len()),
+        text: format!(
+            "Ready · {} docked panes · Axiom UI Native",
+            pane_rects.len()
+        ),
         x: 10.0,
         y: sy + 11.0,
         size: 11.0,
@@ -1029,7 +1109,10 @@ pub fn build_file_explorer_display_list(
     dl.push(DisplayCmd::DrawGeometry {
         shape: Shape::rect(0.0, 32.0, side_w, h - 54.0),
         fill: Some(PaintFill::Solid(c_surface)),
-        stroke: Some(StrokeStyle { color: c_border, width: 1.0 }),
+        stroke: Some(StrokeStyle {
+            color: c_border,
+            width: 1.0,
+        }),
         shadow: None,
         antialias: false,
     });
@@ -1074,11 +1157,18 @@ pub fn build_file_explorer_display_list(
     dl.push(DisplayCmd::DrawGeometry {
         shape: Shape::rect(tx, 32.0, tw, 24.0),
         fill: Some(PaintFill::Solid(c_hdr)),
-        stroke: Some(StrokeStyle { color: c_border, width: 1.0 }),
+        stroke: Some(StrokeStyle {
+            color: c_border,
+            width: 1.0,
+        }),
         shadow: None,
         antialias: false,
     });
-    for (col_x, label) in [(tx + 10.0, "Name"), (tx + 280.0, "Type"), (tx + 410.0, "Size")] {
+    for (col_x, label) in [
+        (tx + 10.0, "Name"),
+        (tx + 280.0, "Type"),
+        (tx + 410.0, "Size"),
+    ] {
         dl.push(DisplayCmd::DrawGlyphRun {
             font_family: "sans-serif".into(),
             text: label.into(),
@@ -1171,7 +1261,10 @@ pub fn build_file_explorer_display_list(
     dl.push(DisplayCmd::DrawGeometry {
         shape: Shape::rect(0.0, h - 22.0, w, 22.0),
         fill: Some(PaintFill::Solid(c_hdr)),
-        stroke: Some(StrokeStyle { color: c_border, width: 1.0 }),
+        stroke: Some(StrokeStyle {
+            color: c_border,
+            width: 1.0,
+        }),
         shadow: None,
         antialias: false,
     });
@@ -1208,7 +1301,10 @@ pub fn build_file_explorer_display_list(
         dl.push(DisplayCmd::DrawGeometry {
             shape: Shape::rounded_rect(mx, my, mw, mh, 4.0),
             fill: Some(PaintFill::Solid(c_surface)),
-            stroke: Some(StrokeStyle { color: c_border, width: 1.0 }),
+            stroke: Some(StrokeStyle {
+                color: c_border,
+                width: 1.0,
+            }),
             shadow: Some(DropShadow {
                 blur: 14.0,
                 color: Color::rgba(0, 0, 0, 90),
@@ -1232,7 +1328,10 @@ pub fn build_file_explorer_display_list(
         dl.push(DisplayCmd::DrawGeometry {
             shape: Shape::rounded_rect(mx + 14.0, my + 44.0, mw - 28.0, 28.0, 2.0),
             fill: Some(PaintFill::Solid(Color::WHITE)),
-            stroke: Some(StrokeStyle { color: c_accent, width: 1.5 }),
+            stroke: Some(StrokeStyle {
+                color: c_accent,
+                width: 1.5,
+            }),
             shadow: None,
             antialias: true,
         });

@@ -36,7 +36,10 @@ pub fn fixed_visible_range(
         || !viewport_height.is_finite()
         || viewport_height < 0.0
     {
-        return Err(UiError::code("invalid_range", "invalid virtual range parameters"));
+        return Err(UiError::code(
+            "invalid_range",
+            "invalid virtual range parameters",
+        ));
     }
     let total = count as f32 * row_height;
     let max_scroll = (total - viewport_height).max(0.0);
@@ -127,7 +130,12 @@ pub struct VirtualListController {
 }
 
 impl VirtualListController {
-    pub fn new(keys: Vec<String>, default_row_height: f32, viewport_height: f32, overscan: usize) -> Self {
+    pub fn new(
+        keys: Vec<String>,
+        default_row_height: f32,
+        viewport_height: f32,
+        overscan: usize,
+    ) -> Self {
         let anchor_key = keys.first().cloned();
         Self {
             keys,

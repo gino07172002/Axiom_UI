@@ -3,9 +3,7 @@
 //! Renderers consume ONLY `DisplayList`; they have zero knowledge of AUL, widgets, or host state.
 //! Tree-structured scopes (`Group`, `Clip`, `Layer`) guarantee balanced push/pop by construction.
 
-use crate::types::{
-    Affine2D, Color, ColorProfile, FillRule, LinearGradient, Rect, Shape, UiError,
-};
+use crate::types::{Affine2D, Color, ColorProfile, FillRule, LinearGradient, Rect, Shape, UiError};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
@@ -211,10 +209,7 @@ pub enum DisplayCmd {
         sync_fence: u64,
     },
     /// Transparent hole reserved for swapchain 3D views (Editor Scene/Game/CameraPreview, ADR-0014).
-    ViewportHole {
-        id: String,
-        rect: Rect,
-    },
+    ViewportHole { id: String, rect: Rect },
 }
 
 fn default_true() -> bool {
@@ -282,15 +277,22 @@ pub fn validate_display_list(list: &DisplayList) -> Result<(), UiError> {
         || list.viewport_width <= 0.0
         || list.viewport_height <= 0.0
     {
-        return Err(UiError::code("invalid_viewport", "viewport dimensions must be positive finite"));
+        return Err(UiError::code(
+            "invalid_viewport",
+            "viewport dimensions must be positive finite",
+        ));
     }
     validate_cmds(&list.commands, 0)
 }
 
 /// Validate a raw JSON display list payload (e.g. from external fixtures or AI tests) rejecting unknown ops (`REND-01`).
 pub fn parse_and_validate_display_json(json: &serde_json::Value) -> Result<DisplayList, UiError> {
-    let list: DisplayList = serde_json::from_value(json.clone())
-        .map_err(|e| UiError::code("invalid_display_cmd", format!("malformed display list: {e}")))?;
+    let list: DisplayList = serde_json::from_value(json.clone()).map_err(|e| {
+        UiError::code(
+            "invalid_display_cmd",
+            format!("malformed display list: {e}"),
+        )
+    })?;
     validate_display_list(&list)?;
     Ok(list)
 }
@@ -334,23 +336,31 @@ fn validate_cmds(cmds: &[DisplayCmd], depth: usize) -> Result<(), UiError> {
                 }
                 if let Some(b) = bounds {
                     if !b.is_positive() {
-                        return Err(UiError::code("invalid_bounds", "layer bounds must be positive"));
+                        return Err(UiError::code(
+                            "invalid_bounds",
+                            "layer bounds must be positive",
+                        ));
                     }
                 }
                 if let Some(m) = mask {
-                    m.validate()
-                        .map_err(|e| UiError::code("invalid_mask", e))?;
+                    m.validate().map_err(|e| UiError::code("invalid_mask", e))?;
                 }
                 for f in filters {
                     match *f {
                         FilterOp::Blur { radius } | FilterOp::BackdropBlur { radius } => {
                             if !radius.is_finite() || radius < 0.0 {
-                                return Err(UiError::code("invalid_filter", "blur radius must be >= 0"));
+                                return Err(UiError::code(
+                                    "invalid_filter",
+                                    "blur radius must be >= 0",
+                                ));
                             }
                         }
                         FilterOp::Brightness { factor } => {
                             if !factor.is_finite() || factor < 0.0 {
-                                return Err(UiError::code("invalid_filter", "brightness factor must be >= 0"));
+                                return Err(UiError::code(
+                                    "invalid_filter",
+                                    "brightness factor must be >= 0",
+                                ));
                             }
                         }
                     }
@@ -369,7 +379,10 @@ fn validate_cmds(cmds: &[DisplayCmd], depth: usize) -> Result<(), UiError> {
                     .map_err(|e| UiError::code("invalid_shape", e))?;
                 if let Some(PaintFill::LinearGradient { rect, gradient }) = fill {
                     if !rect.is_positive() {
-                        return Err(UiError::code("invalid_gradient", "gradient rect must be positive"));
+                        return Err(UiError::code(
+                            "invalid_gradient",
+                            "gradient rect must be positive",
+                        ));
                     }
                     gradient
                         .validate()
@@ -386,7 +399,10 @@ fn validate_cmds(cmds: &[DisplayCmd], depth: usize) -> Result<(), UiError> {
                         || !sh.offset_x.is_finite()
                         || !sh.offset_y.is_finite()
                     {
-                        return Err(UiError::code("invalid_shadow", "invalid drop shadow parameters"));
+                        return Err(UiError::code(
+                            "invalid_shadow",
+                            "invalid drop shadow parameters",
+                        ));
                     }
                 }
             }
@@ -434,7 +450,10 @@ fn validate_cmds(cmds: &[DisplayCmd], depth: usize) -> Result<(), UiError> {
                 }
                 if let Some(mw) = max_width {
                     if !mw.is_finite() || *mw <= 0.0 {
-                        return Err(UiError::code("invalid_text", "max_width must be positive finite"));
+                        return Err(UiError::code(
+                            "invalid_text",
+                            "max_width must be positive finite",
+                        ));
                     }
                 }
             }
@@ -448,7 +467,10 @@ fn validate_cmds(cmds: &[DisplayCmd], depth: usize) -> Result<(), UiError> {
                     return Err(UiError::code("invalid_resource", "invalid texture handle"));
                 }
                 if !src_rect.is_positive() || !dst_rect.is_positive() {
-                    return Err(UiError::code("invalid_rect", "image src/dst rects must be positive"));
+                    return Err(UiError::code(
+                        "invalid_rect",
+                        "image src/dst rects must be positive",
+                    ));
                 }
             }
             DisplayCmd::DrawMaterial {
@@ -473,7 +495,10 @@ fn validate_cmds(cmds: &[DisplayCmd], depth: usize) -> Result<(), UiError> {
                 }
                 for t in textures {
                     if !t.is_valid() {
-                        return Err(UiError::code("invalid_resource", "invalid material texture handle"));
+                        return Err(UiError::code(
+                            "invalid_resource",
+                            "invalid material texture handle",
+                        ));
                     }
                 }
             }
@@ -484,7 +509,10 @@ fn validate_cmds(cmds: &[DisplayCmd], depth: usize) -> Result<(), UiError> {
                 ..
             } => {
                 if !surface.is_valid() {
-                    return Err(UiError::code("invalid_resource", "invalid external surface handle"));
+                    return Err(UiError::code(
+                        "invalid_resource",
+                        "invalid external surface handle",
+                    ));
                 }
                 if !src_rect.is_positive() || !dst_rect.is_positive() {
                     return Err(UiError::code(
@@ -495,7 +523,10 @@ fn validate_cmds(cmds: &[DisplayCmd], depth: usize) -> Result<(), UiError> {
             }
             DisplayCmd::ViewportHole { id, rect } => {
                 if id.is_empty() || !rect.is_valid() {
-                    return Err(UiError::code("invalid_viewport_hole", "invalid viewport hole"));
+                    return Err(UiError::code(
+                        "invalid_viewport_hole",
+                        "invalid viewport hole",
+                    ));
                 }
             }
         }

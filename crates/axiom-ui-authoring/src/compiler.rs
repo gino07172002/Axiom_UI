@@ -40,7 +40,10 @@ pub fn compile_document(
                 ));
             }
             if !tr.duration_ms.is_finite() || tr.duration_ms < 0.0 {
-                return Err(UiError::code("invalid_value", "invalid transition duration"));
+                return Err(UiError::code(
+                    "invalid_value",
+                    "invalid transition duration",
+                ));
             }
         }
     }
@@ -52,8 +55,7 @@ pub fn compile_document(
                 .validate()
                 .map_err(|e| UiError::code("invalid_skin", e))?;
             if let Some(m) = &slot.mapping {
-                m.validate()
-                    .map_err(|e| UiError::code("invalid_skin", e))?;
+                m.validate().map_err(|e| UiError::code("invalid_skin", e))?;
             }
         }
     }
@@ -305,7 +307,10 @@ impl<'a> CompileCtx<'a> {
         if stack.contains(&comp.name) {
             return Err(opt_span(
                 "component_cycle",
-                format!("recursive component cycle detected involving '{}'", comp.name),
+                format!(
+                    "recursive component cycle detected involving '{}'",
+                    comp.name
+                ),
                 call.span,
             ));
         }
@@ -363,7 +368,10 @@ impl<'a> CompileCtx<'a> {
                     None => {
                         return Err(opt_span(
                             "missing_parameter",
-                            format!("missing parameter '{}' for component '{}'", p.name, comp.name),
+                            format!(
+                                "missing parameter '{}' for component '{}'",
+                                p.name, comp.name
+                            ),
                             call.span,
                         ));
                     }
@@ -488,7 +496,10 @@ fn subst_prop_value(
                     _ => {
                         return Err(opt_span(
                             "invalid_reference",
-                            format!("cannot access '.{}' on non-reference parameter '{first}'", rest.join(".")),
+                            format!(
+                                "cannot access '.{}' on non-reference parameter '{first}'",
+                                rest.join(".")
+                            ),
                             span,
                         ));
                     }

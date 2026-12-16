@@ -1,0 +1,52 @@
+{
+  "disclaimer": "Deterministic local subword pre-tokenizer over identical compiled IR; live LLM API multi-run task benchmarks (o200k_base / agent repair loops) require external model execution and are tracked separately.",
+  "fixtures": [
+    {
+      "aul_bytes": 1803,
+      "aul_tokens": 437,
+      "compact_json_bytes": 10596,
+      "compact_json_tokens": 5762,
+      "fixture": "editor",
+      "token_reduction_pct": 92.4
+    },
+    {
+      "aul_bytes": 1618,
+      "aul_tokens": 374,
+      "compact_json_bytes": 9330,
+      "compact_json_tokens": 5099,
+      "fixture": "dashboard",
+      "token_reduction_pct": 92.7
+    },
+    {
+      "aul_bytes": 1227,
+      "aul_tokens": 329,
+      "compact_json_bytes": 6609,
+      "compact_json_tokens": 3617,
+      "fixture": "game",
+      "token_reduction_pct": 90.9
+    }
+  ],
+  "local_patch_scaling": [
+    {
+      "full_aul_tokens": 106,
+      "local_patch_tokens": 13,
+      "nodes": 10
+    },
+    {
+      "full_aul_tokens": 1006,
+      "local_patch_tokens": 13,
+      "nodes": 100
+    },
+    {
+      "full_aul_tokens": 10006,
+      "local_patch_tokens": 13,
+      "nodes": 1000
+    },
+    {
+      "full_aul_tokens": 109006,
+      "local_patch_tokens": 13,
+      "nodes": 10000
+    }
+  ],
+  "tokenizer": "deterministic_cl100k_style_local_v1"
+}

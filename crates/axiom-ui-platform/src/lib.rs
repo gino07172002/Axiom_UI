@@ -3,12 +3,14 @@
 //! (`REND-07`, `DESK-02`, `DESK-03`).
 
 pub use accesskit;
-pub use winit;
-use accesskit::{Node as AkNode, NodeId as AkNodeId, Rect as AkRect, Role as AkRole, Tree as AkTree, TreeUpdate};
+use accesskit::{
+    Node as AkNode, NodeId as AkNodeId, Rect as AkRect, Role as AkRole, Tree as AkTree, TreeUpdate,
+};
 use axiom_ui_core::{Color, DisplayList, Rect};
 use axiom_ui_render::{AxiomWgpuRenderer, FontSystem, UiViewport};
 use indexmap::IndexMap;
 use std::sync::Arc;
+pub use winit;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, WindowEvent};
@@ -266,7 +268,14 @@ impl MultiSurfaceManager {
         }
     }
 
-    pub fn begin_cross_window_drag(&mut self, source: u64, pane_id: impl Into<String>, pointer_id: u32, sx: f32, sy: f32) {
+    pub fn begin_cross_window_drag(
+        &mut self,
+        source: u64,
+        pane_id: impl Into<String>,
+        pointer_id: u32,
+        sx: f32,
+        sy: f32,
+    ) {
         let pane = pane_id.into();
         if let Some(s) = self.surfaces.get_mut(&source) {
             s.captured_pointer = Some((pointer_id, pane.clone()));
@@ -295,7 +304,9 @@ impl MultiSurfaceManager {
         if let Some(src) = self.surfaces.get_mut(&drag.source_surface) {
             src.captured_pointer = None;
         }
-        let target = self.surface_at_screen(sx, sy).unwrap_or(drag.source_surface);
+        let target = self
+            .surface_at_screen(sx, sy)
+            .unwrap_or(drag.source_surface);
         Some((target, drag.payload_pane_id))
     }
 
@@ -304,7 +315,11 @@ impl MultiSurfaceManager {
         if self.active_surface == Some(id) {
             self.active_surface = self.surfaces.keys().next().copied();
         }
-        if self.cross_drag.as_ref().is_some_and(|d| d.source_surface == id) {
+        if self
+            .cross_drag
+            .as_ref()
+            .is_some_and(|d| d.source_surface == id)
+        {
             self.cross_drag = None;
         }
     }
@@ -354,7 +369,11 @@ impl<A: StandaloneUiApp> ApplicationHandler for WinitRunner<A> {
             .with_title(self.app.title())
             .with_inner_size(LogicalSize::new(w as f64, h as f64))
             .with_visible(self.smoke_frames.is_none());
-        let window = Arc::new(event_loop.create_window(attrs).expect("create winit window"));
+        let window = Arc::new(
+            event_loop
+                .create_window(attrs)
+                .expect("create winit window"),
+        );
         self.dpi = window.scale_factor() as f32;
         window.set_ime_allowed(true);
 

@@ -13,8 +13,7 @@ use indexmap::IndexMap;
 use std::path::PathBuf;
 
 fn fixtures_v02_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../docs/research/axiom-ui/fixtures/v02")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/research/axiom-ui/fixtures/v02")
 }
 
 fn read_fixture(name: &str) -> String {
@@ -109,8 +108,12 @@ fn gram01_rejects_malformed_inputs_with_source_spans() {
     assert_eq!(err.diagnostics[0].span.unwrap().line, 3);
 
     // Unknown property
-    let err = compile_aul("unk_prop", &format!("{header}  Text \"hi\" bogus=12"), &catalog)
-        .unwrap_err();
+    let err = compile_aul(
+        "unk_prop",
+        &format!("{header}  Text \"hi\" bogus=12"),
+        &catalog,
+    )
+    .unwrap_err();
     assert_eq!(err.diagnostics[0].code, "unknown_property");
     assert_eq!(err.diagnostics[0].span.unwrap().line, 3);
 
@@ -135,8 +138,12 @@ fn gram01_rejects_malformed_inputs_with_source_spans() {
     assert!(err.diagnostics[0].span.is_some());
 
     // Type mismatch (invalid length)
-    let err = compile_aul("bad_len", &format!("{header}  Text \"x\" w=wrong"), &catalog)
-        .unwrap_err();
+    let err = compile_aul(
+        "bad_len",
+        &format!("{header}  Text \"x\" w=wrong"),
+        &catalog,
+    )
+    .unwrap_err();
     assert_eq!(err.diagnostics[0].code, "type_mismatch");
     assert_eq!(err.diagnostics[0].span.unwrap().line, 3);
 
@@ -246,7 +253,9 @@ fn ir01_typed_schema_cycles_and_nonfinite_rejection() {
     let inf_val = TypedValue::Float(f64::INFINITY);
     assert!(inf_val.validate_finite().is_err());
     let opacity_spec = catalog.property("opacity").unwrap();
-    assert!(opacity_spec.validate_value(&TypedValue::Float(1.5)).is_err());
+    assert!(opacity_spec
+        .validate_value(&TypedValue::Float(1.5))
+        .is_err());
     assert!(opacity_spec.validate_value(&TypedValue::Float(0.5)).is_ok());
 
     // Canonical property ID normalization: w -> width, bg -> background
@@ -267,7 +276,9 @@ fn ir01_typed_schema_cycles_and_nonfinite_rejection() {
     );
     assert_eq!(
         b.props.get("background"),
-        Some(&PropValue::Literal(TypedValue::Color(Color::rgb(0x33, 0x44, 0x55))))
+        Some(&PropValue::Literal(TypedValue::Color(Color::rgb(
+            0x33, 0x44, 0x55
+        ))))
     );
     assert_eq!(
         b.props.get("padding"),
@@ -294,7 +305,12 @@ fn patch01_atomic_property_patch_and_rollback() {
     assert_eq!(err.diagnostics[0].code, "unknown_property");
     assert_eq!(store.revision(), 0);
     assert_eq!(
-        store.compiled().node_by_id("title").unwrap().props.get("width"),
+        store
+            .compiled()
+            .node_by_id("title")
+            .unwrap()
+            .props
+            .get("width"),
         Some(&PropValue::Literal(TypedValue::Length(Length::Px(200.0))))
     );
 
@@ -410,9 +426,7 @@ fn patch02_structural_patch_cycle_duplicate_and_undo() {
 
     // Text patch syntax from SPECIFICATION.md §7.4 (`patch document rev=2:`)
     store
-        .apply_patch_aul(
-            "patch document rev=2:\n  set #a w=340\n  move #leaf parent=#b index=0",
-        )
+        .apply_patch_aul("patch document rev=2:\n  set #a w=340\n  move #leaf parent=#b index=0")
         .unwrap();
     assert_eq!(store.revision(), 3);
     assert_eq!(

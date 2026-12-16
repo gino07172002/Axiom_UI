@@ -234,8 +234,9 @@ impl AxisMapping {
                     || hi > 180.0
                     || hi <= lo
                 {
-                    return Err("angle mapping must be finite within [-180, 180] with hi > lo"
-                        .to_string());
+                    return Err(
+                        "angle mapping must be finite within [-180, 180] with hi > lo".to_string(),
+                    );
                 }
             }
         }

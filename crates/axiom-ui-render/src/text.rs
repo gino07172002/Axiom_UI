@@ -81,8 +81,14 @@ impl FontSystem {
             ("monospace", r"C:\Windows\Fonts\consola.ttf"),
             ("monospace", r"C:\Windows\Fonts\CascadiaMono.ttf"),
             // Linux / macOS fallback paths for portable CI
-            ("sans-serif", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
-            ("cjk", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+            (
+                "sans-serif",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            ),
+            (
+                "cjk",
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            ),
         ];
         let mut loaded_sans = false;
         let mut loaded_cjk = false;
@@ -112,7 +118,8 @@ impl FontSystem {
     pub fn load_font_bytes(&mut self, family: &str, bytes: Vec<u8>) -> Result<usize, String> {
         // Validate with `ttf-parser` first (index 0 covers both TTF/OTF and TTC collections)
         ttf_parser::Face::parse(&bytes, 0).map_err(|e| format!("invalid font bytes: {e}"))?;
-        let font = FontArc::try_from_vec(bytes).map_err(|e| format!("ab_glyph load failed: {e}"))?;
+        let font =
+            FontArc::try_from_vec(bytes).map_err(|e| format!("ab_glyph load failed: {e}"))?;
         let idx = self.fonts.len();
         self.fonts.push((family.to_string(), font));
         Ok(idx)

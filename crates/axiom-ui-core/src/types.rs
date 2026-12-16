@@ -80,7 +80,10 @@ pub struct UiError {
 impl UiError {
     pub fn single(diag: Diagnostic) -> Self {
         let summary = if let Some(s) = diag.span {
-            format!("[{}] line {}:{}: {}", diag.code, s.line, s.col, diag.message)
+            format!(
+                "[{}] line {}:{}: {}",
+                diag.code, s.line, s.col, diag.message
+            )
         } else {
             format!("[{}] {}", diag.code, diag.message)
         };
@@ -212,10 +215,18 @@ impl Color {
             if parts.len() != 4 {
                 return Err(format!("rgba() requires 4 channels: '{s}'"));
             }
-            let r: u8 = parts[0].parse().map_err(|_| format!("invalid r in '{s}'"))?;
-            let g: u8 = parts[1].parse().map_err(|_| format!("invalid g in '{s}'"))?;
-            let b: u8 = parts[2].parse().map_err(|_| format!("invalid b in '{s}'"))?;
-            let a_f: f32 = parts[3].parse().map_err(|_| format!("invalid a in '{s}'"))?;
+            let r: u8 = parts[0]
+                .parse()
+                .map_err(|_| format!("invalid r in '{s}'"))?;
+            let g: u8 = parts[1]
+                .parse()
+                .map_err(|_| format!("invalid g in '{s}'"))?;
+            let b: u8 = parts[2]
+                .parse()
+                .map_err(|_| format!("invalid b in '{s}'"))?;
+            let a_f: f32 = parts[3]
+                .parse()
+                .map_err(|_| format!("invalid a in '{s}'"))?;
             if !a_f.is_finite() {
                 return Err(format!("nonfinite alpha in '{s}'"));
             }
@@ -233,9 +244,15 @@ impl Color {
             if parts.len() != 3 {
                 return Err(format!("rgb() requires 3 channels: '{s}'"));
             }
-            let r: u8 = parts[0].parse().map_err(|_| format!("invalid r in '{s}'"))?;
-            let g: u8 = parts[1].parse().map_err(|_| format!("invalid g in '{s}'"))?;
-            let b: u8 = parts[2].parse().map_err(|_| format!("invalid b in '{s}'"))?;
+            let r: u8 = parts[0]
+                .parse()
+                .map_err(|_| format!("invalid r in '{s}'"))?;
+            let g: u8 = parts[1]
+                .parse()
+                .map_err(|_| format!("invalid g in '{s}'"))?;
+            let b: u8 = parts[2]
+                .parse()
+                .map_err(|_| format!("invalid b in '{s}'"))?;
             return Ok(Self::rgb(r, g, b));
         }
         if let Some(inner) = s.strip_prefix("hsl(").and_then(|x| x.strip_suffix(')')) {
@@ -711,7 +728,12 @@ impl Affine2D {
             .iter()
             .map(|c| c[1])
             .fold(f32::NEG_INFINITY, f32::max);
-        Rect::new(min_x, min_y, (max_x - min_x).max(0.0), (max_y - min_y).max(0.0))
+        Rect::new(
+            min_x,
+            min_y,
+            (max_x - min_x).max(0.0),
+            (max_y - min_y).max(0.0),
+        )
     }
 }
 
@@ -767,13 +789,7 @@ impl Shape {
     }
 
     pub fn rounded_rect(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Self {
-        Self::Rect {
-            x,
-            y,
-            w,
-            h,
-            radius,
-        }
+        Self::Rect { x, y, w, h, radius }
     }
 
     pub fn circle(x: f32, y: f32, r: f32) -> Self {
@@ -805,10 +821,7 @@ impl Shape {
                 }
             }
             Self::Polygon { points } => {
-                if points.len() < 3
-                    || !points
-                        .iter()
-                        .all(|p| p[0].is_finite() && p[1].is_finite())
+                if points.len() < 3 || !points.iter().all(|p| p[0].is_finite() && p[1].is_finite())
                 {
                     return Err("polygon requires >= 3 finite points".to_string());
                 }
@@ -855,9 +868,9 @@ impl Shape {
                     .fold(f32::NEG_INFINITY, f32::max);
                 Rect::new(min_x, min_y, max_x - min_x, max_y - min_y)
             }
-            Self::Sector { cx, cy, outer_r, .. } => {
-                Rect::new(cx - outer_r, cy - outer_r, outer_r * 2.0, outer_r * 2.0)
-            }
+            Self::Sector {
+                cx, cy, outer_r, ..
+            } => Rect::new(cx - outer_r, cy - outer_r, outer_r * 2.0, outer_r * 2.0),
         }
     }
 
@@ -995,8 +1008,7 @@ pub fn point_in_polygon(p: [f32; 2], pts: &[[f32; 2]], rule: FillRule) -> bool {
             for i in 0..pts.len() {
                 let [xi, yi] = pts[i];
                 let [xj, yj] = pts[j];
-                if ((yi > p[1]) != (yj > p[1]))
-                    && (p[0] < (xj - xi) * (p[1] - yi) / (yj - yi) + xi)
+                if ((yi > p[1]) != (yj > p[1])) && (p[0] < (xj - xi) * (p[1] - yi) / (yj - yi) + xi)
                 {
                     inside = !inside;
                 }
@@ -1289,9 +1301,10 @@ impl ValueType {
             (Self::Transform, TypedValue::Transform(_)) => true,
             (Self::PathRef, TypedValue::PathRef(_) | TypedValue::String(_)) => true,
             (Self::AssetRef, TypedValue::AssetRef(_) | TypedValue::String(_)) => true,
-            (Self::Duration, TypedValue::DurationMs(_) | TypedValue::Float(_) | TypedValue::Int(_)) => {
-                true
-            }
+            (
+                Self::Duration,
+                TypedValue::DurationMs(_) | TypedValue::Float(_) | TypedValue::Int(_),
+            ) => true,
             (Self::GridTracks, TypedValue::GridTracks(_) | TypedValue::Int(_)) => true,
             (Self::Shape, TypedValue::Shape(_)) => true,
             (Self::Action, TypedValue::Action(_)) => true,

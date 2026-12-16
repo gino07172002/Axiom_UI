@@ -10,13 +10,13 @@
 //! - Semantic role-based keyboard routing independent of skin geometry
 //! - Backend-neutral validated `DisplayList` output.
 
-use crate::display_list::{
-    DisplayCmd, DisplayList, DropShadow, PaintFill, StrokeStyle, TextAlign,
-};
+use crate::display_list::{DisplayCmd, DisplayList, DropShadow, PaintFill, StrokeStyle, TextAlign};
 use crate::expr::{eval_expr, parse_expr, ExprEnv, ExprVal};
 use crate::ir::{AxisMapping, SkinDef, SkinSlotDef};
 use crate::runtime::{InstanceId, InstanceSpec, InstanceTree};
-use crate::types::{Color, ColorProfile, GradientStop, LinearGradient, Rect, Shape, TypedValue, UiError};
+use crate::types::{
+    Color, ColorProfile, GradientStop, LinearGradient, Rect, Shape, TypedValue, UiError,
+};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
@@ -70,17 +70,25 @@ pub fn parse_single_skin(name: &str, val: &JsonValue) -> Result<SkinDef, UiError
         let role = sv
             .get("role")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| UiError::code("invalid_skin", format!("slot '{slot_name}' missing role")))?
+            .ok_or_else(|| {
+                UiError::code("invalid_skin", format!("slot '{slot_name}' missing role"))
+            })?
             .to_string();
-        let hit_val = sv
-            .get("hit")
-            .ok_or_else(|| UiError::code("invalid_skin", format!("slot '{slot_name}' missing hit")))?;
+        let hit_val = sv.get("hit").ok_or_else(|| {
+            UiError::code("invalid_skin", format!("slot '{slot_name}' missing hit"))
+        })?;
         let hit: Shape = serde_json::from_value(hit_val.clone()).map_err(|e| {
-            UiError::code("invalid_skin", format!("slot '{slot_name}' invalid hit shape: {e}"))
+            UiError::code(
+                "invalid_skin",
+                format!("slot '{slot_name}' invalid hit shape: {e}"),
+            )
         })?;
         let mapping: Option<AxisMapping> = match sv.get("mapping") {
             Some(mv) => Some(serde_json::from_value(mv.clone()).map_err(|e| {
-                UiError::code("invalid_skin", format!("slot '{slot_name}' invalid mapping: {e}"))
+                UiError::code(
+                    "invalid_skin",
+                    format!("slot '{slot_name}' invalid mapping: {e}"),
+                )
             })?),
             None => None,
         };
@@ -99,7 +107,10 @@ pub fn parse_single_skin(name: &str, val: &JsonValue) -> Result<SkinDef, UiError
 pub fn validate_skin(skin: &SkinDef, required_slots: &[(&str, &str)]) -> Result<(), UiError> {
     for &(slot_name, expected_role) in required_slots {
         let slot = skin.slots.get(slot_name).ok_or_else(|| {
-            UiError::code("missing_slot", format!("skin '{}' missing slot '{slot_name}'", skin.name))
+            UiError::code(
+                "missing_slot",
+                format!("skin '{}' missing slot '{slot_name}'", skin.name),
+            )
         })?;
         if slot.role != expected_role {
             return Err(UiError::code(
@@ -128,7 +139,10 @@ pub fn validate_skin(skin: &SkinDef, required_slots: &[(&str, &str)]) -> Result<
 
     for cmd in &skin.paint {
         let Some(obj) = cmd.as_object() else {
-            return Err(UiError::code("invalid_paint", "paint op must be JSON object"));
+            return Err(UiError::code(
+                "invalid_paint",
+                "paint op must be JSON object",
+            ));
         };
         let Some(op) = obj.get("op").and_then(|v| v.as_str()) else {
             return Err(UiError::code("invalid_paint", "paint op missing 'op'"));
@@ -387,7 +401,11 @@ impl SkinnedControlPair {
     }
 
     fn adjust_at(&mut self, x: f32, y: f32) {
-        let mapping = self.current_skin().slots.get("adjust").and_then(|s| s.mapping.clone());
+        let mapping = self
+            .current_skin()
+            .slots
+            .get("adjust")
+            .and_then(|s| s.mapping.clone());
         if let Some(m) = mapping {
             let v = m.sample(x, y) as f64;
             if let Some(st) = self.instances.state_mut(&InstanceId::simple("adjust")) {
@@ -575,13 +593,16 @@ fn json_to_display_cmd(v: &JsonValue) -> Result<DisplayCmd, UiError> {
                 .ok_or_else(|| UiError::code("invalid_paint", "gradient missing stops"))?;
             let mut stops = Vec::with_capacity(stops_arr.len());
             for s in stops_arr {
-                let pair = s
-                    .as_array()
-                    .ok_or_else(|| UiError::code("invalid_paint", "stop must be [offset, color]"))?;
+                let pair = s.as_array().ok_or_else(|| {
+                    UiError::code("invalid_paint", "stop must be [offset, color]")
+                })?;
                 let off = pair[0].as_f64().unwrap_or(f64::NAN) as f32;
                 let col_str = pair[1].as_str().unwrap_or("#000");
                 let col = Color::parse(col_str).map_err(|e| UiError::code("invalid_color", e))?;
-                stops.push(GradientStop { offset: off, color: col });
+                stops.push(GradientStop {
+                    offset: off,
+                    color: col,
+                });
             }
             let gradient = LinearGradient {
                 angle_deg: f("angle", 45.0),

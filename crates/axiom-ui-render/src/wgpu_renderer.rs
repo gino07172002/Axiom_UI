@@ -316,9 +316,12 @@ pub fn validate_wgsl_material(wgsl_src: &str) -> Result<(), UiError> {
         naga::valid::ValidationFlags::all(),
         naga::valid::Capabilities::empty(),
     );
-    validator
-        .validate(&module)
-        .map_err(|e| UiError::code("wgsl_validation_error", format!("WGSL validation failed: {e}")))?;
+    validator.validate(&module).map_err(|e| {
+        UiError::code(
+            "wgsl_validation_error",
+            format!("WGSL validation failed: {e}"),
+        )
+    })?;
     Ok(())
 }
 
@@ -452,7 +455,10 @@ impl GlyphAtlas {
         let inv = 1.0 / ATLAS_SIZE as f32;
         let reg = AtlasRegion {
             uv_min: [x as f32 * inv, y as f32 * inv],
-            uv_max: [(x + raster.width) as f32 * inv, (y + raster.height) as f32 * inv],
+            uv_max: [
+                (x + raster.width) as f32 * inv,
+                (y + raster.height) as f32 * inv,
+            ],
             w: raster.width as f32,
             h: raster.height as f32,
             offset_x: raster.offset_x,
@@ -1133,11 +1139,13 @@ impl AxiomWgpuRenderer {
             });
         }
 
-        let root_xform = Affine2D::translate(viewport.origin_px[0], viewport.origin_px[1])
-            .compose(Affine2D::scale(viewport.scale_factor, viewport.scale_factor));
-        let base_scissor = viewport
-            .scissor_px
-            .unwrap_or([0, 0, viewport.size_px[0], viewport.size_px[1]]);
+        let root_xform = Affine2D::translate(viewport.origin_px[0], viewport.origin_px[1]).compose(
+            Affine2D::scale(viewport.scale_factor, viewport.scale_factor),
+        );
+        let base_scissor =
+            viewport
+                .scissor_px
+                .unwrap_or([0, 0, viewport.size_px[0], viewport.size_px[1]]);
 
         self.render_cmds_into(
             device,
@@ -1339,17 +1347,8 @@ impl AxiomWgpuRenderer {
                             let bounds = world.transform_rect_bounds(Rect::new(x, y, w, h));
                             let next_sc = intersect_scissor(scissor, bounds, size_px);
                             self.render_cmds_into(
-                                device,
-                                queue,
-                                encoder,
-                                target_tex,
-                                size_px,
-                                children,
-                                profile,
-                                world,
-                                next_sc,
-                                fonts,
-                                stats,
+                                device, queue, encoder, target_tex, size_px, children, profile,
+                                world, next_sc, fonts, stats,
                             )?;
                             continue;
                         }
@@ -1444,7 +1443,8 @@ impl AxiomWgpuRenderer {
                                 let expand = sh.blur * 0.45 * frac;
                                 let alpha = ((sh.color.a as f32) * (0.28 / rings as f32))
                                     .round()
-                                    .clamp(1.0, 255.0) as u8;
+                                    .clamp(1.0, 255.0)
+                                    as u8;
                                 let sh_col = Color::rgba(sh.color.r, sh.color.g, sh.color.b, alpha);
                                 let sh_shape = expand_shape_for_shadow(shape, expand);
                                 let sh_xform =
@@ -1746,11 +1746,12 @@ impl AxiomWgpuRenderer {
                                 p3: *uniforms.get("p3").unwrap_or(&0.0),
                                 _pad: 0.0,
                             };
-                            let mub = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                                label: Some("axiom_ui_mat_ub"),
-                                contents: bytemuck::bytes_of(&mu),
-                                usage: wgpu::BufferUsages::UNIFORM,
-                            });
+                            let mub =
+                                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                                    label: Some("axiom_ui_mat_ub"),
+                                    contents: bytemuck::bytes_of(&mu),
+                                    usage: wgpu::BufferUsages::UNIFORM,
+                                });
                             let mbg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                                 label: Some("axiom_ui_mat_bg"),
                                 layout: &self.material_bgl,
@@ -1769,7 +1770,8 @@ impl AxiomWgpuRenderer {
                                 contents: bytemuck::cast_slice(&mi),
                                 usage: wgpu::BufferUsages::INDEX,
                             });
-                            let view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
+                            let view =
+                                target_tex.create_view(&wgpu::TextureViewDescriptor::default());
                             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                                 label: Some("axiom_ui_mat_pass"),
                                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1879,16 +1881,7 @@ impl AxiomWgpuRenderer {
 
         // Render isolated children into `layer_tex`
         self.render_cmds_into(
-            device,
-            queue,
-            encoder,
-            &layer_tex,
-            size_px,
-            children,
-            profile,
-            world,
-            scissor,
-            fonts,
+            device, queue, encoder, &layer_tex, size_px, children, profile, world, scissor, fonts,
             stats,
         )?;
 
@@ -2085,10 +2078,26 @@ impl AxiomWgpuRenderer {
             let p1 = world.transform_point([dr.right(), dr.y]);
             let p2 = world.transform_point([dr.right(), dr.bottom()]);
             let p3 = world.transform_point([dr.x, dr.bottom()]);
-            verts.push(UiVertex { pos: p0, uv: [u0, v0], color: rgba });
-            verts.push(UiVertex { pos: p1, uv: [u1, v0], color: rgba });
-            verts.push(UiVertex { pos: p2, uv: [u1, v1], color: rgba });
-            verts.push(UiVertex { pos: p3, uv: [u0, v1], color: rgba });
+            verts.push(UiVertex {
+                pos: p0,
+                uv: [u0, v0],
+                color: rgba,
+            });
+            verts.push(UiVertex {
+                pos: p1,
+                uv: [u1, v0],
+                color: rgba,
+            });
+            verts.push(UiVertex {
+                pos: p2,
+                uv: [u1, v1],
+                color: rgba,
+            });
+            verts.push(UiVertex {
+                pos: p3,
+                uv: [u0, v1],
+                color: rgba,
+            });
             indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
         };
 
@@ -2096,18 +2105,46 @@ impl AxiomWgpuRenderer {
             let [ml, mt, mr, mb] = ns.margins.map(|m| m as f32);
             let sx = [src.x, src.x + ml, src.right() - mr, src.right()];
             let sy = [src.y, src.y + mt, src.bottom() - mb, src.bottom()];
-            let scale_x = if ml + mr > dst.w { dst.w / (ml + mr).max(1e-4) } else { 1.0 };
-            let scale_y = if mt + mb > dst.h { dst.h / (mt + mb).max(1e-4) } else { 1.0 };
-            let dx = [dst.x, dst.x + ml * scale_x, dst.right() - mr * scale_x, dst.right()];
-            let dy = [dst.y, dst.y + mt * scale_y, dst.bottom() - mb * scale_y, dst.bottom()];
+            let scale_x = if ml + mr > dst.w {
+                dst.w / (ml + mr).max(1e-4)
+            } else {
+                1.0
+            };
+            let scale_y = if mt + mb > dst.h {
+                dst.h / (mt + mb).max(1e-4)
+            } else {
+                1.0
+            };
+            let dx = [
+                dst.x,
+                dst.x + ml * scale_x,
+                dst.right() - mr * scale_x,
+                dst.right(),
+            ];
+            let dy = [
+                dst.y,
+                dst.y + mt * scale_y,
+                dst.bottom() - mb * scale_y,
+                dst.bottom(),
+            ];
             for row in 0..3 {
                 for col in 0..3 {
                     if row == 1 && col == 1 && ns.center == NineSliceCenter::Hidden {
                         continue;
                     }
                     push_quad(
-                        Rect::new(sx[col], sy[row], (sx[col + 1] - sx[col]).max(0.0), (sy[row + 1] - sy[row]).max(0.0)),
-                        Rect::new(dx[col], dy[row], (dx[col + 1] - dx[col]).max(0.0), (dy[row + 1] - dy[row]).max(0.0)),
+                        Rect::new(
+                            sx[col],
+                            sy[row],
+                            (sx[col + 1] - sx[col]).max(0.0),
+                            (sy[row + 1] - sy[row]).max(0.0),
+                        ),
+                        Rect::new(
+                            dx[col],
+                            dy[row],
+                            (dx[col + 1] - dx[col]).max(0.0),
+                            (dy[row + 1] - dy[row]).max(0.0),
+                        ),
                     );
                 }
             }

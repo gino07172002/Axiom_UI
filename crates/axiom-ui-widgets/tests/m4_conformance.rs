@@ -6,9 +6,11 @@ use axiom_ui_core::{
     anchor_scroll_fixed, fixed_visible_range, FetchState, GestureArbiter, GestureConfig,
     GestureKind, InstanceId, OffscreenEditorPolicy, Rect, TypedValue, Vec3, VirtualListController,
 };
+use axiom_ui_platform::winit::event::Ime;
 use axiom_ui_platform::{
     build_accesskit_update, AccessibleNodeInfo, ClipboardService, ImeState, MultiSurfaceManager,
 };
+use axiom_ui_render::wgpu;
 use axiom_ui_render::{AxiomWgpuRenderer, FontSystem, HeadlessGpuContext};
 use axiom_ui_widgets::{
     build_file_explorer_display_list, build_studio_editor_display_list, DockController, DropZone,
@@ -16,8 +18,6 @@ use axiom_ui_widgets::{
     TreeRow, TreeViewModel,
 };
 use std::path::PathBuf;
-use axiom_ui_platform::winit::event::Ime;
-use axiom_ui_render::wgpu;
 
 fn evidence_m4_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/evidence/m4")
@@ -42,7 +42,9 @@ fn event03_advanced_gestures_double_click_long_press_multitouch_and_focus_loss()
     let lp = arb.tick(2500);
     assert_eq!(lp.len(), 1);
     assert_eq!(lp[0].kind, GestureKind::LongPress);
-    assert!(arb.pointer_up(1, Some(&target), 80.0, 80.0, 2600).is_empty());
+    assert!(arb
+        .pointer_up(1, Some(&target), 80.0, 80.0, 2600)
+        .is_empty());
 
     // 3. Multi-touch Pinch on same target computes exact scale ratio
     arb.pointer_down(10, target.clone(), 100.0, 100.0, 3000, true, false, false);
@@ -70,7 +72,10 @@ fn virt01_and_virt02_100k_fixed_variable_async_and_editor_policies() {
         );
         assert!(r.end <= 100_000);
     }
-    assert_eq!(fixed_visible_range(0, 24.0, 100.0, 480.0, 3).unwrap().end, 0);
+    assert_eq!(
+        fixed_visible_range(0, 24.0, 100.0, 480.0, 3).unwrap().end,
+        0
+    );
 
     // Stable anchor survives insertion above (`anchorScroll(['new','a','b'],'b',5,24) == 53`)
     let keys = vec!["new".into(), "a".into(), "b".into()];
@@ -153,7 +158,8 @@ fn desk01_docking_reparent_cancel_restore_serialize_and_studio_gpu_capture() {
 
     // Real reparent: dock Console onto bottom of Inspector, then serialize & reload
     dock.begin_drag("Console").unwrap();
-    dock.dock_pane("Console", "Inspector", DropZone::Bottom).unwrap();
+    dock.dock_pane("Console", "Inspector", DropZone::Bottom)
+        .unwrap();
     assert_eq!(dock.workspace.pane_count(), 8);
     let saved = dock.to_json().unwrap();
     let restored = DockController::from_json(&saved).unwrap();
@@ -166,12 +172,48 @@ fn desk01_docking_reparent_cancel_restore_serialize_and_studio_gpu_capture() {
     // Build Studio Editor TreeView & PropertyGrid + undo
     let mut tree = TreeViewModel {
         rows: vec![
-            TreeRow { id: "scene".into(), label: "Main Scene".into(), depth: 0, has_children: true, parent: None },
-            TreeRow { id: "cam".into(), label: "Main Camera".into(), depth: 1, has_children: false, parent: Some("scene".into()) },
-            TreeRow { id: "sun".into(), label: "Directional Light".into(), depth: 1, has_children: false, parent: Some("scene".into()) },
-            TreeRow { id: "hero".into(), label: "Player Rig".into(), depth: 1, has_children: true, parent: Some("scene".into()) },
-            TreeRow { id: "mesh".into(), label: "Body Mesh".into(), depth: 2, has_children: false, parent: Some("hero".into()) },
-            TreeRow { id: "env".into(), label: "Environment".into(), depth: 1, has_children: false, parent: Some("scene".into()) },
+            TreeRow {
+                id: "scene".into(),
+                label: "Main Scene".into(),
+                depth: 0,
+                has_children: true,
+                parent: None,
+            },
+            TreeRow {
+                id: "cam".into(),
+                label: "Main Camera".into(),
+                depth: 1,
+                has_children: false,
+                parent: Some("scene".into()),
+            },
+            TreeRow {
+                id: "sun".into(),
+                label: "Directional Light".into(),
+                depth: 1,
+                has_children: false,
+                parent: Some("scene".into()),
+            },
+            TreeRow {
+                id: "hero".into(),
+                label: "Player Rig".into(),
+                depth: 1,
+                has_children: true,
+                parent: Some("scene".into()),
+            },
+            TreeRow {
+                id: "mesh".into(),
+                label: "Body Mesh".into(),
+                depth: 2,
+                has_children: false,
+                parent: Some("hero".into()),
+            },
+            TreeRow {
+                id: "env".into(),
+                label: "Environment".into(),
+                depth: 1,
+                has_children: false,
+                parent: Some("scene".into()),
+            },
         ],
         expanded: ["scene".into(), "hero".into()].into_iter().collect(),
         ..Default::default()
@@ -185,13 +227,48 @@ fn desk01_docking_reparent_cancel_restore_serialize_and_studio_gpu_capture() {
     let mut inspector = PropertyGridModel::new(
         "Player Rig (Entity #04)",
         vec![
-            PropertyField { section: "Transform".into(), key: "pos".into(), label: "Position".into(), value: TypedValue::Vec3(Vec3::new(0.0, 1.8, -4.5)) },
-            PropertyField { section: "Transform".into(), key: "rot".into(), label: "Rotation".into(), value: TypedValue::Vec3(Vec3::new(0.0, 45.0, 0.0)) },
-            PropertyField { section: "Transform".into(), key: "scale".into(), label: "Scale".into(), value: TypedValue::Vec3(Vec3::new(1.0, 1.0, 1.0)) },
-            PropertyField { section: "Mesh Renderer".into(), key: "mesh".into(), label: "Mesh".into(), value: TypedValue::String("Hero_Rig.glb".into()) },
-            PropertyField { section: "Mesh Renderer".into(), key: "mat".into(), label: "Material".into(), value: TypedValue::String("ToonLit_Default.wgsl".into()) },
-            PropertyField { section: "Physics".into(), key: "enabled".into(), label: "Enabled".into(), value: TypedValue::Bool(true) },
-            PropertyField { section: "Physics".into(), key: "mass".into(), label: "Mass (kg)".into(), value: TypedValue::Float(68.5) },
+            PropertyField {
+                section: "Transform".into(),
+                key: "pos".into(),
+                label: "Position".into(),
+                value: TypedValue::Vec3(Vec3::new(0.0, 1.8, -4.5)),
+            },
+            PropertyField {
+                section: "Transform".into(),
+                key: "rot".into(),
+                label: "Rotation".into(),
+                value: TypedValue::Vec3(Vec3::new(0.0, 45.0, 0.0)),
+            },
+            PropertyField {
+                section: "Transform".into(),
+                key: "scale".into(),
+                label: "Scale".into(),
+                value: TypedValue::Vec3(Vec3::new(1.0, 1.0, 1.0)),
+            },
+            PropertyField {
+                section: "Mesh Renderer".into(),
+                key: "mesh".into(),
+                label: "Mesh".into(),
+                value: TypedValue::String("Hero_Rig.glb".into()),
+            },
+            PropertyField {
+                section: "Mesh Renderer".into(),
+                key: "mat".into(),
+                label: "Material".into(),
+                value: TypedValue::String("ToonLit_Default.wgsl".into()),
+            },
+            PropertyField {
+                section: "Physics".into(),
+                key: "enabled".into(),
+                label: "Enabled".into(),
+                value: TypedValue::Bool(true),
+            },
+            PropertyField {
+                section: "Physics".into(),
+                key: "mass".into(),
+                label: "Mass (kg)".into(),
+                value: TypedValue::Float(68.5),
+            },
         ],
     );
     inspector.set_field("mass", TypedValue::Float(75.0));
@@ -227,14 +304,17 @@ fn desk02_and_desk03_modal_focus_ime_clipboard_multiwindow_accesskit_and_explore
     assert_eq!(fm.route_shortcut("Ctrl+S").as_deref(), Some("doc.save")); // Document overrides App
 
     fm.request_focus("tree");
-    fm.open_modal("rename_dialog", vec!["rename_input".into(), "ok_btn".into(), "cancel_btn".into()]);
+    fm.open_modal(
+        "rename_dialog",
+        vec!["rename_input".into(), "ok_btn".into(), "cancel_btn".into()],
+    );
     // Outside focus blocked while modal open
     assert!(!fm.request_focus("tree"));
     assert_eq!(fm.current_focus.as_deref(), Some("rename_input"));
     assert_eq!(fm.tab_next().as_deref(), Some("ok_btn"));
     assert_eq!(fm.tab_next().as_deref(), Some("cancel_btn"));
     assert_eq!(fm.tab_next().as_deref(), Some("rename_input")); // wraps strictly inside modal
-    // Typing suppresses plain single-key shortcuts, keeps Ctrl+ shortcuts
+                                                                // Typing suppresses plain single-key shortcuts, keeps Ctrl+ shortcuts
     fm.text_input_focused = true;
     assert_eq!(fm.route_shortcut("Delete"), None);
     assert_eq!(fm.route_shortcut("Ctrl+S").as_deref(), Some("doc.save"));
@@ -249,7 +329,9 @@ fn desk02_and_desk03_modal_focus_ime_clipboard_multiwindow_accesskit_and_explore
     ime.on_winit_ime(&Ime::Preedit("にほんご".into(), Some((0, 12))));
     input.set_ime_preedit(&ime.preedit);
     assert_eq!(input.display_text(), "Scene_にほんご");
-    let committed = ime.on_winit_ime(&Ime::Commit("日本語_繁體中文".into())).unwrap();
+    let committed = ime
+        .on_winit_ime(&Ime::Commit("日本語_繁體中文".into()))
+        .unwrap();
     input.commit_ime(&committed);
     assert_eq!(input.text, "Scene_日本語_繁體中文");
 
@@ -281,7 +363,12 @@ fn desk02_and_desk03_modal_focus_ime_clipboard_multiwindow_accesskit_and_explore
 
     let mut surfaces = MultiSurfaceManager::default();
     surfaces.register_surface(1, "Main", Rect::new(0.0, 0.0, 1280.0, 720.0), 1.0);
-    surfaces.register_surface(2, "Assets Floating", Rect::new(900.0, 100.0, 400.0, 300.0), 1.5);
+    surfaces.register_surface(
+        2,
+        "Assets Floating",
+        Rect::new(900.0, 100.0, 400.0, 300.0),
+        1.5,
+    );
     surfaces.update_dpi(2, 2.0);
     assert_eq!(surfaces.surfaces[&2].dpi_scale, 2.0);
     surfaces.begin_cross_window_drag(2, "Assets", 1, 950.0, 120.0);

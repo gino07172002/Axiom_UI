@@ -26,14 +26,20 @@ impl ExprVal {
         match self {
             Self::Num(n) if n.is_finite() => Ok(*n),
             Self::Num(_) => Err(UiError::code("nonfinite", "nonfinite numeric value")),
-            _ => Err(UiError::code("type_mismatch", format!("expected number, got {self:?}"))),
+            _ => Err(UiError::code(
+                "type_mismatch",
+                format!("expected number, got {self:?}"),
+            )),
         }
     }
 
     pub fn as_bool(&self) -> Result<bool, UiError> {
         match self {
             Self::Bool(b) => Ok(*b),
-            _ => Err(UiError::code("type_mismatch", format!("expected bool, got {self:?}"))),
+            _ => Err(UiError::code(
+                "type_mismatch",
+                format!("expected bool, got {self:?}"),
+            )),
         }
     }
 
@@ -50,7 +56,10 @@ impl ExprVal {
     pub fn as_str(&self) -> Result<&str, UiError> {
         match self {
             Self::Str(s) => Ok(s),
-            _ => Err(UiError::code("type_mismatch", format!("expected string, got {self:?}"))),
+            _ => Err(UiError::code(
+                "type_mismatch",
+                format!("expected string, got {self:?}"),
+            )),
         }
     }
 
@@ -79,10 +88,24 @@ pub enum ExprAst {
     Lit(ExprVal),
     Array(Vec<ExprAst>),
     Ref(Vec<String>),
-    Call { name: String, args: Vec<ExprAst> },
-    Unary { op: UnaryOp, expr: Box<ExprAst> },
-    Binary { op: BinOp, lhs: Box<ExprAst>, rhs: Box<ExprAst> },
-    Ternary { cond: Box<ExprAst>, then_br: Box<ExprAst>, else_br: Box<ExprAst> },
+    Call {
+        name: String,
+        args: Vec<ExprAst>,
+    },
+    Unary {
+        op: UnaryOp,
+        expr: Box<ExprAst>,
+    },
+    Binary {
+        op: BinOp,
+        lhs: Box<ExprAst>,
+        rhs: Box<ExprAst>,
+    },
+    Ternary {
+        cond: Box<ExprAst>,
+        then_br: Box<ExprAst>,
+        else_br: Box<ExprAst>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,8 +132,8 @@ pub enum BinOp {
 }
 
 const ALLOWED_FUNCTIONS: &[&str] = &[
-    "clamp", "min", "max", "abs", "round", "floor", "ceil", "cos", "sin", "angle", "mod",
-    "format", "hsl", "sector", "at", "len",
+    "clamp", "min", "max", "abs", "round", "floor", "ceil", "cos", "sin", "angle", "mod", "format",
+    "hsl", "sector", "at", "len",
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -162,7 +185,8 @@ fn lex_expr(src: &str) -> Result<Vec<Tok>, UiError> {
             out.push(Tok::Str(parsed));
             continue;
         }
-        if b.is_ascii_digit() || (b == b'.' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit()) {
+        if b.is_ascii_digit() || (b == b'.' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit())
+        {
             let start = i;
             let mut saw_dot = b == b'.';
             i += 1;
@@ -182,9 +206,9 @@ fn lex_expr(src: &str) -> Result<Vec<Tok>, UiError> {
                     break;
                 }
             }
-            let num: f64 = src[start..i]
-                .parse()
-                .map_err(|_| UiError::code("expr_syntax", format!("bad number '{}'", &src[start..i])))?;
+            let num: f64 = src[start..i].parse().map_err(|_| {
+                UiError::code("expr_syntax", format!("bad number '{}'", &src[start..i]))
+            })?;
             if !num.is_finite() {
                 return Err(UiError::code("nonfinite", "nonfinite numeric literal"));
             }
@@ -278,7 +302,10 @@ impl<'a> Parser<'a> {
     fn parse_prec(&mut self, min_bp: u8) -> Result<ExprAst, UiError> {
         self.depth += 1;
         if self.depth > MAX_EXPR_DEPTH {
-            return Err(UiError::code("expr_depth", "expression exceeded max AST depth"));
+            return Err(UiError::code(
+                "expr_depth",
+                "expression exceeded max AST depth",
+            ));
         }
         let mut lhs = self.parse_atom()?;
         while let Some(Tok::Op(op_str)) = self.peek() {
@@ -451,7 +478,10 @@ impl ExprEnv {
             return Err(UiError::code("unknown_ref", "empty reference path"));
         };
         let mut cur = self.vars.get(first).ok_or_else(|| {
-            UiError::code("unknown_ref", format!("unknown reference '{}'", path.join(".")))
+            UiError::code(
+                "unknown_ref",
+                format!("unknown reference '{}'", path.join(".")),
+            )
         })?;
         for seg in &path[1..] {
             match cur {
@@ -483,7 +513,10 @@ pub fn eval_expr(ast: &ExprAst, env: &ExprEnv) -> Result<ExprVal, UiError> {
 
 fn eval_inner(ast: &ExprAst, env: &ExprEnv, budget: &mut usize) -> Result<ExprVal, UiError> {
     if *budget == 0 {
-        return Err(UiError::code("budget_exceeded", "expression op budget exceeded"));
+        return Err(UiError::code(
+            "budget_exceeded",
+            "expression op budget exceeded",
+        ));
     }
     *budget -= 1;
 
@@ -540,8 +573,12 @@ fn eval_inner(ast: &ExprAst, env: &ExprEnv, budget: &mut usize) -> Result<ExprVa
                 BinOp::Eq => Ok(ExprVal::Bool(expr_eq(&lv, &rv))),
                 BinOp::Ne => Ok(ExprVal::Bool(!expr_eq(&lv, &rv))),
                 BinOp::Add => match (&lv, &rv) {
-                    (ExprVal::Str(a), b) => Ok(ExprVal::Str(format!("{a}{}", b.to_display_string()))),
-                    (a, ExprVal::Str(b)) => Ok(ExprVal::Str(format!("{}{b}", a.to_display_string()))),
+                    (ExprVal::Str(a), b) => {
+                        Ok(ExprVal::Str(format!("{a}{}", b.to_display_string())))
+                    }
+                    (a, ExprVal::Str(b)) => {
+                        Ok(ExprVal::Str(format!("{}{b}", a.to_display_string())))
+                    }
                     _ => {
                         let r = lv.as_num()? + rv.as_num()?;
                         check_finite(r)?;
@@ -596,7 +633,10 @@ fn check_finite(n: f64) -> Result<(), UiError> {
     if n.is_finite() {
         Ok(())
     } else {
-        Err(UiError::code("nonfinite", "expression produced nonfinite number"))
+        Err(UiError::code(
+            "nonfinite",
+            "expression produced nonfinite number",
+        ))
     }
 }
 
@@ -720,11 +760,17 @@ fn eval_builtin(name: &str, args: &[ExprVal]) -> Result<ExprVal, UiError> {
         "at" => {
             need(2)?;
             let ExprVal::List(list) = &args[0] else {
-                return Err(UiError::code("type_mismatch", "at() expects array as arg 0"));
+                return Err(UiError::code(
+                    "type_mismatch",
+                    "at() expects array as arg 0",
+                ));
             };
             let idx = args[1].as_num()?;
             if idx < 0.0 || idx.fract() != 0.0 || (idx as usize) >= list.len() {
-                return Err(UiError::code("index_out_of_bounds", format!("at() index {idx} out of range")));
+                return Err(UiError::code(
+                    "index_out_of_bounds",
+                    format!("at() index {idx} out of range"),
+                ));
             }
             Ok(list[idx as usize].clone())
         }
@@ -733,9 +779,15 @@ fn eval_builtin(name: &str, args: &[ExprVal]) -> Result<ExprVal, UiError> {
             match &args[0] {
                 ExprVal::List(l) => Ok(ExprVal::Num(l.len() as f64)),
                 ExprVal::Str(s) => Ok(ExprVal::Num(s.chars().count() as f64)),
-                _ => Err(UiError::code("type_mismatch", "len() expects array or string")),
+                _ => Err(UiError::code(
+                    "type_mismatch",
+                    "len() expects array or string",
+                )),
             }
         }
-        _ => Err(UiError::code("unknown_function", format!("unknown function '{name}'"))),
+        _ => Err(UiError::code(
+            "unknown_function",
+            format!("unknown function '{name}'"),
+        )),
     }
 }

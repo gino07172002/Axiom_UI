@@ -8,9 +8,7 @@
 //! - Atomic draft -> type/finite check -> derived geometry check -> commit (or full rollback)
 //! - Backend-neutral `DisplayList` output (renderer never switches on widget names).
 
-use crate::display_list::{
-    DisplayCmd, DisplayList, PaintFill, StrokeStyle, TextAlign,
-};
+use crate::display_list::{DisplayCmd, DisplayList, PaintFill, StrokeStyle, TextAlign};
 use crate::expr::{eval_expr, parse_expr, ExprAst, ExprEnv, ExprVal};
 use crate::types::{Color, ColorProfile, Shape, UiError};
 use indexmap::{IndexMap, IndexSet};
@@ -88,12 +86,18 @@ impl ComposableProgram {
         for top in &lines {
             let toks = split_line(&top.text)?;
             if toks.len() < 2 {
-                return Err(UiError::code("syntax_error", format!("bad declaration '{}'", top.text)));
+                return Err(UiError::code(
+                    "syntax_error",
+                    format!("bad declaration '{}'", top.text),
+                ));
             }
             let kind = toks[0].as_str();
             let name = &toks[1];
             if !valid_name(name) {
-                return Err(UiError::code("invalid_name", format!("invalid name '{name}'")));
+                return Err(UiError::code(
+                    "invalid_name",
+                    format!("invalid name '{name}'"),
+                ));
             }
             if kind == "behavior" {
                 if new_behaviors.contains_key(name) {
@@ -148,7 +152,10 @@ impl ComposableProgram {
                     .parse()
                     .map_err(|_| UiError::code("invalid_dimensions", "bad widget height"))?;
                 if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
-                    return Err(UiError::code("invalid_dimensions", "dimensions must be > 0"));
+                    return Err(UiError::code(
+                        "invalid_dimensions",
+                        "dimensions must be > 0",
+                    ));
                 }
                 let mut initial_state = IndexMap::new();
                 let mut node_lines = Vec::new();
@@ -228,7 +235,10 @@ pub struct DispatchTrace {
     pub state: IndexMap<String, ExprVal>,
 }
 
-type NodeDefEntry = (Vec<CompiledBehaviorUse>, IndexMap<String, Vec<BehaviorCommand>>);
+type NodeDefEntry = (
+    Vec<CompiledBehaviorUse>,
+    IndexMap<String, Vec<BehaviorCommand>>,
+);
 
 /// Composable widget runtime executing bounded behaviors & emitting validated `DisplayList`s.
 #[derive(Debug, Clone)]
@@ -249,10 +259,9 @@ pub struct ComposableRuntime {
 
 impl ComposableRuntime {
     pub fn new(program: ComposableProgram, widget_name: &str) -> Result<Self, UiError> {
-        let def = program
-            .widgets
-            .get(widget_name)
-            .ok_or_else(|| UiError::code("unknown_widget", format!("unknown widget '{widget_name}'")))?;
+        let def = program.widgets.get(widget_name).ok_or_else(|| {
+            UiError::code("unknown_widget", format!("unknown widget '{widget_name}'"))
+        })?;
         let state = def.initial_state.clone();
         let mut rt = Self {
             program,
@@ -309,7 +318,9 @@ impl ComposableRuntime {
                         children,
                     } => {
                         let cnt_f = eval_expr(count, &env)?.as_num()?;
-                        if cnt_f < 0.0 || cnt_f.fract() != 0.0 || (cnt_f as usize) > MAX_REPEAT_COUNT
+                        if cnt_f < 0.0
+                            || cnt_f.fract() != 0.0
+                            || (cnt_f as usize) > MAX_REPEAT_COUNT
                         {
                             return Err(UiError::code(
                                 "invalid_repeat",
@@ -360,17 +371,26 @@ impl ComposableRuntime {
                         // Validate derived geometric positivity where applicable
                         if let Some(ExprVal::Num(w)) = evaluated.get("w") {
                             if !w.is_finite() || *w < 0.0 {
-                                return Err(UiError::code("invalid_geometry", "negative/nonfinite width"));
+                                return Err(UiError::code(
+                                    "invalid_geometry",
+                                    "negative/nonfinite width",
+                                ));
                             }
                         }
                         if let Some(ExprVal::Num(h)) = evaluated.get("h") {
                             if !h.is_finite() || *h < 0.0 {
-                                return Err(UiError::code("invalid_geometry", "negative/nonfinite height"));
+                                return Err(UiError::code(
+                                    "invalid_geometry",
+                                    "negative/nonfinite height",
+                                ));
                             }
                         }
                         if let Some(ExprVal::Num(r)) = evaluated.get("r") {
                             if !r.is_finite() || *r < 0.0 {
-                                return Err(UiError::code("invalid_geometry", "negative/nonfinite radius"));
+                                return Err(UiError::code(
+                                    "invalid_geometry",
+                                    "negative/nonfinite radius",
+                                ));
                             }
                         }
 
@@ -467,7 +487,13 @@ impl ComposableRuntime {
                         continue;
                     }
                     dl.push(DisplayCmd::DrawGeometry {
-                        shape: Shape::rounded_rect(num("x", 0.0), num("y", 0.0), w, h, num("radius", 0.0)),
+                        shape: Shape::rounded_rect(
+                            num("x", 0.0),
+                            num("y", 0.0),
+                            w,
+                            h,
+                            num("radius", 0.0),
+                        ),
                         fill,
                         stroke,
                         shadow: None,
@@ -603,7 +629,10 @@ impl ComposableRuntime {
                 for c in cmds {
                     if let Some(param_name) = c.target.strip_prefix('$') {
                         let mapped_target = u.fields.get(param_name).cloned().ok_or_else(|| {
-                            UiError::code("unknown_target", format!("unmapped target '{param_name}'"))
+                            UiError::code(
+                                "unknown_target",
+                                format!("unmapped target '{param_name}'"),
+                            )
                         })?;
                         tasks.push(Task {
                             cmd: c.clone(),
@@ -840,7 +869,11 @@ fn parse_indented(src: &str) -> Result<Vec<LineNode>, UiError> {
     build_nodes(&rows, &mut i, 0)
 }
 
-fn build_nodes(rows: &[(usize, String)], idx: &mut usize, expected: usize) -> Result<Vec<LineNode>, UiError> {
+fn build_nodes(
+    rows: &[(usize, String)],
+    idx: &mut usize,
+    expected: usize,
+) -> Result<Vec<LineNode>, UiError> {
     let mut out = Vec::new();
     while *idx < rows.len() {
         let (ind, ref txt) = rows[*idx];
@@ -940,10 +973,16 @@ fn parse_prop_exprs(toks: &[String]) -> Result<IndexMap<String, ExprAst>, UiErro
     let mut out = IndexMap::new();
     for t in toks {
         let Some((k, v)) = t.split_once('=') else {
-            return Err(UiError::code("syntax_error", format!("expected key=expr, got '{t}'")));
+            return Err(UiError::code(
+                "syntax_error",
+                format!("expected key=expr, got '{t}'"),
+            ));
         };
         if !valid_name(k) || out.contains_key(k) {
-            return Err(UiError::code("invalid_property", format!("bad/duplicate prop '{k}'")));
+            return Err(UiError::code(
+                "invalid_property",
+                format!("bad/duplicate prop '{k}'"),
+            ));
         }
         out.insert(k.to_string(), parse_expr(v)?);
     }
@@ -961,14 +1000,25 @@ fn allowed_props_for(prim: &str) -> Option<&'static [&'static str]> {
     }
 }
 
-const VALID_EVENTS: &[&str] = &["press", "drag", "dragstart", "click", "release", "cancel", "key"];
+const VALID_EVENTS: &[&str] = &[
+    "press",
+    "drag",
+    "dragstart",
+    "click",
+    "release",
+    "cancel",
+    "key",
+];
 
 fn parse_handlers(nodes: &[LineNode]) -> Result<IndexMap<String, Vec<BehaviorCommand>>, UiError> {
     let mut out = IndexMap::new();
     for n in nodes {
         let toks = split_line(&n.text)?;
         if toks.len() < 2 || toks[0] != "on" {
-            return Err(UiError::code("syntax_error", format!("expected 'on <event>:', got '{}'", n.text)));
+            return Err(UiError::code(
+                "syntax_error",
+                format!("expected 'on <event>:', got '{}'", n.text),
+            ));
         }
         if n.children.is_empty() {
             return Err(UiError::code("syntax_error", "empty event handler"));
@@ -979,10 +1029,16 @@ fn parse_handlers(nodes: &[LineNode]) -> Result<IndexMap<String, Vec<BehaviorCom
                 return Err(UiError::code("syntax_error", "set command must be leaf"));
             }
             let Some(rest) = c.text.strip_prefix("set ") else {
-                return Err(UiError::code("syntax_error", format!("expected 'set ...', got '{}'", c.text)));
+                return Err(UiError::code(
+                    "syntax_error",
+                    format!("expected 'set ...', got '{}'", c.text),
+                ));
             };
             let Some((lhs, rhs)) = rest.split_once('=') else {
-                return Err(UiError::code("syntax_error", "expected 'set target = expr'"));
+                return Err(UiError::code(
+                    "syntax_error",
+                    "expected 'set target = expr'",
+                ));
             };
             cmds.push(BehaviorCommand {
                 target: lhs.trim().to_string(),
@@ -1007,11 +1063,17 @@ fn parse_widget_nodes(lines: &[LineNode]) -> Result<Vec<WidgetNodeDef>, UiError>
     for c in lines {
         let toks = split_line(&c.text)?;
         if toks.len() < 2 {
-            return Err(UiError::code("syntax_error", format!("bad node line '{}'", c.text)));
+            return Err(UiError::code(
+                "syntax_error",
+                format!("bad node line '{}'", c.text),
+            ));
         }
         if toks[0] == "repeat" {
             if toks.len() != 3 || !valid_name(&toks[1]) {
-                return Err(UiError::code("syntax_error", "expected 'repeat <var> <count>:'"));
+                return Err(UiError::code(
+                    "syntax_error",
+                    "expected 'repeat <var> <count>:'",
+                ));
             }
             out.push(WidgetNodeDef::Repeat {
                 var: toks[1].clone(),
@@ -1023,10 +1085,19 @@ fn parse_widget_nodes(lines: &[LineNode]) -> Result<Vec<WidgetNodeDef>, UiError>
         let prim = &toks[0];
         let id = &toks[1];
         let Some(allowed) = allowed_props_for(prim) else {
-            return Err(UiError::code("unknown_primitive", format!("unknown primitive '{prim}'")));
+            return Err(UiError::code(
+                "unknown_primitive",
+                format!("unknown primitive '{prim}'"),
+            ));
         };
-        if !id.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-') {
-            return Err(UiError::code("invalid_id", format!("invalid primitive id '{id}'")));
+        if !id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+        {
+            return Err(UiError::code(
+                "invalid_id",
+                format!("invalid primitive id '{id}'"),
+            ));
         }
         let props = parse_prop_exprs(&toks[2..])?;
         for k in props.keys() {
@@ -1126,7 +1197,10 @@ fn validate_widget_nodes(
                             if let Some(pname) = c.target.strip_prefix('$') {
                                 target_params.insert(pname.to_string());
                                 let mapped = u.fields.get(pname).ok_or_else(|| {
-                                    UiError::code("unknown_state", format!("unknown param '{pname}'"))
+                                    UiError::code(
+                                        "unknown_state",
+                                        format!("unknown param '{pname}'"),
+                                    )
                                 })?;
                                 if !state.contains_key(mapped) {
                                     return Err(UiError::code(
@@ -1144,7 +1218,10 @@ fn validate_widget_nodes(
                             } else {
                                 return Err(UiError::code(
                                     "invalid_behavior_target",
-                                    format!("behavior write target must use $param or p.field: '{}'", c.target),
+                                    format!(
+                                        "behavior write target must use $param or p.field: '{}'",
+                                        c.target
+                                    ),
                                 ));
                             }
                         }

@@ -11,7 +11,9 @@ pub use desktop::{
     ModalScope, PropertyField, PropertyGridModel, ShortcutScope, TextInputModel, TreeRow,
     TreeViewModel,
 };
-pub use dock::{DockController, DockDragPreview, DockNode, DockWorkspace, DropZone, FloatingPane, SplitAxis};
+pub use dock::{
+    DockController, DockDragPreview, DockNode, DockWorkspace, DropZone, FloatingPane, SplitAxis,
+};
 pub use slices::{
     build_aaa_game_ui_display_list, build_responsive_dashboard, DashboardData, PathLayout,
     RadialLayout,

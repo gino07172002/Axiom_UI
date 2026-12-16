@@ -7,11 +7,11 @@
 
 use axiom_ui_core::{
     dispatch_event, parse_expr, parse_skins_json, resolve_property, state_map, validate_skin,
-    AnimComposeMode, AnimOverlay, AxisMapping, CascadeInput, Catalog, ColorProfile,
-    ComposableProgram, ComposableRuntime, EventPhase, ExprVal, GestureArbiter, GestureConfig,
-    GestureKind, InstanceId, InstanceSpec, InstanceTree, InteractionState, LifecycleEvent,
-    NodeKindSpec, PropertySpec, PropertyValidator, ReactiveGraph, RecognizerState, Shape,
-    SkinEventLog, SkinnedControlPair, TypedValue, ValueType, AnimationSupport, DirtyFlags,
+    AnimComposeMode, AnimOverlay, AnimationSupport, AxisMapping, CascadeInput, Catalog,
+    ColorProfile, ComposableProgram, ComposableRuntime, DirtyFlags, EventPhase, ExprVal,
+    GestureArbiter, GestureConfig, GestureKind, InstanceId, InstanceSpec, InstanceTree,
+    InteractionState, LifecycleEvent, NodeKindSpec, PropertySpec, PropertyValidator, ReactiveGraph,
+    RecognizerState, Shape, SkinEventLog, SkinnedControlPair, TypedValue, ValueType,
 };
 use indexmap::{IndexMap, IndexSet};
 use std::path::PathBuf;
@@ -100,9 +100,15 @@ fn life01_and_life02_keyed_identity_unmount_cancel_and_order() {
     assert_eq!(
         mount_ev,
         vec![
-            LifecycleEvent::Mount { id: InstanceId::simple("root") },
-            LifecycleEvent::Mount { id: InstanceId::simple("parent") },
-            LifecycleEvent::Mount { id: InstanceId::simple("child") },
+            LifecycleEvent::Mount {
+                id: InstanceId::simple("root")
+            },
+            LifecycleEvent::Mount {
+                id: InstanceId::simple("parent")
+            },
+            LifecycleEvent::Mount {
+                id: InstanceId::simple("child")
+            },
         ]
     );
 
@@ -178,8 +184,14 @@ fn prop01_and_prop02_cascade_provenance_disabled_gate_and_animation_overlay() {
         defaults: state_map(&[("opacity", TypedValue::Float(1.0))]),
         theme: state_map(&[("opacity", TypedValue::Float(0.8))]),
         styles: vec![
-            ("Base".into(), state_map(&[("opacity", TypedValue::Float(0.7))])),
-            ("Hi".into(), state_map(&[("opacity", TypedValue::Float(0.65))])),
+            (
+                "Base".into(),
+                state_map(&[("opacity", TypedValue::Float(0.7))]),
+            ),
+            (
+                "Hi".into(),
+                state_map(&[("opacity", TypedValue::Float(0.65))]),
+            ),
         ],
         local: state_map(&[("opacity", TypedValue::Float(0.6))]),
         binding: state_map(&[("opacity", TypedValue::Float(0.5))]),
@@ -227,19 +239,31 @@ fn prop01_and_prop02_cascade_provenance_disabled_gate_and_animation_overlay() {
         ..Default::default()
     };
     near(
-        resolve_property("opacity", &anim_in).unwrap().value.as_f64().unwrap(),
+        resolve_property("opacity", &anim_in)
+            .unwrap()
+            .value
+            .as_f64()
+            .unwrap(),
         0.2,
     );
     anim_in
         .binding
         .insert("opacity".into(), TypedValue::Float(0.8));
     near(
-        resolve_property("opacity", &anim_in).unwrap().value.as_f64().unwrap(),
+        resolve_property("opacity", &anim_in)
+            .unwrap()
+            .value
+            .as_f64()
+            .unwrap(),
         0.4,
     );
     anim_in.animations.clear();
     near(
-        resolve_property("opacity", &anim_in).unwrap().value.as_f64().unwrap(),
+        resolve_property("opacity", &anim_in)
+            .unwrap()
+            .value
+            .as_f64()
+            .unwrap(),
         0.8,
     );
 
@@ -269,7 +293,11 @@ fn prop01_and_prop02_cascade_provenance_disabled_gate_and_animation_overlay() {
     ];
     // (0.2 + 0.1) * 2.0 = 0.6
     near(
-        resolve_property("opacity", &anim_in).unwrap().value.as_f64().unwrap(),
+        resolve_property("opacity", &anim_in)
+            .unwrap()
+            .value
+            .as_f64()
+            .unwrap(),
         0.6,
     );
 }
@@ -311,7 +339,12 @@ fn bind01_reactive_topological_eval_cycles_and_writable_ref_auth() {
     assert_eq!(committed.len(), 1);
     assert_eq!(committed[0].value, TypedValue::Float(5.0));
     near(
-        g.evaluate_all().unwrap().get("z").unwrap().as_f64().unwrap(),
+        g.evaluate_all()
+            .unwrap()
+            .get("z")
+            .unwrap()
+            .as_f64()
+            .unwrap(),
         16.0,
     );
 }
@@ -402,9 +435,21 @@ fn event01_and_event02_routing_capture_and_gesture_arbitration() {
     let drag_acts = arb.pointer_move(1, 25.0, 10.0);
     assert_eq!(drag_acts.len(), 1);
     assert_eq!(drag_acts[0].kind, GestureKind::Drag);
-    assert_eq!(arb.state_of(1, GestureKind::Click), Some(RecognizerState::Rejected));
+    assert_eq!(
+        arb.state_of(1, GestureKind::Click),
+        Some(RecognizerState::Rejected)
+    );
     // Competing pointer 2 cannot hijack active drag
-    arb.pointer_down(2, InstanceId::simple("b"), 0.0, 0.0, 610, true, false, false);
+    arb.pointer_down(
+        2,
+        InstanceId::simple("b"),
+        0.0,
+        0.0,
+        610,
+        true,
+        false,
+        false,
+    );
     assert!(arb.pointer_move(2, 50.0, 50.0).is_empty());
     arb.cancel_pointer(2);
     assert_eq!(arb.active_owner().map(|(id, _)| id), Some(1));
@@ -416,7 +461,10 @@ fn event01_and_event02_routing_capture_and_gesture_arbitration() {
     let scr = arb.pointer_move(3, 11.0, 28.0);
     assert_eq!(scr.len(), 1);
     assert_eq!(scr[0].kind, GestureKind::Scroll);
-    assert_eq!(arb.state_of(3, GestureKind::Drag), Some(RecognizerState::Rejected));
+    assert_eq!(
+        arb.state_of(3, GestureKind::Drag),
+        Some(RecognizerState::Rejected)
+    );
     assert!(arb.pointer_up(3, Some(&btn), 11.0, 28.0, 840).is_empty());
 
     // 4. Cancel suppresses click
@@ -470,8 +518,14 @@ fn skin01_skin02_skin03_five_skins_105_samples_live_swap_and_rollback() {
         near(pair.value(), 1.0);
         // Accessible roles remain independent of skin (`SKIN-03`)
         let snap = pair.snapshot();
-        assert_eq!(snap.accessible_roles.get("activate").map(String::as_str), Some("button"));
-        assert_eq!(snap.accessible_roles.get("adjust").map(String::as_str), Some("slider"));
+        assert_eq!(
+            snap.accessible_roles.get("activate").map(String::as_str),
+            Some("button")
+        );
+        assert_eq!(
+            snap.accessible_roles.get("adjust").map(String::as_str),
+            Some("slider")
+        );
     }
 
     // SKIN-02: Live skin swap preserves state & focus; cancels old capture so stale release cannot activate
@@ -492,7 +546,10 @@ fn skin01_skin02_skin03_five_skins_105_samples_live_swap_and_rollback() {
     pair2.pointer_up(88.0, 78.0, 9);
     assert_eq!(pair2.count(), 0);
     assert!(pair2.instances.capture.is_empty());
-    assert!(pair2.log.iter().any(|e| matches!(e, SkinEventLog::Cancel(_))));
+    assert!(pair2
+        .log
+        .iter()
+        .any(|e| matches!(e, SkinEventLog::Cancel(_))));
 
     // Failed skin swap leaves prior skin, state, and capture completely intact
     let mut skins_with_bad = skins.clone();
@@ -541,11 +598,15 @@ fn beh01_and_beh02_516_equivalence_widgets_private_state_and_atomic_rollback() {
     // Verify all 7 v0.4 widgets work identically in Rust runtime & emit validated DisplayLists
     // Slider
     let mut slider = ComposableRuntime::new(prog.clone(), "Slider").unwrap();
-    slider.pointer("down", Some("touch"), 100.0, 73.0, 1).unwrap();
+    slider
+        .pointer("down", Some("touch"), 100.0, 73.0, 1)
+        .unwrap();
     slider.pointer("move", None, 400.0, 73.0, 1).unwrap();
     slider.pointer("up", None, 400.0, 73.0, 1).unwrap();
     near(slider.state["value"].as_num().unwrap(), 1.0);
-    slider.pointer("down", Some("touch"), 160.0, 73.0, 1).unwrap();
+    slider
+        .pointer("down", Some("touch"), 160.0, 73.0, 1)
+        .unwrap();
     slider.pointer("up", Some("touch"), 160.0, 73.0, 1).unwrap();
     slider.key("ArrowRight").unwrap();
     near(slider.state["value"].as_num().unwrap(), 0.55);
@@ -559,19 +620,31 @@ fn beh01_and_beh02_516_equivalence_widgets_private_state_and_atomic_rollback() {
     // ColorPicker atomic dual-write + nested repeat 245 unique nodes
     let mut picker = ComposableRuntime::new(prog.clone(), "ColorPicker").unwrap();
     assert_eq!(picker.nodes.len(), 245);
-    picker.pointer("down", Some("pick"), 116.0, 75.0, 1).unwrap();
+    picker
+        .pointer("down", Some("pick"), 116.0, 75.0, 1)
+        .unwrap();
     picker.pointer("up", Some("pick"), 116.0, 75.0, 1).unwrap();
     near(picker.state["hue"].as_num().unwrap(), 180.0);
     near(picker.state["light"].as_num().unwrap(), 50.0);
 
     // RadialMenu drag suppresses click & cancel suppresses click
     let mut radial = ComposableRuntime::new(prog.clone(), "RadialMenu").unwrap();
-    radial.pointer("down", Some("wedge/i:4"), 0.0, 0.0, 1).unwrap();
-    radial.pointer("move", Some("wedge/i:4"), 10.0, 0.0, 1).unwrap();
-    radial.pointer("up", Some("wedge/i:4"), 10.0, 0.0, 1).unwrap();
+    radial
+        .pointer("down", Some("wedge/i:4"), 0.0, 0.0, 1)
+        .unwrap();
+    radial
+        .pointer("move", Some("wedge/i:4"), 10.0, 0.0, 1)
+        .unwrap();
+    radial
+        .pointer("up", Some("wedge/i:4"), 10.0, 0.0, 1)
+        .unwrap();
     near(radial.state["active"].as_num().unwrap(), 0.0);
-    radial.pointer("down", Some("wedge/i:4"), 0.0, 0.0, 1).unwrap();
-    radial.pointer("up", Some("wedge/i:4"), 0.0, 0.0, 1).unwrap();
+    radial
+        .pointer("down", Some("wedge/i:4"), 0.0, 0.0, 1)
+        .unwrap();
+    radial
+        .pointer("up", Some("wedge/i:4"), 0.0, 0.0, 1)
+        .unwrap();
     near(radial.state["active"].as_num().unwrap(), 4.0);
 
     // Timeline playhead + independent keyframes
@@ -579,7 +652,8 @@ fn beh01_and_beh02_516_equivalence_widgets_private_state_and_atomic_rollback() {
     tl.pointer("down", Some("scrub"), 160.0, 50.0, 1).unwrap();
     tl.pointer("up", Some("scrub"), 160.0, 50.0, 1).unwrap();
     near(tl.state["time"].as_num().unwrap(), 0.5);
-    tl.pointer("down", Some("a"), 22.0 + 276.0 * 0.17, 91.0, 1).unwrap();
+    tl.pointer("down", Some("a"), 22.0 + 276.0 * 0.17, 91.0, 1)
+        .unwrap();
     tl.pointer("move", None, 229.0, 91.0, 1).unwrap();
     tl.pointer("up", None, 229.0, 91.0, 1).unwrap();
     near(tl.state["keyA"].as_num().unwrap(), 0.75);
@@ -594,8 +668,10 @@ fn beh01_and_beh02_516_equivalence_widgets_private_state_and_atomic_rollback() {
     }
 
     // BEH-01: 516 shared-vs-inline equivalence cases across all 64 controls (control0..control63)
-    let shared_src = std::fs::read_to_string(fixtures_dir().join("v04/bench_64_shared.aul")).unwrap();
-    let inline_src = std::fs::read_to_string(fixtures_dir().join("v04/bench_64_inline.aul")).unwrap();
+    let shared_src =
+        std::fs::read_to_string(fixtures_dir().join("v04/bench_64_shared.aul")).unwrap();
+    let inline_src =
+        std::fs::read_to_string(fixtures_dir().join("v04/bench_64_inline.aul")).unwrap();
     let p_shared = ComposableProgram::compile(&shared_src).unwrap();
     let p_inline = ComposableProgram::compile(&inline_src).unwrap();
     let sample_xs = [0.0f32, 24.0, 75.0, 160.0, 210.0, 296.0, 350.0, 410.0];
