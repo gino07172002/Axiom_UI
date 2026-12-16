@@ -1,0 +1,14 @@
+[package]
+name = "axiom-ui-authoring"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "AUL parser/formatter, compiler, transactional patch store, persistence, and bounded AI inspection API"
+
+[dependencies]
+axiom-ui-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+sha2.workspace = true
+indexmap.workspace = true

@@ -1,0 +1,20 @@
+[package]
+name = "axiom-ui-widgets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Composable Desktop/Web/Game widget catalog, Docking workspace serializer, VirtualList, and 5 declarative visual skins"
+
+[dependencies]
+axiom-ui-core.workspace = true
+axiom-ui-authoring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+indexmap.workspace = true
+unicode-segmentation.workspace = true
+
+[dev-dependencies]
+axiom-ui-render.workspace = true
+axiom-ui-platform.workspace = true
+png.workspace = true

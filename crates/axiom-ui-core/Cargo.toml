@@ -1,0 +1,17 @@
+[package]
+name = "axiom-ui-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Backend-neutral Typed UI IR, retained runtime, layout, hit-testing, expression/behavior VM, skin contract, and Display List IR"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+glam.workspace = true
+bitflags.workspace = true
+indexmap.workspace = true
+smallvec.workspace = true
+unicode-segmentation.workspace = true
+unicode-width.workspace = true

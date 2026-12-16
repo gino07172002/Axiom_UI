@@ -1,0 +1,8 @@
+/target
+**/*.rs.bk
+*.pdb
+# Keep uncompressed local logo PNG untracked; README uses compressed assets/axiom-ui-logo.jpg
+Axiom UI Anime Tech Sticker.png
+*.log
+.DS_Store
+Thumbs.db

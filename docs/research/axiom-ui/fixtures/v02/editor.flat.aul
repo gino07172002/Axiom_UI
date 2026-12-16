@@ -1,0 +1,64 @@
+use Studio
+Window #editor:
+  Row .menubar:
+    Text "AXIOM" .brand
+    for label in @menus:
+      Button @label .menu -> menu(label)
+    Spacer
+    Text "Sandbox / main" .muted
+  Row .toolbar:
+    for tool in @tools:
+      Button @tool .tool -> tool(tool)
+    Spacer
+    Button "▶  Play" .play -> play
+    Spacer
+    Text "Perspective  ▾" .muted
+  Row fill gap=1:
+    Column .hierarchy w=225:
+      Text "HIERARCHY" .panelTitle
+      Input #search "Search entities" <-> filter
+      for entity in @entities:
+        Button @entity.name .tree -> select(entity.name)
+      Spacer
+      Text "8 entities  •  Main Scene" .foot
+    Column fill gap=1:
+      Row .tabs:
+        Text "Scene" .activeTab
+        Text "Game" .tab
+        Spacer
+        Text "Local   Pivot   ▾" .muted
+      Viewport .scene fill
+      Column .console h=132:
+        Row .tabs:
+          Text "Console" .activeTab
+          Text "Assets" .tab
+          Spacer
+          Button "Clear" .menu -> clear
+        for log in @logs:
+          Text @log .log
+    Column .inspector w=285:
+      Text "INSPECTOR" .panelTitle
+      Text @selected .entityTitle
+      Text "Transform" .section
+      for axis in @axes:
+        Row .property:
+          Text @axis w=77
+          for v in @values:
+            Input @v .number fill
+      Text "Mesh Renderer" .section
+      Row .property:
+        Text "Mesh" w=77
+        Text "Cube.mesh" .field fill
+      Row .property:
+        Text "Material" w=77
+        Text "Default.mat" .field fill
+      Text "Physics" .section
+      Row .property:
+        Text "Enabled" fill
+        Toggle <-> physics
+      Button "Add Component" .add -> add
+      Spacer
+  Row .status:
+    Text "●  Ready" .good
+    Spacer
+    Text @status

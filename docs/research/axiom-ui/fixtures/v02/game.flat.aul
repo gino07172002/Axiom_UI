@@ -1,0 +1,33 @@
+use Arcane
+Screen #game:
+  Stack fill:
+    Viewport .world fill
+    Box .vignette fill
+    Column .gameInfo anchor=left w=350 gap=12:
+      Text "ASTRAL ARMORY   /   03" .eyebrow
+      Text @weapon.name .hero
+      Text @weapon.type .gold
+      Text "✦ ✦ ✦ ✦ ✦" .stars
+      Text @weapon.desc .description
+      Box .divider h=1
+      for stat in @weapon.stats:
+        Row .stat center:
+          Text @stat.label fill
+          Text @stat.value .statValue
+      Row gap=10:
+        Button "Equip" #equip .goldButton bg=linear(110deg,#aa8248,#e3cb8e,#ae8548) -> equip:
+          hover scale=1.04 glow=18
+          pressed scale=.97
+          transition scale 150ms
+        Button "Details" .outline -> details
+      Text @status .gold
+    Row .gameTop anchor=top-right gap=12:
+      Text "✦  12,480" .currency blur=10
+      Button "×" .close -> close
+    Row .inventory anchor=bottom gap=10:
+      for item in @weapons:
+        Column .item gap=5 -> weapon(item.name):
+          Icon @item.icon .itemIcon
+          Text @item.name .itemName
+          Text @item.type .smallGold
+    Text "A / D  SWITCH     •     ENTER  EQUIP" .gameHint anchor=bottom-right

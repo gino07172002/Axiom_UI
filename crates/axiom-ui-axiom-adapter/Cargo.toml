@@ -1,0 +1,18 @@
+[package]
+name = "axiom-ui-axiom-adapter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Axiom Game Engine ui.document v1/v2 lowering adapter, RuntimeCommand bus, observe.ui_layout projection, and egui fallback boundary"
+
+[dependencies]
+axiom-ui-core.workspace = true
+axiom-ui-authoring.workspace = true
+axiom-ui-widgets.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+indexmap.workspace = true
+
+[dev-dependencies]
+axiom-ui-render.workspace = true

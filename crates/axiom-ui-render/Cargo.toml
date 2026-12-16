@@ -1,0 +1,23 @@
+[package]
+name = "axiom-ui-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Backend-neutral Display List lowering, CPU sRGB/linear Reference Renderer, and Native wgpu 24 GPU Renderer"
+
+[dependencies]
+axiom-ui-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+glam.workspace = true
+bytemuck.workspace = true
+pollster.workspace = true
+wgpu.workspace = true
+naga.workspace = true
+ab_glyph.workspace = true
+ttf-parser.workspace = true
+png.workspace = true
+unicode-segmentation.workspace = true
+indexmap.workspace = true

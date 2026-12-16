@@ -1,0 +1,7 @@
+use Studio
+Window:
+  Row:
+    Button .menu w=96 h=24 "Action 1" -> run
+    Button .menu w=96 h=24 "Action 2" -> run
+    Button .menu w=96 h=24 "Action 3" -> run
+    Button .menu w=96 h=24 "Action 4" -> run

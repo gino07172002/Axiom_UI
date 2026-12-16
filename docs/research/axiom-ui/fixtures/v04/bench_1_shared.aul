@@ -1,0 +1,7 @@
+behavior ScrubX target lo hi:
+  on press drag:
+    set $target = clamp((e.x-b.lo)/(b.hi-b.lo),0,1)
+widget Bench 320 152:
+  state v0=0
+  Rect control0 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    use ScrubX target=v0 lo=24 hi=296

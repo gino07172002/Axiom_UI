@@ -1,0 +1,20 @@
+use Studio
+Window:
+  Row:
+    with Button .menu w=96 h=24:
+      "Action 1" -> run
+      "Action 2" -> run
+      "Action 3" -> run
+      "Action 4" -> run
+      "Action 5" -> run
+      "Action 6" -> run
+      "Action 7" -> run
+      "Action 8" -> run
+      "Action 9" -> run
+      "Action 10" -> run
+      "Action 11" -> run
+      "Action 12" -> run
+      "Action 13" -> run
+      "Action 14" -> run
+      "Action 15" -> run
+      "Action 16" -> run

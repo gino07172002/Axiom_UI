@@ -1,0 +1,52 @@
+use Modern
+component MetricCard(metric:ref):
+  Column .card gap=8 radius=10:
+    Text @metric.label .muted
+    Text @metric.value .metric
+    Text @metric.change .good
+Window #dashboard:
+  Row fill:
+    Column .sidebar w=205 gap=8:
+      Text "◈  Northstar" .brand
+      Text "WORKSPACE" .eyebrow
+      for nav in @nav:
+        Button @nav .nav -> navigate(nav)
+      Spacer
+      Text "Axiom UI / Preview" .muted
+    Scroll .content fill pad=26 gap=18:
+      Row center:
+        Column fill gap=4:
+          Text #overview "Overview" .heading
+          Text "Track the performance of your workspace." .muted
+        Button "Last 30 days  ▾" .secondary -> period
+      Grid cols=3 gap=14:
+        for metric in @metrics:
+          MetricCard @metric
+      Grid cols=[2fr,1fr] gap=14:
+        Column .card gap=14:
+          Row center:
+            Text "Revenue trend" .subhead
+            Spacer
+            Text "●  Revenue" .legend
+          Chart .chart h=180
+        Column .card gap=14:
+          Text "Traffic sources" .subhead
+          Donut .donut h=180
+          Row center:
+            Text "Direct  56%" .muted
+            Spacer
+            Text "Other  44%" .muted
+      Column .card gap=10:
+        Row center:
+          Text "Recent transactions" .subhead
+          Spacer
+          Button "View all" .secondary -> all
+        Row .tableHead:
+          Text "Customer" fill
+          Text "Status" w=100
+          Text "Amount" w=90
+        for tx in @transactions:
+          Row .tableRow:
+            Text @tx.name fill
+            Text @tx.status .badge w=100
+            Text @tx.amount w=90

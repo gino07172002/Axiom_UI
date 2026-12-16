@@ -1,0 +1,18 @@
+[package]
+name = "axiom-ui-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "winit 0.30 window/DPI/IME/cursor adapter, arboard clipboard, accesskit accessibility, and multi-window surface manager"
+
+[dependencies]
+axiom-ui-core.workspace = true
+axiom-ui-render.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+winit.workspace = true
+wgpu.workspace = true
+pollster.workspace = true
+arboard.workspace = true
+accesskit.workspace = true
+indexmap.workspace = true

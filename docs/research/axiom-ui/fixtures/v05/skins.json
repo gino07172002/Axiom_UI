@@ -1,0 +1,695 @@
+{
+  "Classic": {
+    "slots": {
+      "activate": {
+        "role": "button",
+        "hit": {
+          "kind": "rect",
+          "x": 24,
+          "y": 47,
+          "w": 272,
+          "h": 36
+        }
+      },
+      "adjust": {
+        "role": "slider",
+        "hit": {
+          "kind": "rect",
+          "x": 20,
+          "y": 106,
+          "w": 280,
+          "h": 48
+        },
+        "mapping": {
+          "axis": "x",
+          "lo": 30,
+          "hi": 290
+        }
+      }
+    },
+    "paint": [
+      {
+        "op": "rect",
+        "x": 0,
+        "y": 0,
+        "w": 320,
+        "h": 184,
+        "fill": "#d4d0c8"
+      },
+      {
+        "op": "text",
+        "x": 24,
+        "y": 22,
+        "text": "Classic",
+        "fill": "#202020",
+        "size": 13,
+        "weight": 600
+      },
+      {
+        "op": "rect",
+        "x": 24,
+        "y": 47,
+        "w": 272,
+        "h": 36,
+        "fill": "#ece9e1",
+        "radius": 0,
+        "stroke": "=s.focus==\"activate\"?\"#6fafff\":\"#777777\""
+      },
+      {
+        "op": "text",
+        "x": 160,
+        "y": 65,
+        "text": "=\"Apply  \u00b7  \"+format(s.count,0)",
+        "fill": "#202020",
+        "size": 14,
+        "align": "center"
+      },
+      {
+        "op": "rect",
+        "x": 30,
+        "y": 126,
+        "w": 260,
+        "h": 6,
+        "fill": "#a9a69e",
+        "radius": 2
+      },
+      {
+        "op": "rect",
+        "x": 30,
+        "y": 126,
+        "w": "=260*s.value",
+        "h": 6,
+        "fill": "#315c92",
+        "radius": 2
+      },
+      {
+        "op": "rect",
+        "x": "=24+260*s.value",
+        "y": 119,
+        "w": 12,
+        "h": 20,
+        "fill": "#ece9e1",
+        "radius": 0,
+        "stroke": "=s.focus==\"adjust\"?\"#6fafff\":\"#777777\""
+      },
+      {
+        "op": "text",
+        "x": 24,
+        "y": 164,
+        "text": "Volume",
+        "fill": "#202020",
+        "size": 12
+      },
+      {
+        "op": "text",
+        "x": 296,
+        "y": 164,
+        "text": "=format(s.value*100,0)+\"%\"",
+        "fill": "#202020",
+        "size": 12,
+        "align": "right"
+      }
+    ]
+  },
+  "Studio": {
+    "slots": {
+      "activate": {
+        "role": "button",
+        "hit": {
+          "kind": "rect",
+          "x": 24,
+          "y": 47,
+          "w": 272,
+          "h": 36
+        }
+      },
+      "adjust": {
+        "role": "slider",
+        "hit": {
+          "kind": "rect",
+          "x": 20,
+          "y": 106,
+          "w": 280,
+          "h": 48
+        },
+        "mapping": {
+          "axis": "x",
+          "lo": 30,
+          "hi": 290
+        }
+      }
+    },
+    "paint": [
+      {
+        "op": "rect",
+        "x": 0,
+        "y": 0,
+        "w": 320,
+        "h": 184,
+        "fill": "#292b30"
+      },
+      {
+        "op": "text",
+        "x": 24,
+        "y": 22,
+        "text": "Studio",
+        "fill": "#e1e2e5",
+        "size": 13,
+        "weight": 600
+      },
+      {
+        "op": "rect",
+        "x": 24,
+        "y": 47,
+        "w": 272,
+        "h": 36,
+        "fill": "#383a40",
+        "radius": 2,
+        "stroke": "=s.focus==\"activate\"?\"#6fafff\":\"#51545b\""
+      },
+      {
+        "op": "text",
+        "x": 160,
+        "y": 65,
+        "text": "=\"Apply  \u00b7  \"+format(s.count,0)",
+        "fill": "#e1e2e5",
+        "size": 14,
+        "align": "center"
+      },
+      {
+        "op": "rect",
+        "x": 30,
+        "y": 126,
+        "w": 260,
+        "h": 6,
+        "fill": "#18191c",
+        "radius": 2
+      },
+      {
+        "op": "rect",
+        "x": 30,
+        "y": 126,
+        "w": "=260*s.value",
+        "h": 6,
+        "fill": "#5591cf",
+        "radius": 2
+      },
+      {
+        "op": "rect",
+        "x": "=24+260*s.value",
+        "y": 119,
+        "w": 12,
+        "h": 20,
+        "fill": "#c3c7ce",
+        "radius": 2,
+        "stroke": "=s.focus==\"adjust\"?\"#6fafff\":\"#51545b\""
+      },
+      {
+        "op": "text",
+        "x": 24,
+        "y": 164,
+        "text": "Volume",
+        "fill": "#e1e2e5",
+        "size": 12
+      },
+      {
+        "op": "text",
+        "x": 296,
+        "y": 164,
+        "text": "=format(s.value*100,0)+\"%\"",
+        "fill": "#e1e2e5",
+        "size": 12,
+        "align": "right"
+      }
+    ]
+  },
+  "Modern": {
+    "slots": {
+      "activate": {
+        "role": "button",
+        "hit": {
+          "kind": "rect",
+          "x": 24,
+          "y": 47,
+          "w": 272,
+          "h": 36
+        }
+      },
+      "adjust": {
+        "role": "slider",
+        "hit": {
+          "kind": "rect",
+          "x": 20,
+          "y": 106,
+          "w": 280,
+          "h": 48
+        },
+        "mapping": {
+          "axis": "x",
+          "lo": 30,
+          "hi": 290
+        }
+      }
+    },
+    "paint": [
+      {
+        "op": "rect",
+        "x": 0,
+        "y": 0,
+        "w": 320,
+        "h": 184,
+        "fill": "#f4f7fb"
+      },
+      {
+        "op": "text",
+        "x": 24,
+        "y": 22,
+        "text": "Modern",
+        "fill": "#24334b",
+        "size": 13,
+        "weight": 600
+      },
+      {
+        "op": "rect",
+        "x": 24,
+        "y": 47,
+        "w": 272,
+        "h": 36,
+        "fill": "#e3edff",
+        "radius": 10,
+        "stroke": "=s.focus==\"activate\"?\"#6fafff\":\"#bacbe1\""
+      },
+      {
+        "op": "text",
+        "x": 160,
+        "y": 65,
+        "text": "=\"Apply  \u00b7  \"+format(s.count,0)",
+        "fill": "#24334b",
+        "size": 14,
+        "align": "center"
+      },
+      {
+        "op": "rect",
+        "x": 30,
+        "y": 126,
+        "w": 260,
+        "h": 6,
+        "fill": "#d9e4f2",
+        "radius": 2
+      },
+      {
+        "op": "rect",
+        "x": 30,
+        "y": 126,
+        "w": "=260*s.value",
+        "h": 6,
+        "fill": "#326ae5",
+        "radius": 2
+      },
+      {
+        "op": "rect",
+        "x": "=24+260*s.value",
+        "y": 119,
+        "w": 12,
+        "h": 20,
+        "fill": "#ffffff",
+        "radius": 10,
+        "stroke": "=s.focus==\"adjust\"?\"#6fafff\":\"#bacbe1\""
+      },
+      {
+        "op": "text",
+        "x": 24,
+        "y": 164,
+        "text": "Volume",
+        "fill": "#24334b",
+        "size": 12
+      },
+      {
+        "op": "text",
+        "x": 296,
+        "y": 164,
+        "text": "=format(s.value*100,0)+\"%\"",
+        "fill": "#24334b",
+        "size": 12,
+        "align": "right"
+      }
+    ]
+  },
+  "Arcane": {
+    "slots": {
+      "activate": {
+        "role": "button",
+        "hit": {
+          "kind": "polygon",
+          "points": [
+            [
+              18,
+              61
+            ],
+            [
+              165,
+              47
+            ],
+            [
+              153,
+              97
+            ],
+            [
+              28,
+              108
+            ]
+          ]
+        }
+      },
+      "adjust": {
+        "role": "slider",
+        "hit": {
+          "kind": "circle",
+          "x": 246,
+          "y": 100,
+          "r": 58
+        },
+        "mapping": {
+          "axis": "angle",
+          "cx": 246,
+          "cy": 100,
+          "lo": -150,
+          "hi": -30
+        }
+      }
+    },
+    "paint": [
+      {
+        "op": "rect",
+        "x": 0,
+        "y": 0,
+        "w": 320,
+        "h": 184,
+        "fill": "#16252f"
+      },
+      {
+        "op": "text",
+        "x": 20,
+        "y": 22,
+        "text": "ARCANE / radial",
+        "fill": "#e4ce92",
+        "size": 13,
+        "weight": 600
+      },
+      {
+        "op": "polygon",
+        "points": [
+          [
+            18,
+            61
+          ],
+          [
+            165,
+            47
+          ],
+          [
+            153,
+            97
+          ],
+          [
+            28,
+            108
+          ]
+        ],
+        "fill": "#665031",
+        "stroke": "=s.focus==\"activate\"?\"#ffffff\":\"#c6a86f\"",
+        "shadow": {
+          "blur": 8,
+          "color": "#b99443"
+        }
+      },
+      {
+        "op": "polygon",
+        "points": [
+          [
+            26,
+            66
+          ],
+          [
+            155,
+            54
+          ],
+          [
+            145,
+            90
+          ],
+          [
+            33,
+            101
+          ]
+        ],
+        "fill": "#98743b"
+      },
+      {
+        "op": "text",
+        "x": 88,
+        "y": 78,
+        "text": "=\"Equip \u00b7 \"+format(s.count,0)",
+        "fill": "#fff4ce",
+        "size": 14,
+        "align": "center"
+      },
+      {
+        "op": "circle",
+        "x": 246,
+        "y": 100,
+        "r": 54,
+        "fill": "#1c303c",
+        "stroke": "=s.focus==\"adjust\"?\"#ffffff\":\"#8f7953\""
+      },
+      {
+        "op": "arc",
+        "x": 246,
+        "y": 100,
+        "r": 43,
+        "start": -150,
+        "end": -30,
+        "stroke": "#425160",
+        "strokeWidth": 8
+      },
+      {
+        "op": "arc",
+        "x": 246,
+        "y": 100,
+        "r": 43,
+        "start": -150,
+        "end": "=-150+120*s.value",
+        "stroke": "#dfb96c",
+        "strokeWidth": 8
+      },
+      {
+        "op": "circle",
+        "x": "=246+43*cos(-150+120*s.value)",
+        "y": "=100+43*sin(-150+120*s.value)",
+        "r": 6,
+        "fill": "#f9e5ad"
+      },
+      {
+        "op": "text",
+        "x": 246,
+        "y": 111,
+        "text": "=format(s.value*100,0)+\"%\"",
+        "fill": "#f4ddb0",
+        "size": 16,
+        "align": "center"
+      },
+      {
+        "op": "text",
+        "x": 246,
+        "y": 136,
+        "text": "VOLUME",
+        "fill": "#acb9be",
+        "size": 10,
+        "align": "center"
+      }
+    ]
+  },
+  "Graphic": {
+    "slots": {
+      "activate": {
+        "role": "button",
+        "hit": {
+          "kind": "polygon",
+          "points": [
+            [
+              16,
+              61
+            ],
+            [
+              213,
+              44
+            ],
+            [
+              198,
+              103
+            ],
+            [
+              30,
+              114
+            ]
+          ]
+        }
+      },
+      "adjust": {
+        "role": "slider",
+        "hit": {
+          "kind": "rect",
+          "x": 232,
+          "y": 40,
+          "w": 70,
+          "h": 126
+        },
+        "mapping": {
+          "axis": "y",
+          "lo": 151,
+          "hi": 53
+        }
+      }
+    },
+    "paint": [
+      {
+        "op": "rect",
+        "x": 0,
+        "y": 0,
+        "w": 320,
+        "h": 184,
+        "fill": "#f2e9d9"
+      },
+      {
+        "op": "polygon",
+        "points": [
+          [
+            0,
+            0
+          ],
+          [
+            320,
+            0
+          ],
+          [
+            320,
+            31
+          ],
+          [
+            0,
+            52
+          ]
+        ],
+        "fill": "#1d2028"
+      },
+      {
+        "op": "text",
+        "x": 18,
+        "y": 22,
+        "text": "GRAPHIC / vertical",
+        "fill": "#fff",
+        "size": 13,
+        "weight": 700
+      },
+      {
+        "op": "polygon",
+        "points": [
+          [
+            16,
+            61
+          ],
+          [
+            213,
+            44
+          ],
+          [
+            198,
+            103
+          ],
+          [
+            30,
+            114
+          ]
+        ],
+        "fill": "#1c2026",
+        "stroke": "=s.focus==\"activate\"?\"#eb4949\":\"#1c2026\"",
+        "strokeWidth": 3
+      },
+      {
+        "op": "polygon",
+        "points": [
+          [
+            23,
+            63
+          ],
+          [
+            202,
+            50
+          ],
+          [
+            193,
+            94
+          ],
+          [
+            34,
+            106
+          ]
+        ],
+        "fill": "#d9383c"
+      },
+      {
+        "op": "text",
+        "x": 111,
+        "y": 79,
+        "text": "=\"EXECUTE  /  \"+format(s.count,0)",
+        "fill": "#fff",
+        "size": 15,
+        "weight": 700,
+        "align": "center"
+      },
+      {
+        "op": "rect",
+        "x": 260,
+        "y": 53,
+        "w": 14,
+        "h": 98,
+        "fill": "#262a30"
+      },
+      {
+        "op": "rect",
+        "x": 260,
+        "y": "=151-98*s.value",
+        "w": 14,
+        "h": "=98*s.value",
+        "fill": "#d9383c"
+      },
+      {
+        "op": "rect",
+        "x": 249,
+        "y": "=147-98*s.value",
+        "w": 36,
+        "h": 8,
+        "fill": "#1d2028",
+        "stroke": "=s.focus==\"adjust\"?\"#d9383c\":\"#1d2028\""
+      },
+      {
+        "op": "text",
+        "x": 18,
+        "y": 150,
+        "text": "LEVEL",
+        "fill": "#24272d",
+        "size": 12,
+        "weight": 700
+      },
+      {
+        "op": "text",
+        "x": 18,
+        "y": 170,
+        "text": "=format(s.value*100,0)+\"%\"",
+        "fill": "#d9383c",
+        "size": 18,
+        "weight": 700
+      }
+    ]
+  }
+}

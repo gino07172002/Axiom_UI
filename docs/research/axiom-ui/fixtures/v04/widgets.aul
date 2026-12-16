@@ -1,0 +1,111 @@
+// All widget-specific visual and behavioral rules live in this file.
+behavior ScrubX target lo hi:
+  on press drag:
+    set $target = clamp((e.x-b.lo)/(b.hi-b.lo),0,1)
+
+widget Slider 320 152:
+  state value=.42
+  Text title x=20 y=24 text="Volume" size=13 fill="#aab6c9"
+  Text read x=300 y=25 text=format(s.value*100)+"%" align="end" size=22 fill="#eef5ff"
+  Rect track x=24 y=70 w=272 h=6 radius=3 fill="#344258"
+  Rect fill x=24 y=70 w=272*s.value h=6 radius=3 fill="#6ba7ff"
+  Circle thumb x=24+272*s.value y=73 r=9 fill="#e1edff" stroke="#6ba7ff" sw=2
+  Rect touch x=16 y=46 w=288 h=54 fill="transparent" hit=true focus=true label="Volume slider":
+    use ScrubX target=value lo=24 hi=296
+    on key:
+      set value = clamp(s.value+(e.key=="ArrowRight"?.05:e.key=="ArrowLeft"?-.05:0),0,1)
+  Text hint x=20 y=130 text="Drag · arrow keys" size=11 fill="#78879b"
+
+widget Knob 320 152:
+  state value=.62
+  Text title x=20 y=24 text="Exposure" size=13 fill="#aab6c9"
+  Path arc d=sector(160,78,48,42,135,405) fill="#344258"
+  Path active d=sector(160,78,48,42,135,135+max(.001,s.value*270)) fill="#6ba7ff"
+  Circle dial x=160 y=78 r=33 fill="#28384c" stroke="#52627b" sw=1
+  Line needle x=160+cos(135+s.value*270)*18 y=78+sin(135+s.value*270)*18 x2=160+cos(135+s.value*270)*29 y2=78+sin(135+s.value*270)*29 stroke="#e1edff" sw=3
+  Text value x=160 y=84 text=format(s.value*2,2) align="middle" size=15 fill="#eef5ff"
+  Circle touch x=160 y=78 r=52 fill="transparent" hit=true focus=true label="Exposure knob":
+    on press drag:
+      set value = clamp(mod(angle(e.x-160,e.y-78)-135,360)/270,0,1)
+    on key:
+      set value = clamp(s.value+(e.key=="ArrowRight"?.05:e.key=="ArrowLeft"?-.05:0),0,1)
+
+widget ColorPicker 320 152:
+  state hue=210 light=52
+  Text title x=20 y=24 text="Color" size=13 fill="#aab6c9"
+  repeat i 24:
+    repeat j 10:
+      Rect cell x=20+i*8 y=35+j*8 w=8 h=8 fill=hsl(i*15,85,95-j*9)
+  Circle cursor x=20+s.hue/360*192 y=35+(95-s.light)/90*80 r=5 fill="none" stroke="white" sw=2
+  Rect pick x=20 y=35 w=192 h=80 fill="transparent" hit=true focus=true label="Hue and lightness":
+    on press drag:
+      set hue = clamp((e.x-20)/192*360,0,359)
+      set light = clamp(95-(e.y-35)/80*90,5,95)
+    on key:
+      set hue = mod(s.hue+(e.key=="ArrowRight"?15:e.key=="ArrowLeft"?-15:0),360)
+  Rect swatch x=233 y=35 w=67 h=80 radius=5 fill=hsl(s.hue,85,s.light)
+  Text value x=20 y=137 text="H "+format(s.hue)+"°   L "+format(s.light)+"%" size=12 fill="#aab6c9"
+
+widget Tree 320 212:
+  state expanded=true selected=1
+  Text title x=20 y=24 text="Scene hierarchy" size=13 fill="#aab6c9"
+  repeat i 4:
+    Rect row x=16 y=34+i*29 w=288 h=27 radius=2 fill=s.selected==i?"#294d78":"#1d293a" visible=s.expanded||i==0
+    Text arrow x=24 y=52+i*29 text=i==0?(s.expanded?"▾":"▸"):"·" size=13 fill="#95b9e6" visible=s.expanded||i==0
+    Text name x=i==0?44:58 y=52+i*29 text=at(["World","Camera","Lighting","Character"],i) size=13 fill="#e1edff" visible=s.expanded||i==0
+    Rect select x=16 y=34+i*29 w=288 h=27 fill="transparent" visible=s.expanded||i==0 hit=true focus=true label=at(["World","Camera","Lighting","Character"],i):
+      on click:
+        set selected = i
+        set expanded = i==0?!s.expanded:s.expanded
+      on key:
+        set selected = clamp(s.selected+(e.key=="ArrowDown"?1:e.key=="ArrowUp"?-1:0),0,s.expanded?3:0)
+        set expanded = e.key=="ArrowRight"?true:e.key=="ArrowLeft"?false:s.expanded
+  Text note x=20 y=192 text="Click root to collapse · stable row IDs" size=11 fill="#78879b"
+
+widget SplitDock 320 212:
+  state ratio=.36 flipped=false
+  Text title x=20 y=24 text="Dock / split" size=13 fill="#aab6c9"
+  Rect left x=16 y=36 w=288*(.2+.6*s.ratio)-3 h=120 radius=2 fill="#29384e"
+  Rect right x=16+288*(.2+.6*s.ratio)+3 y=36 w=288*(.8-.6*s.ratio)-3 h=120 radius=2 fill="#202e40"
+  Text leftlabel x=24 y=57 text=s.flipped?"Inspector":"Scene" size=12 fill="#e1edff"
+  Text rightlabel x=26+288*(.2+.6*s.ratio) y=57 text=s.flipped?"Scene":"Inspector" size=12 fill="#e1edff"
+  Rect divider x=13+288*(.2+.6*s.ratio) y=36 w=6 h=120 fill="#6ba7ff"
+  Rect drag x=8+288*(.2+.6*s.ratio) y=36 w=16 h=120 fill="transparent" hit=true focus=true label="Resize divider":
+    use ScrubX target=ratio lo=73.6 hi=246.4
+  Rect swap x=16 y=168 w=96 h=27 radius=3 fill="#314660" hit=true focus=true label="Swap panes":
+    on click:
+      set flipped = !s.flipped
+    on key:
+      set flipped = e.key=="Enter"?!s.flipped:s.flipped
+  Text swaplabel x=64 y=186 text="Swap panes" align="middle" size=12 fill="#eef5ff"
+  Text ratio x=300 y=186 text=format((.2+.6*s.ratio)*100)+" / "+format((.8-.6*s.ratio)*100) align="end" size=12 fill="#aab6c9"
+
+widget RadialMenu 320 212:
+  state active=0
+  Text title x=20 y=24 text="Skill wheel" size=13 fill="#aab6c9"
+  repeat i 6:
+    Path wedge d=sector(160,116,75,37,-118+i*60,-62+i*60) fill=s.active==i?"#b48a44":"#334052" stroke=s.active==i?"#ffe1a2":"#53647c" sw=1 hit=true focus=true label=at(["Dash","Shield","Heal","Burst","Jump","Scan"],i):
+      on click:
+        set active = i
+      on key:
+        set active = mod(s.active+(e.key=="ArrowRight"?1:e.key=="ArrowLeft"?-1:0),6)
+    Text name x=160+56*cos(-90+i*60) y=120+56*sin(-90+i*60) text=at(["Dash","Shield","Heal","Burst","Jump","Scan"],i) align="middle" size=10 fill="#f1ebdf"
+  Circle center x=160 y=116 r=31 fill="#1b2637" stroke="#a38250" sw=1
+  Text value x=160 y=120 text=at(["Dash","Shield","Heal","Burst","Jump","Scan"],s.active) align="middle" size=13 fill="#ffe1a2"
+
+widget Timeline 320 152:
+  state time=.27 keyA=.17 keyB=.64
+  Text title x=20 y=24 text="Animation track" size=13 fill="#aab6c9"
+  Text value x=300 y=24 text=format(s.time*10,2)+" s" align="end" size=13 fill="#e1edff"
+  Rect track x=22 y=60 w=276 h=56 fill="#27364b"
+  repeat i 11:
+    Line tick x=22+i*27.6 y=42 x2=22+i*27.6 y2=116 stroke="#43516a" sw=1
+    Text mark x=22+i*27.6 y=39 text=format(i) align="middle" size=9 fill="#8b9cb3"
+  Rect scrub x=22 y=43 w=276 h=22 fill="transparent" hit=true focus=true label="Playhead":
+    use ScrubX target=time lo=22 hi=298
+  Line playhead x=22+276*s.time y=43 x2=22+276*s.time y2=116 stroke="#f5cf7a" sw=2
+  Circle a x=22+276*s.keyA y=91 r=7 fill="#91beff" hit=true focus=true label="Keyframe A":
+    use ScrubX target=keyA lo=22 hi=298
+  Circle b x=22+276*s.keyB y=91 r=7 fill="#91beff" hit=true focus=true label="Keyframe B":
+    use ScrubX target=keyB lo=22 hi=298
+  Text note x=20 y=138 text="Keys: "+format(s.keyA*10,2)+" / "+format(s.keyB*10,2)+" s" size=11 fill="#78879b"

@@ -1,0 +1,194 @@
+widget Bench 320 152:
+  state v0=0 v1=0 v2=0 v3=0 v4=0 v5=0 v6=0 v7=0 v8=0 v9=0 v10=0 v11=0 v12=0 v13=0 v14=0 v15=0 v16=0 v17=0 v18=0 v19=0 v20=0 v21=0 v22=0 v23=0 v24=0 v25=0 v26=0 v27=0 v28=0 v29=0 v30=0 v31=0 v32=0 v33=0 v34=0 v35=0 v36=0 v37=0 v38=0 v39=0 v40=0 v41=0 v42=0 v43=0 v44=0 v45=0 v46=0 v47=0 v48=0 v49=0 v50=0 v51=0 v52=0 v53=0 v54=0 v55=0 v56=0 v57=0 v58=0 v59=0 v60=0 v61=0 v62=0 v63=0
+  Rect control0 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v0 = clamp((e.x-24)/(296-24),0,1)
+  Rect control1 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v1 = clamp((e.x-24)/(296-24),0,1)
+  Rect control2 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v2 = clamp((e.x-24)/(296-24),0,1)
+  Rect control3 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v3 = clamp((e.x-24)/(296-24),0,1)
+  Rect control4 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v4 = clamp((e.x-24)/(296-24),0,1)
+  Rect control5 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v5 = clamp((e.x-24)/(296-24),0,1)
+  Rect control6 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v6 = clamp((e.x-24)/(296-24),0,1)
+  Rect control7 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v7 = clamp((e.x-24)/(296-24),0,1)
+  Rect control8 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v8 = clamp((e.x-24)/(296-24),0,1)
+  Rect control9 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v9 = clamp((e.x-24)/(296-24),0,1)
+  Rect control10 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v10 = clamp((e.x-24)/(296-24),0,1)
+  Rect control11 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v11 = clamp((e.x-24)/(296-24),0,1)
+  Rect control12 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v12 = clamp((e.x-24)/(296-24),0,1)
+  Rect control13 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v13 = clamp((e.x-24)/(296-24),0,1)
+  Rect control14 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v14 = clamp((e.x-24)/(296-24),0,1)
+  Rect control15 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v15 = clamp((e.x-24)/(296-24),0,1)
+  Rect control16 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v16 = clamp((e.x-24)/(296-24),0,1)
+  Rect control17 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v17 = clamp((e.x-24)/(296-24),0,1)
+  Rect control18 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v18 = clamp((e.x-24)/(296-24),0,1)
+  Rect control19 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v19 = clamp((e.x-24)/(296-24),0,1)
+  Rect control20 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v20 = clamp((e.x-24)/(296-24),0,1)
+  Rect control21 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v21 = clamp((e.x-24)/(296-24),0,1)
+  Rect control22 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v22 = clamp((e.x-24)/(296-24),0,1)
+  Rect control23 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v23 = clamp((e.x-24)/(296-24),0,1)
+  Rect control24 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v24 = clamp((e.x-24)/(296-24),0,1)
+  Rect control25 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v25 = clamp((e.x-24)/(296-24),0,1)
+  Rect control26 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v26 = clamp((e.x-24)/(296-24),0,1)
+  Rect control27 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v27 = clamp((e.x-24)/(296-24),0,1)
+  Rect control28 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v28 = clamp((e.x-24)/(296-24),0,1)
+  Rect control29 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v29 = clamp((e.x-24)/(296-24),0,1)
+  Rect control30 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v30 = clamp((e.x-24)/(296-24),0,1)
+  Rect control31 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v31 = clamp((e.x-24)/(296-24),0,1)
+  Rect control32 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v32 = clamp((e.x-24)/(296-24),0,1)
+  Rect control33 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v33 = clamp((e.x-24)/(296-24),0,1)
+  Rect control34 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v34 = clamp((e.x-24)/(296-24),0,1)
+  Rect control35 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v35 = clamp((e.x-24)/(296-24),0,1)
+  Rect control36 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v36 = clamp((e.x-24)/(296-24),0,1)
+  Rect control37 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v37 = clamp((e.x-24)/(296-24),0,1)
+  Rect control38 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v38 = clamp((e.x-24)/(296-24),0,1)
+  Rect control39 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v39 = clamp((e.x-24)/(296-24),0,1)
+  Rect control40 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v40 = clamp((e.x-24)/(296-24),0,1)
+  Rect control41 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v41 = clamp((e.x-24)/(296-24),0,1)
+  Rect control42 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v42 = clamp((e.x-24)/(296-24),0,1)
+  Rect control43 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v43 = clamp((e.x-24)/(296-24),0,1)
+  Rect control44 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v44 = clamp((e.x-24)/(296-24),0,1)
+  Rect control45 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v45 = clamp((e.x-24)/(296-24),0,1)
+  Rect control46 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v46 = clamp((e.x-24)/(296-24),0,1)
+  Rect control47 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v47 = clamp((e.x-24)/(296-24),0,1)
+  Rect control48 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v48 = clamp((e.x-24)/(296-24),0,1)
+  Rect control49 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v49 = clamp((e.x-24)/(296-24),0,1)
+  Rect control50 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v50 = clamp((e.x-24)/(296-24),0,1)
+  Rect control51 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v51 = clamp((e.x-24)/(296-24),0,1)
+  Rect control52 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v52 = clamp((e.x-24)/(296-24),0,1)
+  Rect control53 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v53 = clamp((e.x-24)/(296-24),0,1)
+  Rect control54 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v54 = clamp((e.x-24)/(296-24),0,1)
+  Rect control55 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v55 = clamp((e.x-24)/(296-24),0,1)
+  Rect control56 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v56 = clamp((e.x-24)/(296-24),0,1)
+  Rect control57 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v57 = clamp((e.x-24)/(296-24),0,1)
+  Rect control58 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v58 = clamp((e.x-24)/(296-24),0,1)
+  Rect control59 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v59 = clamp((e.x-24)/(296-24),0,1)
+  Rect control60 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v60 = clamp((e.x-24)/(296-24),0,1)
+  Rect control61 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v61 = clamp((e.x-24)/(296-24),0,1)
+  Rect control62 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v62 = clamp((e.x-24)/(296-24),0,1)
+  Rect control63 x=16 y=46 w=288 h=54 fill="transparent" hit=true:
+    on press drag:
+      set v63 = clamp((e.x-24)/(296-24),0,1)

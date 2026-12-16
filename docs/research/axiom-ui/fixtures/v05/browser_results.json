@@ -1,0 +1,38 @@
+[
+  {
+    "name": "group opacity applied once (overlap matches single)",
+    "pass": true
+  },
+  {
+    "name": "nested clip and transform",
+    "pass": true
+  },
+  {
+    "name": "layer alpha mask",
+    "pass": true
+  },
+  {
+    "name": "multiply on composed layer",
+    "pass": true
+  },
+  {
+    "name": "gradient endpoints",
+    "pass": true
+  },
+  {
+    "name": "five skins real clicks and coordinate mapping",
+    "pass": true
+  },
+  {
+    "name": "live swap and keyboard preserve semantic state",
+    "pass": true
+  },
+  {
+    "name": "pointer capture drag beyond track",
+    "pass": true
+  },
+  {
+    "name": "no uncaught browser exceptions",
+    "pass": true
+  }
+]

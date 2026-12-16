@@ -1,0 +1,8 @@
+use Studio
+Window:
+  Row:
+    with Button .menu w=96 h=24:
+      "Action 1" -> run
+      "Action 2" -> run
+      "Action 3" -> run
+      "Action 4" -> run

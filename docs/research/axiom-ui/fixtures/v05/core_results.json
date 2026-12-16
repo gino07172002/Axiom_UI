@@ -1,0 +1,50 @@
+[
+  {
+    "name": "Classic same action / 21 normalized values / keyboard",
+    "pass": true
+  },
+  {
+    "name": "Studio same action / 21 normalized values / keyboard",
+    "pass": true
+  },
+  {
+    "name": "Modern same action / 21 normalized values / keyboard",
+    "pass": true
+  },
+  {
+    "name": "Arcane same action / 21 normalized values / keyboard",
+    "pass": true
+  },
+  {
+    "name": "Graphic same action / 21 normalized values / keyboard",
+    "pass": true
+  },
+  {
+    "name": "skin swap retains control state object and semantic focus",
+    "pass": true
+  },
+  {
+    "name": "skin swap cancels active gesture; stale release cannot activate",
+    "pass": true
+  },
+  {
+    "name": "failed skin validation leaves state and capture intact",
+    "pass": true
+  },
+  {
+    "name": "wrong role, invalid shape and invalid expression rejected",
+    "pass": true
+  },
+  {
+    "name": "polygon corner does not activate; paint not hit",
+    "pass": true
+  },
+  {
+    "name": "pointer owner survives competing pointer",
+    "pass": true
+  },
+  {
+    "name": "display list invalid layer, transform, unknown commands rejected",
+    "pass": true
+  }
+]
