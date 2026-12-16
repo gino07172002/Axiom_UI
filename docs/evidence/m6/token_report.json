@@ -1,52 +1,65 @@
 {
-  "disclaimer": "Deterministic local subword pre-tokenizer over identical compiled IR; live LLM API multi-run task benchmarks (o200k_base / agent repair loops) require external model execution and are tracked separately.",
+  "disclaimer": "Local byte/identifier heuristic proxy counts (NOT an LLM BPE tokenizer) plus verified DocumentStore::apply_patch_aul execution; AI-02 remains Partial-native until a pinned BPE tokenizer and matched cold/warm external LLM task trials are measured.",
   "fixtures": [
     {
       "aul_bytes": 1803,
-      "aul_tokens": 437,
+      "aul_proxy_units": 437,
       "compact_json_bytes": 10596,
-      "compact_json_tokens": 5762,
+      "compact_json_proxy_units": 5762,
       "fixture": "editor",
-      "token_reduction_pct": 92.4
+      "proxy_unit_reduction_pct": 92.4
     },
     {
       "aul_bytes": 1618,
-      "aul_tokens": 374,
+      "aul_proxy_units": 374,
       "compact_json_bytes": 9330,
-      "compact_json_tokens": 5099,
+      "compact_json_proxy_units": 5099,
       "fixture": "dashboard",
-      "token_reduction_pct": 92.7
+      "proxy_unit_reduction_pct": 92.7
     },
     {
       "aul_bytes": 1227,
-      "aul_tokens": 329,
+      "aul_proxy_units": 329,
       "compact_json_bytes": 6609,
-      "compact_json_tokens": 3617,
+      "compact_json_proxy_units": 3617,
       "fixture": "game",
-      "token_reduction_pct": 90.9
+      "proxy_unit_reduction_pct": 90.9
     }
   ],
+  "is_real_bpe_tokenizer": false,
   "local_patch_scaling": [
     {
-      "full_aul_tokens": 106,
-      "local_patch_tokens": 13,
+      "applied_revision": 1,
+      "full_aul_bytes": 285,
+      "full_aul_proxy_units": 106,
+      "local_patch_bytes": 38,
+      "local_patch_proxy_units": 13,
       "nodes": 10
     },
     {
-      "full_aul_tokens": 1006,
-      "local_patch_tokens": 13,
+      "applied_revision": 1,
+      "full_aul_bytes": 2805,
+      "full_aul_proxy_units": 1006,
+      "local_patch_bytes": 39,
+      "local_patch_proxy_units": 13,
       "nodes": 100
     },
     {
-      "full_aul_tokens": 10006,
-      "local_patch_tokens": 13,
+      "applied_revision": 1,
+      "full_aul_bytes": 29805,
+      "full_aul_proxy_units": 10006,
+      "local_patch_bytes": 40,
+      "local_patch_proxy_units": 13,
       "nodes": 1000
     },
     {
-      "full_aul_tokens": 109006,
-      "local_patch_tokens": 13,
+      "applied_revision": 1,
+      "full_aul_bytes": 317805,
+      "full_aul_proxy_units": 109006,
+      "local_patch_bytes": 41,
+      "local_patch_proxy_units": 13,
       "nodes": 10000
     }
   ],
-  "tokenizer": "deterministic_cl100k_style_local_v1"
+  "metric": "byte_heuristic_proxy_v1"
 }

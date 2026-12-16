@@ -21,6 +21,16 @@ pub enum ClockDomain {
     GameSimulation,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FillPolicy {
+    /// Default (§7.2): once finished, overlay stops masking subsequent base property updates.
+    #[default]
+    RemoveOnFinish,
+    /// Explicitly retain the terminal value as an overlay until cancelled.
+    Hold,
+}
+
 #[derive(Debug, Clone)]
 pub struct ActiveAnimation {
     pub id: String,
@@ -29,8 +39,13 @@ pub struct ActiveAnimation {
     pub mode: AnimComposeMode,
     pub clock: ClockDomain,
     pub easing: Easing,
+    pub fill_policy: FillPolicy,
     pub priority: i32,
     pub sequence: u64,
+    /// Stable original endpoints preserved across repeated `reverse()` calls (`P2.6`).
+    pub origin_from: f64,
+    pub origin_to: f64,
+    pub reversed: bool,
     pub from: f64,
     pub to: f64,
     pub current: f64,
@@ -101,8 +116,12 @@ impl AnimationEngine {
             mode,
             clock,
             easing,
+            fill_policy: FillPolicy::RemoveOnFinish,
             priority,
             sequence: seq,
+            origin_from: from,
+            origin_to: to,
+            reversed: false,
             from,
             to,
             current: from,
@@ -117,11 +136,20 @@ impl AnimationEngine {
         self.animations.insert(id, anim);
     }
 
+    pub fn set_fill_policy(&mut self, id: &str, policy: FillPolicy) {
+        if let Some(a) = self.animations.get_mut(id) {
+            a.fill_policy = policy;
+        }
+    }
+
     /// Retarget an active animation mid-flight from its CURRENT presented value, preserving spring velocity (`ANIM-01`).
     pub fn retarget(&mut self, id: &str, new_to: f64, new_duration_ms: f64) -> bool {
         let Some(a) = self.animations.get_mut(id) else {
             return false;
         };
+        a.origin_from = a.current;
+        a.origin_to = new_to;
+        a.reversed = false;
         a.from = a.current;
         a.to = new_to;
         a.elapsed_ms = 0.0;
@@ -130,14 +158,19 @@ impl AnimationEngine {
         true
     }
 
-    /// Reverse an active animation smoothly back toward its origin (`ANIM-01`).
+    /// Reverse an animation smoothly between its true stable endpoints (`origin_from` <-> `origin_to`),
+    /// even when called repeatedly mid-flight (`ANIM-01`, `P2.6`).
     pub fn reverse(&mut self, id: &str) -> bool {
         let Some(a) = self.animations.get_mut(id) else {
             return false;
         };
-        let orig_from = a.from;
+        a.reversed = !a.reversed;
         a.from = a.current;
-        a.to = orig_from;
+        a.to = if a.reversed {
+            a.origin_from
+        } else {
+            a.origin_to
+        };
         a.elapsed_ms = 0.0;
         a.finished = false;
         true
@@ -196,11 +229,17 @@ impl AnimationEngine {
         }
     }
 
-    /// Extract active `AnimOverlay` entries for `(target_id, property)` to feed `resolve_property` (`PROP-02`).
+    /// Extract active `AnimOverlay` entries for `(target_id, property)` to feed `resolve_property` (`PROP-02`, `P2.6`).
+    /// Finished animations with `FillPolicy::RemoveOnFinish` (default) are excluded so subsequent base
+    /// property updates are revealed immediately per §7.2.
     pub fn overlays_for(&self, target_id: &str, property: &str) -> Vec<AnimOverlay> {
         self.animations
             .values()
-            .filter(|a| a.target_id == target_id && a.property == property)
+            .filter(|a| {
+                a.target_id == target_id
+                    && a.property == property
+                    && (!a.finished || a.fill_policy == FillPolicy::Hold)
+            })
             .map(|a| AnimOverlay {
                 id: a.id.clone(),
                 mode: a.mode,

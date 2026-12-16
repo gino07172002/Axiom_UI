@@ -22,6 +22,19 @@ pub fn color_to_profile_rgba(c: Color, profile: ColorProfile) -> [f32; 4] {
     }
 }
 
+/// Shared linear-gradient projection honoring `angle_deg` (`0°` = +X left->right, `45°` = TL->BR,
+/// `90°` = +Y top->bottom, `180°` = right->left) used identically on CPU and GPU (`P2.7`).
+pub fn project_gradient_t(px: f32, py: f32, rect: axiom_ui_core::Rect, angle_deg: f32) -> f32 {
+    let rad = angle_deg.to_radians();
+    let ux = rad.cos();
+    let uy = rad.sin();
+    let cx = rect.x + rect.w * 0.5;
+    let cy = rect.y + rect.h * 0.5;
+    let half_span = (rect.w * 0.5 * ux.abs() + rect.h * 0.5 * uy.abs()).max(1e-4);
+    let proj = (px - cx) * ux + (py - cy) * uy;
+    (proj / (2.0 * half_span) + 0.5).clamp(0.0, 1.0)
+}
+
 /// Triangulate any simple polygon (convex or concave) via ear clipping.
 pub fn ear_clip_polygon(pts: &[[f32; 2]]) -> Vec<[usize; 3]> {
     let n = pts.len();
@@ -144,11 +157,8 @@ pub fn tessellate_gradient_fill(
     verts: &mut Vec<UiVertex>,
     indices: &mut Vec<u32>,
 ) {
-    let (dx, dy) = (rect.w.max(1e-4), rect.h.max(1e-4));
-    let len2 = dx * dx + dy * dy;
     let sample_at = |px: f32, py: f32| -> [f32; 4] {
-        // Matches v0.5 `createLinearGradient(x, y, x+w, y+h)` when angle_deg ~ 45 or default diagonal
-        let t = ((px - rect.x) * dx + (py - rect.y) * dy) / len2;
+        let t = project_gradient_t(px, py, rect, grad.angle_deg);
         color_to_profile_rgba(grad.sample(t), profile)
     };
 

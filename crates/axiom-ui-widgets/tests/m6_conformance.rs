@@ -318,18 +318,20 @@ widget RadialColorPicker 320 220:
         .render_offscreen_readback(&gpu_ctx, &dl2, &fonts, 2.0, None)
         .unwrap();
 
-    // Stitch side-by-side & save GPU proof
-    let gap = 16u32;
-    let w = img1.width + img2.width + gap * 3;
-    let h = img1.height.max(img2.height) + gap * 2;
-    let mut out = CpuImage::new(w, h);
-    for px in out.rgba.as_chunks_mut::<4>().0 {
-        *px = [17, 22, 30, 255];
+    // Stitch side-by-side & save GPU proof only when AXIOM_UI_UPDATE_GOLDENS is set (`P3.1`)
+    if std::env::var_os("AXIOM_UI_UPDATE_GOLDENS").is_some() {
+        let gap = 16u32;
+        let w = img1.width + img2.width + gap * 3;
+        let h = img1.height.max(img2.height) + gap * 2;
+        let mut out = CpuImage::new(w, h);
+        for px in out.rgba.as_chunks_mut::<4>().0 {
+            *px = [17, 22, 30, 255];
+        }
+        blit(&mut out, &img1, gap, gap);
+        blit(&mut out, &img2, gap * 2 + img1.width, gap);
+        out.save_png(&evidence_m6_dir().join("m6_unseen_extensions_gpu.png"))
+            .unwrap();
     }
-    blit(&mut out, &img1, gap, gap);
-    blit(&mut out, &img2, gap * 2 + img1.width, gap);
-    out.save_png(&evidence_m6_dir().join("m6_unseen_extensions_gpu.png"))
-        .unwrap();
 
     // Verify unused imports aren't introduced
     let _ = (
@@ -398,4 +400,286 @@ fn blit(dst: &mut CpuImage, src: &CpuImage, ox: u32, oy: u32) {
             dst.rgba[di..di + 4].copy_from_slice(&src.rgba[si..si + 4]);
         }
     }
+}
+
+#[test]
+fn codex_batch3_unified_canonical_pipeline_unseen_extensions_and_padding_oracle() {
+    use axiom_ui_authoring::compile_aul;
+    use axiom_ui_core::{
+        CommandPermissions, Insets, UnifiedUiEngine, ValueType, WidgetPaintProvider,
+        WidgetPaintRegistry,
+    };
+    use axiom_ui_widgets::slices::RadialLayout;
+    use indexmap::IndexMap;
+    use std::sync::Arc;
+
+    // 1. P1.8: Mutating `padding` on a container MUST actually shift child layout AND match the
+    //    independent full-recompute oracle (closing the stale-input oracle gap!).
+    let mut catalog = Catalog::standard();
+    let mut reg = LayoutRegistry::new();
+    let measurer = HeuristicTextMeasurer;
+
+    let mut box_root = LayoutNode::new("root", "flex_column");
+    box_root.style.width = Length::Px(400.0);
+    box_root.style.height = Length::Px(300.0);
+    box_root
+        .children
+        .push(LayoutNode::leaf("child_a", 120.0, 40.0));
+
+    let mut scene = IncrementalScene::from_layout_tree(
+        box_root,
+        Rect::new(0.0, 0.0, 400.0, 300.0),
+        &reg,
+        &measurer,
+    )
+    .unwrap();
+    assert_eq!(scene.cached_layout.rects["child_a"].x, 0.0);
+
+    scene
+        .set_property(
+            "root",
+            "padding",
+            TypedValue::Insets(Insets::all(24.0)),
+            &catalog,
+        )
+        .unwrap();
+    let ctr = scene.recompute_incremental(&reg, &measurer).unwrap();
+    assert!(ctr.actual_layout_nodes_visited >= 2);
+    assert_eq!(
+        scene.cached_layout.rects["child_a"].x, 24.0,
+        "padding mutation must shift child_a.x to 24px!"
+    );
+    let (oracle_layout, oracle_hashes) = scene.recompute_full_oracle(&reg, &measurer).unwrap();
+    assert_eq!(scene.cached_layout.rects, oracle_layout.rects);
+    for (id, n) in &scene.nodes {
+        assert_eq!(n.resolved_paint_hash, oracle_hashes[id]);
+    }
+
+    // 2. P1.1: Register TWO unseen custom widgets (`CurveEditor`, `RadialColorPicker`) AND custom
+    //    `radial` layout in the standard registries, author them in NORMAL CANONICAL AUL,
+    //    run through ONE UnifiedUiEngine with coordinate-only pointer input, host write ack/reject,
+    //    and render through hardware wgpu 24!
+    catalog.register_layout("radial");
+    catalog.register_node_kind(NodeKindSpec {
+        kind: "CurveEditor".into(),
+        positional_prop: None,
+        default_role: Some("slider".into()),
+        is_container: false,
+        supports_text: false,
+        layout_algorithm: None,
+    });
+    catalog.register_node_kind(NodeKindSpec {
+        kind: "RadialColorPicker".into(),
+        positional_prop: None,
+        default_role: Some("slider".into()),
+        is_container: false,
+        supports_text: false,
+        layout_algorithm: None,
+    });
+    reg.register(
+        "radial",
+        Arc::new(RadialLayout {
+            radius: 80.0,
+            start_deg: 0.0,
+        }),
+    );
+
+    struct CurveWidgetPaint;
+    impl WidgetPaintProvider for CurveWidgetPaint {
+        fn emit_display_cmds(
+            &self,
+            rect: Rect,
+            _props: &IndexMap<String, TypedValue>,
+            state: &IndexMap<String, TypedValue>,
+            out: &mut Vec<DisplayCmd>,
+        ) {
+            let p1x = state
+                .get("value")
+                .and_then(TypedValue::as_f64)
+                .unwrap_or(0.25) as f32;
+            out.push(DisplayCmd::DrawGeometry {
+                shape: Shape::Rect {
+                    x: rect.x,
+                    y: rect.y,
+                    w: rect.w,
+                    h: rect.h,
+                    radius: 6.0,
+                },
+                fill: Some(PaintFill::Solid(Color::rgb(28, 34, 44))),
+                stroke: Some(StrokeStyle {
+                    color: Color::rgb(72, 92, 120),
+                    width: 1.5,
+                }),
+                shadow: None,
+                antialias: true,
+            });
+            out.push(DisplayCmd::DrawGeometry {
+                shape: Shape::Circle {
+                    x: rect.x + rect.w * p1x,
+                    y: rect.y + rect.h * 0.35,
+                    r: 8.0,
+                },
+                fill: Some(PaintFill::Solid(Color::rgb(85, 145, 207))),
+                stroke: Some(StrokeStyle {
+                    color: Color::WHITE,
+                    width: 2.0,
+                }),
+                shadow: None,
+                antialias: true,
+            });
+        }
+    }
+
+    struct RadialPickerPaint;
+    impl WidgetPaintProvider for RadialPickerPaint {
+        fn hit_shape(&self, rect: Rect, _props: &IndexMap<String, TypedValue>) -> Shape {
+            let r = rect.w.min(rect.h) * 0.45;
+            Shape::Circle {
+                x: rect.x + rect.w * 0.5,
+                y: rect.y + rect.h * 0.5,
+                r,
+            }
+        }
+        fn emit_display_cmds(
+            &self,
+            rect: Rect,
+            _props: &IndexMap<String, TypedValue>,
+            state: &IndexMap<String, TypedValue>,
+            out: &mut Vec<DisplayCmd>,
+        ) {
+            let hue = state
+                .get("hue")
+                .and_then(TypedValue::as_f64)
+                .unwrap_or(200.0) as f32;
+            let cx = rect.x + rect.w * 0.5;
+            let cy = rect.y + rect.h * 0.5;
+            let r = rect.w.min(rect.h) * 0.45;
+            out.push(DisplayCmd::DrawGeometry {
+                shape: Shape::Circle { x: cx, y: cy, r },
+                fill: Some(PaintFill::Solid(Color::from_hsl(hue, 82.0, 52.0))),
+                stroke: Some(StrokeStyle {
+                    color: Color::WHITE,
+                    width: 2.0,
+                }),
+                shadow: None,
+                antialias: true,
+            });
+        }
+    }
+
+    let mut wreg = WidgetPaintRegistry::new();
+    wreg.register("CurveEditor", Arc::new(CurveWidgetPaint));
+    wreg.register("RadialColorPicker", Arc::new(RadialPickerPaint));
+
+    let canonical_aul = r##"use Studio
+Window #root w=640 h=260 bg=#14171d pad=16:
+  Row #toolbar gap=16 h=220:
+    CurveEditor #curve w=290 h=220 <-> curve.p1x:
+      on press:
+        set value = clamp(e.rx / e.w, 0, 1)
+        emit curve_changed
+    RadialColorPicker #picker w=290 h=220:
+      on press:
+        set hue = mod(angle(e.rx - 145, e.ry - 110), 360)
+        emit hue_changed
+"##;
+
+    let (_, compiled) = compile_aul("unified_unseen", canonical_aul, &catalog).unwrap();
+    let mut engine = UnifiedUiEngine::new(compiled, catalog, reg, wreg).unwrap();
+    engine
+        .reactive
+        .set_input("curve.p1x", TypedValue::Float(0.25))
+        .unwrap();
+    engine
+        .reactive
+        .authorize_writable_typed("curve.p1x", ValueType::Float);
+    let mut perms = CommandPermissions::default();
+    perms.allowed_state_writes.insert("value".into());
+    perms.allowed_state_writes.insert("hue".into());
+    perms.allowed_emit_actions.insert("curve_changed".into());
+    perms.allowed_emit_actions.insert("hue_changed".into());
+    engine.permissions = perms;
+
+    let vp = Rect::new(0.0, 0.0, 640.0, 260.0);
+    let dl0 = engine
+        .resolve_frame(vp, 0.0, 0.0, ColorProfile::SrgbCompatibility, &measurer)
+        .unwrap();
+    assert!(!dl0.commands.is_empty());
+
+    // Coordinate-only click inside `#curve` (rect x=16..306, y=16..236 -> click at x=161, y=100)
+    let curve_rect = engine.layout.rects["curve"];
+    let click_x = curve_rect.x + curve_rect.w * 0.5;
+    let click_y = curve_rect.y + 80.0;
+    let out1 = engine
+        .pointer_event(0, 1, "pointerdown", click_x, click_y)
+        .unwrap();
+    assert_eq!(out1.hit_author_id.as_deref(), Some("curve"));
+    assert_eq!(out1.emitted_actions.len(), 1);
+    assert_eq!(out1.emitted_actions[0].name, "curve_changed");
+    assert_eq!(out1.write_proposals.len(), 1);
+    // Host has NOT acknowledged yet -> ReactiveGraph still holds 0.25!
+    assert!(
+        (engine.reactive.evaluate_all().unwrap()["curve.p1x"]
+            .as_f64()
+            .unwrap()
+            - 0.25)
+            .abs()
+            < 1e-6
+    );
+    // Host acknowledges & normalizes -> ReactiveGraph updates to 0.5!
+    engine
+        .reactive
+        .apply_host_ack("curve.p1x", out1.write_proposals[0].value.clone())
+        .unwrap();
+    assert!(
+        (engine.reactive.evaluate_all().unwrap()["curve.p1x"]
+            .as_f64()
+            .unwrap()
+            - 0.5)
+            .abs()
+            < 1e-3
+    );
+
+    // Coordinate-only click inside circular hit shape of `#picker` vs OUTSIDE circle (in rect corner!)
+    let picker_rect = engine.layout.rects["picker"];
+    // Top-left corner of picker rect is OUTSIDE its circular hit shape!
+    let miss = engine
+        .pointer_event(
+            0,
+            1,
+            "pointerdown",
+            picker_rect.x + 2.0,
+            picker_rect.y + 2.0,
+        )
+        .unwrap();
+    assert_ne!(miss.hit_author_id.as_deref(), Some("picker"));
+
+    // Bottom of circle (angle = 90 deg) hits `#picker` and updates `hue`!
+    let hit_picker = engine
+        .pointer_event(
+            0,
+            1,
+            "pointerdown",
+            picker_rect.x + picker_rect.w * 0.5,
+            picker_rect.y + picker_rect.h * 0.5 + 60.0,
+        )
+        .unwrap();
+    assert_eq!(hit_picker.hit_author_id.as_deref(), Some("picker"));
+    assert_eq!(hit_picker.emitted_actions[0].name, "hue_changed");
+
+    // Re-resolve & render unified pipeline output directly on hardware `wgpu 24`!
+    let dl1 = engine
+        .resolve_frame(vp, 16.0, 16.0, ColorProfile::SrgbCompatibility, &measurer)
+        .unwrap();
+    let gpu_ctx = HeadlessGpuContext::new().expect("wgpu adapter");
+    let mut gpu = AxiomWgpuRenderer::new(
+        &gpu_ctx.device,
+        &gpu_ctx.queue,
+        wgpu::TextureFormat::Rgba8Unorm,
+    );
+    let fonts = FontSystem::with_system_defaults();
+    let (img, stats) = gpu
+        .render_offscreen_readback(&gpu_ctx, &dl1, &fonts, 1.0, None)
+        .expect("wgpu render unified pipeline");
+    assert!(stats.draw_calls > 0 && img.width == 640 && img.height == 260);
 }

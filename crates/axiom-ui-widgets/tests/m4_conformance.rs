@@ -77,11 +77,10 @@ fn virt01_and_virt02_100k_fixed_variable_async_and_editor_policies() {
         0
     );
 
-    // Stable anchor survives insertion above (`anchorScroll(['new','a','b'],'b',5,24) == 53`)
-    let keys = vec!["new".into(), "a".into(), "b".into()];
-    assert_eq!(anchor_scroll_fixed(&keys, "b", 5.0, 24.0), Some(53.0));
+    // Stable anchor survives insertion above (`anchor_scroll_fixed` for index 2, offset 5, row_h 24 -> 53)
+    assert!((anchor_scroll_fixed(2, 5.0, 24.0, 10, 48.0) - 53.0).abs() < 1e-4);
 
-    // Selection & anchor survive insertion above on 100k list
+    // Selection & anchor survive insertion above on 100k list (real retained `mounted_rows` <= 27!)
     let init_keys: Vec<String> = (0..100_000).map(|i| format!("row_{i:06}.asset")).collect();
     let mut vl = VirtualListController::new(init_keys, 24.0, 480.0, 3);
     vl.set_scroll(2400.0); // row_000100 at top
@@ -89,6 +88,7 @@ fn virt01_and_virt02_100k_fixed_variable_async_and_editor_policies() {
     vl.selected_keys.insert("row_000102.asset".into());
     vl.focused_key = Some("row_000102.asset".into());
     assert!(vl.visible_indices().len() <= 27);
+    assert!(vl.mounted_rows.len() <= 27 && !vl.mounted_rows.is_empty());
 
     // Prepend 5 new items above
     let mut updated = Vec::with_capacity(100_005);
@@ -290,8 +290,10 @@ fn desk01_docking_reparent_cancel_restore_serialize_and_studio_gpu_capture() {
         .render_offscreen_readback(&gpu_ctx, &dl, &fonts, 1.5, None)
         .unwrap();
     assert!(stats.draw_calls > 0);
-    img.save_png(&evidence_m4_dir().join("m4_studio_editor_gpu.png"))
-        .unwrap();
+    if std::env::var_os("AXIOM_UI_UPDATE_GOLDENS").is_some() {
+        img.save_png(&evidence_m4_dir().join("m4_studio_editor_gpu.png"))
+            .unwrap();
+    }
 }
 
 #[test]
@@ -434,6 +436,197 @@ fn desk02_and_desk03_modal_focus_ime_clipboard_multiwindow_accesskit_and_explore
         .render_offscreen_readback(&gpu_ctx, &dl, &fonts, 1.5, None)
         .unwrap();
     assert!(stats.draw_calls > 0);
-    img.save_png(&evidence_m4_dir().join("m4_file_explorer_gpu.png"))
+    if std::env::var_os("AXIOM_UI_UPDATE_GOLDENS").is_some() {
+        img.save_png(&evidence_m4_dir().join("m4_file_explorer_gpu.png"))
+            .unwrap();
+    }
+}
+
+#[test]
+fn codex_batch5_dock_identity_viewport_hole_gpu_and_platform_actions() {
+    use axiom_ui_core::{Color, DisplayCmd, DisplayList, PaintFill, Shape};
+    use axiom_ui_platform::accesskit::{Action, ActionData, ActionRequest, NodeId};
+    use axiom_ui_render::{readback_texture_rgba8, wgpu, UiViewport};
+    use axiom_ui_widgets::{build_studio_editor_overlay_display_list, DockNode, DockWorkspace};
+
+    // 1. P2.9: Removing a tab BEFORE the active tab preserves active pane identity!
+    let ws = DockWorkspace {
+        v: 1,
+        main: Some(DockNode::TabGroup {
+            selected: 1, // "B" is active
+            panes: vec!["A".into(), "B".into(), "C".into()],
+        }),
+        windows: Vec::new(),
+    };
+    let mut dock = DockController::new(ws).unwrap();
+    dock.float_pane("A", 2, Rect::new(40.0, 40.0, 300.0, 200.0))
         .unwrap();
+    match dock.workspace.main.as_ref().unwrap() {
+        DockNode::TabGroup { selected, panes } => {
+            assert_eq!(panes, &vec!["B".to_string(), "C".to_string()]);
+            assert_eq!(
+                panes[*selected], "B",
+                "active tab must stay 'B' after removing predecessor 'A'"
+            );
+        }
+        other => panic!("expected TabGroup, got {other:?}"),
+    }
+
+    // 2. P2.9: Floating window panes are included in drop-zone & per-surface rect maps!
+    let rects = dock.compute_pane_rects(Rect::new(0.0, 0.0, 800.0, 600.0));
+    assert_eq!(rects.get("A"), Some(&Rect::new(40.0, 40.0, 300.0, 200.0)));
+    let per_surface = dock.compute_surface_pane_rects(Rect::new(0.0, 0.0, 800.0, 600.0));
+    assert!(per_surface.contains_key(&1) && per_surface.contains_key(&2));
+    assert!(dock
+        .update_drag_preview(
+            "C",
+            "A",
+            DropZone::CenterTab,
+            Rect::new(0.0, 0.0, 800.0, 600.0)
+        )
+        .is_some());
+
+    // 3. P2.9: Production Studio overlay rendered via LoadOp::Load over a known magenta 3D backdrop
+    //          proves the `Scene` ViewportHole center stays 100% transparent (unoccluded)!
+    let studio = DockController::studio_default();
+    let tree = TreeViewModel::default();
+    let inspector = PropertyGridModel::new("Inspector", vec![]);
+    let overlay_dl =
+        build_studio_editor_overlay_display_list(&studio, &tree, &inspector, 800.0, 480.0);
+    let hole_rect = overlay_dl
+        .commands
+        .iter()
+        .find_map(|c| match c {
+            DisplayCmd::ViewportHole { rect, .. } => Some(*rect),
+            _ => None,
+        })
+        .expect("overlay must emit ViewportHole");
+
+    let gpu_ctx = HeadlessGpuContext::new().expect("wgpu adapter");
+    let mut gpu = AxiomWgpuRenderer::new(
+        &gpu_ctx.device,
+        &gpu_ctx.queue,
+        wgpu::TextureFormat::Rgba8Unorm,
+    );
+    let fonts = FontSystem::with_system_defaults();
+    let target = gpu_ctx.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("studio_3d_swapchain_sim"),
+        size: wgpu::Extent3d {
+            width: 800,
+            height: 480,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    // Pass 1: Simulated 3D swapchain clear to bright magenta (255, 0, 255, 255)
+    let mut bg_dl = DisplayList::new(800.0, 480.0, axiom_ui_core::ColorProfile::SrgbCompatibility);
+    bg_dl.push(DisplayCmd::DrawGeometry {
+        shape: Shape::rect(0.0, 0.0, 800.0, 480.0),
+        fill: Some(PaintFill::Solid(Color::rgba(255, 0, 255, 255))),
+        stroke: None,
+        shadow: None,
+        antialias: false,
+    });
+    gpu.render_to_texture(
+        &gpu_ctx.device,
+        &gpu_ctx.queue,
+        &target,
+        UiViewport::full(800, 480, 1.0),
+        &bg_dl,
+        &fonts,
+        None,
+    )
+    .unwrap();
+    // Pass 2: Composite Studio overlay with LoadOp::Load (clear_color = None)
+    gpu.render_to_texture(
+        &gpu_ctx.device,
+        &gpu_ctx.queue,
+        &target,
+        UiViewport::full(800, 480, 1.0),
+        &overlay_dl,
+        &fonts,
+        None,
+    )
+    .unwrap();
+    let img = readback_texture_rgba8(&gpu_ctx.device, &gpu_ctx.queue, &target, 800, 480).unwrap();
+    let cx = (hole_rect.x + hole_rect.w * 0.5) as u32;
+    let cy = (hole_rect.y + hole_rect.h * 0.5) as u32;
+    let hole_px = img.pixel(cx, cy);
+    assert_eq!(
+        hole_px,
+        [255, 0, 255, 255],
+        "production Studio overlay must NOT occlude 3D ViewportHole interior!"
+    );
+    // Meanwhile top MenuBar right chrome (700, 12) MUST be painted opaque dark chrome!
+    assert!(img.pixel(700, 12)[0] < 80 && img.pixel(700, 12)[2] < 80);
+
+    // 4. P1.12: Platform focus-loss cancellation + AccessKit action servicing + Clipboard Result API
+    let mut surfaces = MultiSurfaceManager::default();
+    surfaces.register_surface(1, "Primary", Rect::new(0.0, 0.0, 1000.0, 700.0), 1.0);
+    surfaces.register_surface(2, "HiDPI Float", Rect::new(1000.0, 0.0, 500.0, 500.0), 2.0);
+    surfaces.begin_cross_window_drag(1, "Inspector", 7, 100.0, 100.0);
+    surfaces.surfaces.get_mut(&1).unwrap().ime.preedit = "漢字".into();
+    let canceled = surfaces.on_surface_focus_lost(1);
+    assert_eq!(canceled, Some((7, "Inspector".into())));
+    assert!(surfaces.cross_drag.is_none());
+    assert!(surfaces.surfaces[&1].ime.preedit.is_empty());
+
+    let mut ak_nodes = vec![
+        AccessibleNodeInfo {
+            id: 10,
+            role: "slider".into(),
+            label: "Volume".into(),
+            bounds: Rect::new(10.0, 10.0, 200.0, 24.0),
+            disabled: false,
+            value_num: Some(0.5),
+            children: vec![],
+        },
+        AccessibleNodeInfo {
+            id: 11,
+            role: "button".into(),
+            label: "Locked".into(),
+            bounds: Rect::new(10.0, 40.0, 80.0, 24.0),
+            disabled: true,
+            value_num: None,
+            children: vec![],
+        },
+    ];
+    let mut focus = 1u64;
+    let res = surfaces
+        .handle_accesskit_action(
+            &mut ak_nodes,
+            &mut focus,
+            &ActionRequest {
+                action: Action::SetValue,
+                target: NodeId(10),
+                data: Some(ActionData::NumericValue(0.85)),
+            },
+        )
+        .unwrap();
+    assert!(res.unwrap().contains("0.85"));
+    assert_eq!(ak_nodes[0].value_num, Some(0.85));
+    // Disabled target rejected
+    assert!(surfaces
+        .handle_accesskit_action(
+            &mut ak_nodes,
+            &mut focus,
+            &ActionRequest {
+                action: Action::Click,
+                target: NodeId(11),
+                data: None,
+            },
+        )
+        .is_err());
+
+    let mut clip = ClipboardService::new_memory_only();
+    clip.set_text("Axiom Clipboard 日本語").unwrap();
+    assert_eq!(clip.get_text_result().unwrap(), "Axiom Clipboard 日本語");
 }

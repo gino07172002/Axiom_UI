@@ -9,12 +9,12 @@ pub mod uidoc;
 
 pub use coexistence::{
     round_trip_editor_dock_spec_v1, select_backend, BackendDecision, DispatchedCommand,
-    RuntimeCommandBus, UiBackendMode, AXIOM_EDITOR_DOCK_TABS,
+    HostCommandContext, RuntimeCommandBus, UiBackendMode, AXIOM_EDITOR_DOCK_TABS,
 };
 pub use lowering::{
     eval_condition, localize, lower_to_author_document, lower_to_display_list,
-    resolve_text_binding, LayoutObservation, UiLayoutDiagnostic, UiRuntimeSnapshot,
-    UploadedTextureInfo, MAX_LAYOUT_DIAGNOSTICS,
+    resolve_text_binding, LayoutObservation, ObservedPanel, ObservedRegion, ObservedWidget,
+    UiLayoutDiagnostic, UiRuntimeSnapshot, UploadedTextureInfo, MAX_LAYOUT_DIAGNOSTICS,
 };
 pub use uidoc::{
     validate_command, AdapterError, AnimationField, ButtonClass, ButtonLook, Chrome, Condition,

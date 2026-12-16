@@ -566,3 +566,360 @@ fn patch03_scopes_atomic_persistence_and_replay() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn codex_batch1_atomic_replace_lossless_aul_compiler_scopes_and_bounded_inspect() {
+    use axiom_ui_authoring::{
+        compile_document, parse_aul, save_store_atomic_with_fault, AiInspector, NodeQuery,
+        PersistFault, PersistedEnvelope,
+    };
+    use axiom_ui_core::{
+        AuthorDocument, Easing, InteractionState, Rect, Shape, SkinDef, SkinSlotDef,
+    };
+    use indexmap::IndexMap;
+    use std::sync::Arc;
+
+    let catalog = Catalog::standard();
+
+    // 1. P0.1: Same-destination replacement failure & concurrent in-process saves
+    let base_src = "use Studio\nWindow #root w=800 h=600:\n  Box #card w=200 bg=#20242c\n";
+    let mut store = DocumentStore::from_aul("p0_persist", base_src, catalog.clone()).unwrap();
+    let tmp_dir = std::env::temp_dir().join(format!("axiom_ui_p01_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let target = tmp_dir.join("canonical.axiomui.json");
+
+    save_store_atomic(&store, &target).unwrap();
+    assert_eq!(
+        load_store_verified(&target, catalog.clone())
+            .unwrap()
+            .revision(),
+        0
+    );
+
+    // Mutate to rev 1 and inject failure DURING replacement of the SAME destination
+    store
+        .apply_patch_aul("patch document rev=0:\n  set #card w=320")
+        .unwrap();
+    assert!(
+        save_store_atomic_with_fault(&store, &target, PersistFault::FailBeforeReplace).is_err()
+    );
+    // Canonical destination MUST still exist and contain intact rev 0!
+    assert!(
+        target.exists(),
+        "canonical save must never vanish on replace failure"
+    );
+    assert_eq!(
+        load_store_verified(&target, catalog.clone())
+            .unwrap()
+            .revision(),
+        0
+    );
+
+    // Real replacement commits rev 1 cleanly
+    save_store_atomic(&store, &target).unwrap();
+    assert_eq!(
+        load_store_verified(&target, catalog.clone())
+            .unwrap()
+            .revision(),
+        1
+    );
+
+    // Concurrent writers in one process targeting the same destination never collide on temp names
+    let shared_store = Arc::new(store.clone());
+    let handles: Vec<_> = (0..6)
+        .map(|_| {
+            let st = Arc::clone(&shared_store);
+            let p = target.clone();
+            std::thread::spawn(move || {
+                for _ in 0..4 {
+                    let _ = save_store_atomic(&st, &p);
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert!(target.exists());
+    assert_eq!(
+        load_store_verified(&target, catalog.clone())
+            .unwrap()
+            .revision(),
+        1
+    );
+
+    // P2.2: Schema v0 -> v1 migration on load (while v99 is rejected)
+    let raw_bytes = std::fs::read(&target).unwrap();
+    let mut env: PersistedEnvelope = serde_json::from_slice(&raw_bytes).unwrap();
+    env.schema_version = 0;
+    let v0_path = tmp_dir.join("v0.axiomui.json");
+    std::fs::write(&v0_path, serde_json::to_vec_pretty(&env).unwrap()).unwrap();
+    let migrated = load_store_verified(&v0_path, catalog.clone()).unwrap();
+    assert_eq!(migrated.document().schema_version, SCHEMA_VERSION);
+
+    env.schema_version = 99;
+    let v99_path = tmp_dir.join("v99.axiomui.json");
+    std::fs::write(&v99_path, serde_json::to_vec_pretty(&env).unwrap()).unwrap();
+    assert_eq!(
+        load_store_verified(&v99_path, catalog.clone())
+            .unwrap_err()
+            .diagnostics[0]
+            .code,
+        "schema_mismatch"
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // 2. P1.2: Lossless AUL round-trip (non-default easing, exact float, non-uniform gradient stops,
+    //    writable binding `@!`, skins, behaviors & handlers) + semantic equality checks all of them!
+    let lossless_src = r##"use Studio
+style chip:
+  bg=#1a202c
+  hover bg=#2a3548 opacity=0.95
+  transition opacity 150ms linear
+behavior Track x:
+  state active=true
+  on press:
+    set $x = 0.1234567
+Window #root w=800 h=600:
+  Box #panel .chip w=240.125 bg=linear(45deg,#ff0000@0%,#00ff00@25%,#0000ff@100%) opacity=@!ui.alpha:
+    hover opacity=0.5
+    transition width 80ms spring
+    use Track x=alpha
+    on click:
+      emit save_now
+"##;
+    let (mut doc_l, comp1) = compile_aul("lossless", lossless_src, &catalog).unwrap();
+    // Attach a SkinDef & node skin reference and verify lossless round-trip
+    let mut slots = IndexMap::new();
+    slots.insert(
+        "track".into(),
+        SkinSlotDef {
+            role: "track".into(),
+            hit: Shape::Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 100.0,
+                h: 20.0,
+                radius: 4.0,
+            },
+            mapping: None,
+        },
+    );
+    doc_l.skins.insert(
+        "Neon".into(),
+        SkinDef {
+            name: "Neon".into(),
+            target_control: "slider".into(),
+            slots,
+            paint: vec![],
+        },
+    );
+    doc_l.root.children[0].skin = Some("Neon".into());
+    let comp_with_skin = compile_document(&doc_l, &catalog).unwrap();
+    let exported = format_document(&doc_l);
+    assert!(exported.contains("transition opacity 150ms linear"));
+    assert!(exported.contains("transition width 80ms spring"));
+    assert!(exported.contains("@!ui.alpha"));
+    assert!(exported.contains("240.125"));
+    assert!(exported.contains("#00ff00@25%"));
+    assert!(exported.contains("skin Neon "));
+    assert!(exported.contains("skin=\"Neon\""));
+
+    let (_, comp_rt) = compile_aul("lossless_rt", &exported, &catalog).unwrap();
+    assert!(comp_with_skin.semantically_equal(&comp_rt));
+    // Verify P2.1 state merge: local `hover opacity=0.5` preserved style's `hover bg=#2a3548`!
+    let panel_hover = comp_rt
+        .node_by_id("panel")
+        .unwrap()
+        .states
+        .iter()
+        .find(|s| s.state == InteractionState::Hover)
+        .unwrap();
+    assert!(panel_hover.props.contains_key("background"));
+    assert!(panel_hover.props.contains_key("opacity"));
+    // Verify transition easing preserved (not reset to EaseOutCubic!)
+    assert_eq!(
+        comp_rt
+            .node_by_id("panel")
+            .unwrap()
+            .transitions
+            .iter()
+            .find(|t| t.property == "opacity")
+            .unwrap()
+            .easing,
+        Easing::Linear
+    );
+    // Semantic equality MUST detect handler differences!
+    let mut comp_diff = comp1.clone();
+    comp_diff.root.children[0].handlers.clear();
+    assert!(!comp1.semantically_equal(&comp_diff));
+
+    // 3. P1.3 & P2.1: Compiler rejects bad schema version, unknown theme token, bad expr,
+    //    negative node transition duration, and duplicate property in state rule
+    let mut bad_ver = AuthorDocument::new("badver", "Studio", IrNode::new("Window"));
+    bad_ver.schema_version = 999;
+    assert_eq!(
+        compile_document(&bad_ver, &catalog)
+            .unwrap_err()
+            .diagnostics[0]
+            .code,
+        "unsupported_schema_version"
+    );
+
+    assert_eq!(
+        compile_aul(
+            "badtok",
+            "use Studio\nWindow #r:\n  Box #b bg=$does_not_exist\n",
+            &catalog
+        )
+        .unwrap_err()
+        .diagnostics[0]
+            .code,
+        "unknown_token"
+    );
+    assert_eq!(
+        compile_aul(
+            "badexpr",
+            "use Studio\nWindow #r:\n  Box #b opacity==1+*\n",
+            &catalog
+        )
+        .unwrap_err()
+        .diagnostics[0]
+            .code,
+        "invalid_expression"
+    );
+    assert_eq!(
+        parse_aul(
+            "dupstate",
+            "use Studio\nWindow #r:\n  Box #b:\n    hover opacity=0.5 opacity=0.8\n",
+            &catalog
+        )
+        .unwrap_err()
+        .diagnostics[0]
+            .code,
+        "duplicate_property"
+    );
+    let mut bad_tr_doc =
+        parse_aul("badtr", "use Studio\nWindow #r:\n  Box #b\n", &catalog).unwrap();
+    bad_tr_doc.root.children[0]
+        .transitions
+        .push(axiom_ui_core::TransitionRule {
+            property: "opacity".into(),
+            duration_ms: -10.0,
+            easing: Easing::Linear,
+            span: None,
+        });
+    assert_eq!(
+        compile_document(&bad_tr_doc, &catalog)
+            .unwrap_err()
+            .diagnostics[0]
+            .code,
+        "invalid_value"
+    );
+
+    // 4. P2.2 & P2.1: InstanceOverride scope isolation + SkinDef scope + honest provenance
+    let mut st = DocumentStore::from_aul(
+        "scopes",
+        "use Studio\nstyle card:\n  bg=#222222\nWindow #root:\n  Box #b .card w=100\n",
+        catalog.clone(),
+    )
+    .unwrap();
+    // Structural op MUST be rejected in InstanceOverride scope
+    let bad_ov = PatchTransaction {
+        scope: EditScope::InstanceOverride,
+        document_id: "scopes".into(),
+        expected_rev: 0,
+        schema_version: SCHEMA_VERSION,
+        ops: vec![PatchOp::RemoveNode { id: "b".into() }],
+    };
+    assert_eq!(
+        st.apply(bad_ov).unwrap_err().diagnostics[0].code,
+        "scope_violation"
+    );
+
+    // SetProp in InstanceOverride MUST NOT mutate AuthorDocument
+    let ok_ov = PatchTransaction {
+        scope: EditScope::InstanceOverride,
+        document_id: "scopes".into(),
+        expected_rev: 0,
+        schema_version: SCHEMA_VERSION,
+        ops: vec![PatchOp::SetProp {
+            id: "b".into(),
+            prop: "opacity".into(),
+            value: PropValue::Literal(TypedValue::Float(0.6)),
+        }],
+    };
+    let receipt = st.apply(ok_ov).unwrap();
+    assert_eq!(receipt.scope, EditScope::InstanceOverride);
+    assert!(!st
+        .document()
+        .root
+        .find_by_id("b")
+        .unwrap()
+        .props
+        .contains_key("opacity"));
+    // Provenance reports exact layers: style -> instance_override -> runtime_debug!
+    let insp = AiInspector::new(&st);
+    assert_eq!(
+        insp.style("b", "background").unwrap().source,
+        "style:0:card"
+    );
+    assert_eq!(
+        insp.style("b", "opacity").unwrap().source,
+        "instance_override"
+    );
+
+    st.set_runtime_debug_override("b", "opacity", PropValue::Literal(TypedValue::Float(0.25)))
+        .unwrap();
+    assert_eq!(
+        AiInspector::new(&st).style("b", "opacity").unwrap().source,
+        "runtime_debug"
+    );
+
+    // 5. P2.11: Bounded early-exit traversal (`visited_nodes` strictly bounded) & semantic identity diff
+    let mut big_root = IrNode::new("Column").with_id("root");
+    for i in 0..500 {
+        big_root
+            .children
+            .push(IrNode::new("Box").with_id(format!("n{i}")));
+    }
+    let big_store = DocumentStore::from_document(
+        AuthorDocument::new("big", "Studio", big_root),
+        catalog.clone(),
+    )
+    .unwrap();
+    let page = AiInspector::new(&big_store).tree(4, 3, 0);
+    assert_eq!(page.items.len(), 3);
+    assert!(page.truncated);
+    assert!(
+        page.visited_nodes <= 4,
+        "tree() must early-exit instead of walking all 501 nodes, visited={}",
+        page.visited_nodes
+    );
+    let found = AiInspector::new(&big_store).find(&NodeQuery {
+        kind: Some("Box".into()),
+        class: None,
+        id_prefix: None,
+        limit: 2,
+        max_work: Some(10),
+    });
+    assert_eq!(found.len(), 2);
+
+    // Diff detects binding-only edit & ID move cleanly
+    let doc_a = parse_aul(
+        "d",
+        "use Studio\nWindow #r:\n  Box #a\n  Box #b\n",
+        &catalog,
+    )
+    .unwrap();
+    let doc_b = parse_aul(
+        "d",
+        "use Studio\nWindow #r:\n  Box #b <-> val.x\n  Box #a\n",
+        &catalog,
+    )
+    .unwrap();
+    let diff = AiInspector::diff_bounded(&doc_a, &doc_b, 32);
+    assert!(diff.entries.iter().any(|e| e.path.contains("/#b/bind")));
+    assert!(diff.entries.iter().any(|e| e.path.contains("/#b/index")));
+    let _ = Rect::new(0.0, 0.0, 1.0, 1.0);
+}

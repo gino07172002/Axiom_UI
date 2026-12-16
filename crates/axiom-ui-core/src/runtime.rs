@@ -6,14 +6,23 @@
 //! - Deterministic Gesture Arbiter with Injected Clock (`EVENT-02`, `EVENT-03`)
 
 use crate::ir::InteractionState;
-use crate::types::{TypedValue, UiError};
-use indexmap::{IndexMap, IndexSet};
+use crate::types::{TypedValue, UiError, ValueType};
+use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 
 // ============================================================================
-// 1. Keyed Identity & Lifecycle Reconciler (LIFE-01, LIFE-02)
+// 1. Keyed Identity & Lifecycle Reconciler (LIFE-01, LIFE-02, P1.5)
 // ============================================================================
+
+/// Strongly typed repeat key so `RepeatKey::Int(42) != RepeatKey::Str("42")` (`P1.5`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "t", content = "v", rename_all = "snake_case")]
+pub enum RepeatKey {
+    Int(i64),
+    Str(String),
+}
 
 /// Collision-free runtime instance identity (`SPECIFICATION.md` §7.1):
 /// `InstanceId = (document, component_scope, typed_key_path, author_node_id)`.
@@ -22,6 +31,8 @@ pub struct InstanceId {
     pub document: String,
     pub component_scope: Vec<String>,
     pub key_path: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub typed_keys: Vec<RepeatKey>,
     pub author_id: String,
 }
 
@@ -31,6 +42,7 @@ impl InstanceId {
             document: String::new(),
             component_scope: Vec::new(),
             key_path: Vec::new(),
+            typed_keys: Vec::new(),
             author_id: author_id.into(),
         }
     }
@@ -40,6 +52,7 @@ impl InstanceId {
             document: String::new(),
             component_scope: vec![scope.into()],
             key_path: Vec::new(),
+            typed_keys: Vec::new(),
             author_id: local.into(),
         }
     }
@@ -50,19 +63,55 @@ impl InstanceId {
         key_path: Vec<String>,
         author_id: impl Into<String>,
     ) -> Self {
+        let typed_keys = key_path.iter().cloned().map(RepeatKey::Str).collect();
         Self {
             document: document.into(),
             component_scope,
             key_path,
+            typed_keys,
             author_id: author_id.into(),
         }
     }
+
+    pub fn keyed_typed(
+        document: impl Into<String>,
+        component_scope: Vec<String>,
+        typed_keys: Vec<RepeatKey>,
+        author_id: impl Into<String>,
+    ) -> Self {
+        let key_path = typed_keys
+            .iter()
+            .map(|k| match k {
+                RepeatKey::Int(n) => format!("i:{n}"),
+                RepeatKey::Str(s) => format!("s:{s}"),
+            })
+            .collect();
+        Self {
+            document: document.into(),
+            component_scope,
+            key_path,
+            typed_keys,
+            author_id: author_id.into(),
+        }
+    }
+}
+
+fn compute_state_schema_hash(state: &IndexMap<String, TypedValue>) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for (k, v) in state {
+        k.hash(&mut h);
+        std::mem::discriminant(v).hash(&mut h);
+    }
+    h.finish()
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct InstanceSpec {
     pub id: InstanceId,
     pub kind: String,
+    /// Optional explicit schema compatibility hash; when `0`, auto-derived from `initial_state`
+    /// field names & scalar types so same-kind schema changes reset incompatible state (`P1.5`).
+    pub schema_hash: u64,
     pub initial_state: IndexMap<String, TypedValue>,
     pub props: IndexMap<String, TypedValue>,
     pub hidden: bool,
@@ -74,10 +123,19 @@ impl InstanceSpec {
         Self {
             id,
             kind: kind.into(),
+            schema_hash: 0,
             initial_state: IndexMap::new(),
             props: IndexMap::new(),
             hidden: false,
             children: Vec::new(),
+        }
+    }
+
+    pub fn effective_schema_hash(&self) -> u64 {
+        if self.schema_hash != 0 {
+            self.schema_hash
+        } else {
+            compute_state_schema_hash(&self.initial_state)
         }
     }
 }
@@ -86,6 +144,7 @@ impl InstanceSpec {
 pub struct LiveInstance {
     pub id: InstanceId,
     pub kind: String,
+    pub schema_hash: u64,
     pub parent: Option<InstanceId>,
     pub children: Vec<InstanceId>,
     pub state: IndexMap<String, TypedValue>,
@@ -101,14 +160,31 @@ pub enum LifecycleEvent {
     Mount { id: InstanceId },
 }
 
-/// Retained instance table enforcing `LIFE-01` & `LIFE-02`.
+/// Retained instance table enforcing `LIFE-01`, `LIFE-02` & `P1.5`.
 #[derive(Debug, Clone, Default)]
 pub struct InstanceTree {
     pub nodes: IndexMap<InstanceId, LiveInstance>,
     pub root: Option<InstanceId>,
     pub focus: Option<InstanceId>,
+    /// Legacy surface-0 view of active capture (kept in sync with `surface_capture`).
     pub capture: IndexMap<u32, InstanceId>,
+    /// Multi-surface capture keyed by `(surface_id, pointer_id)` (`P1.5`).
+    pub surface_capture: IndexMap<(u64, u32), InstanceId>,
     pub lifecycle_log: Vec<LifecycleEvent>,
+}
+
+fn is_effectively_hidden(nodes: &IndexMap<InstanceId, LiveInstance>, id: &InstanceId) -> bool {
+    let mut cur = Some(id);
+    while let Some(cid) = cur {
+        let Some(n) = nodes.get(cid) else {
+            return true;
+        };
+        if n.hidden {
+            return true;
+        }
+        cur = n.parent.as_ref();
+    }
+    false
 }
 
 impl InstanceTree {
@@ -124,6 +200,21 @@ impl InstanceTree {
     /// - Same ID + different kind resets local `state` (and emits cancel/blur/unmount -> mount).
     /// - Removal emits `PointerCancel` and `Blur` BEFORE child-first `Unmount`; new nodes `Mount` parent-first.
     pub fn reconcile(&mut self, spec: &InstanceSpec) -> Result<Vec<LifecycleEvent>, UiError> {
+        self.reconcile_with_callbacks(spec, |_, _| {})
+    }
+
+    /// Reconcile atomically and invoke `on_lifecycle` synchronously:
+    /// - `PointerCancel`, `Blur`, and child-first `Unmount` run WHILE the old live instance
+    ///   still exists in `self.nodes` (`P1.5`).
+    /// - Parent-first `Mount` runs right after the new tree is committed.
+    pub fn reconcile_with_callbacks<F>(
+        &mut self,
+        spec: &InstanceSpec,
+        mut on_lifecycle: F,
+    ) -> Result<Vec<LifecycleEvent>, UiError>
+    where
+        F: FnMut(&LifecycleEvent, &InstanceTree),
+    {
         let mut next: IndexMap<InstanceId, LiveInstance> = IndexMap::new();
         let mut preorder: Vec<InstanceId> = Vec::new();
 
@@ -146,10 +237,13 @@ impl InstanceTree {
                     format!("duplicate instance ID {:?}", s.id),
                 ));
             }
+            let new_schema = s.effective_schema_hash();
             let prev = prev_nodes.get(&s.id);
-            let state = match prev {
-                Some(p) if p.kind == s.kind => p.state.clone(),
-                _ => s.initial_state.clone(),
+            let compatible = prev.is_some_and(|p| p.kind == s.kind && p.schema_hash == new_schema);
+            let state = if compatible {
+                prev.unwrap().state.clone()
+            } else {
+                s.initial_state.clone()
             };
             let child_ids: Vec<InstanceId> = s.children.iter().map(|c| c.id.clone()).collect();
             next.insert(
@@ -157,6 +251,7 @@ impl InstanceTree {
                 LiveInstance {
                     id: s.id.clone(),
                     kind: s.kind.clone(),
+                    schema_hash: new_schema,
                     parent: parent.cloned(),
                     children: child_ids,
                     state,
@@ -175,53 +270,76 @@ impl InstanceTree {
 
         let surviving = |id: &InstanceId| -> bool {
             match (self.nodes.get(id), next.get(id)) {
-                (Some(old), Some(new)) => old.kind == new.kind,
+                (Some(old), Some(new)) => {
+                    old.kind == new.kind && old.schema_hash == new.schema_hash
+                }
                 _ => false,
             }
         };
 
         let mut events = Vec::new();
 
-        // 1. PointerCancel for any captured pointer whose owner is removed/replaced or hidden
-        let mut cancel_pointers = Vec::new();
-        for (&pid, owner) in &self.capture {
-            let keep = surviving(owner) && !next.get(owner).is_some_and(|n| n.hidden);
+        // 1. PointerCancel for any captured pointer whose owner is removed/replaced OR whose
+        //    owner/ancestor becomes hidden (`P1.5`). Delivered while old live instance still exists!
+        let mut cancel_entries = Vec::new();
+        for (&(sid, pid), owner) in &self.surface_capture {
+            let keep = surviving(owner) && !is_effectively_hidden(&next, owner);
             if !keep {
-                cancel_pointers.push((pid, owner.clone()));
+                cancel_entries.push((sid, pid, owner.clone()));
             }
         }
-        for (pid, owner) in cancel_pointers {
-            events.push(LifecycleEvent::PointerCancel {
+        for (sid, pid, owner) in cancel_entries {
+            let ev = LifecycleEvent::PointerCancel {
                 id: owner,
                 pointer_id: pid,
-            });
-            self.capture.shift_remove(&pid);
+            };
+            on_lifecycle(&ev, self);
+            events.push(ev);
+            self.surface_capture.shift_remove(&(sid, pid));
+            if sid == 0 {
+                self.capture.shift_remove(&pid);
+            }
         }
 
-        // 2. Blur before unmount if focused node did not survive
-        if let Some(foc) = &self.focus {
-            if !surviving(foc) {
-                events.push(LifecycleEvent::Blur { id: foc.clone() });
+        // 2. Blur before unmount if focused node did not survive or became effectively hidden
+        if let Some(foc) = self.focus.clone() {
+            if !surviving(&foc) || is_effectively_hidden(&next, &foc) {
+                let ev = LifecycleEvent::Blur { id: foc };
+                on_lifecycle(&ev, self);
+                events.push(ev);
                 self.focus = None;
             }
         }
 
-        // 3. Child-first unmount (reverse preorder of previous tree)
-        for id in self.nodes.keys().rev() {
-            if !surviving(id) {
-                events.push(LifecycleEvent::Unmount { id: id.clone() });
-            }
+        // 3. Child-first unmount (reverse preorder of previous tree) while old tree is still readable
+        let unmount_ids: Vec<InstanceId> = self
+            .nodes
+            .keys()
+            .rev()
+            .filter(|id| !surviving(id))
+            .cloned()
+            .collect();
+        for id in unmount_ids {
+            let ev = LifecycleEvent::Unmount { id };
+            on_lifecycle(&ev, self);
+            events.push(ev);
         }
 
-        // 4. Parent-first mount (preorder of new tree)
-        for id in &preorder {
-            if !surviving(id) {
-                events.push(LifecycleEvent::Mount { id: id.clone() });
-            }
-        }
-
+        // Swap to new tree, then emit parent-first mounts
+        let mount_ids: Vec<InstanceId> = preorder
+            .iter()
+            .filter(|id| !surviving(id))
+            .cloned()
+            .collect();
         self.nodes = next;
         self.root = Some(spec.id.clone());
+
+        for id in mount_ids {
+            let ev = LifecycleEvent::Mount { id };
+            on_lifecycle(&ev, self);
+            events.push(ev);
+        }
+
         self.lifecycle_log.extend(events.iter().cloned());
         Ok(events)
     }
@@ -234,24 +352,75 @@ impl InstanceTree {
                     format!("unknown focus {:?}", target),
                 ));
             }
+            if is_effectively_hidden(&self.nodes, target) {
+                return Err(UiError::code(
+                    "hidden_focus",
+                    format!("cannot focus hidden target {:?}", target),
+                ));
+            }
         }
         self.focus = id;
         Ok(())
     }
 
     pub fn set_capture(&mut self, pointer_id: u32, id: InstanceId) -> Result<(), UiError> {
+        self.set_capture_on_surface(0, pointer_id, id)
+    }
+
+    pub fn set_capture_on_surface(
+        &mut self,
+        surface_id: u64,
+        pointer_id: u32,
+        id: InstanceId,
+    ) -> Result<(), UiError> {
         if !self.nodes.contains_key(&id) {
             return Err(UiError::code(
                 "unknown_capture",
                 format!("unknown capture target {:?}", id),
             ));
         }
-        self.capture.insert(pointer_id, id);
+        if is_effectively_hidden(&self.nodes, &id) {
+            return Err(UiError::code(
+                "hidden_capture",
+                format!("cannot capture hidden target {:?}", id),
+            ));
+        }
+        if let Some(existing) = self.surface_capture.get(&(surface_id, pointer_id)) {
+            if existing != &id {
+                return Err(UiError::code(
+                    "capture_conflict",
+                    format!(
+                        "pointer ({surface_id}, {pointer_id}) is already captured by {:?}",
+                        existing
+                    ),
+                ));
+            }
+        }
+        self.surface_capture
+            .insert((surface_id, pointer_id), id.clone());
+        if surface_id == 0 {
+            self.capture.insert(pointer_id, id);
+        }
         Ok(())
     }
 
     pub fn release_capture(&mut self, pointer_id: u32) {
-        self.capture.shift_remove(&pointer_id);
+        self.release_capture_on_surface(0, pointer_id);
+    }
+
+    pub fn release_capture_on_surface(&mut self, surface_id: u64, pointer_id: u32) {
+        self.surface_capture.shift_remove(&(surface_id, pointer_id));
+        if surface_id == 0 {
+            self.capture.shift_remove(&pointer_id);
+        }
+    }
+
+    pub fn capture_owner(&self, surface_id: u64, pointer_id: u32) -> Option<&InstanceId> {
+        self.surface_capture.get(&(surface_id, pointer_id))
+    }
+
+    pub fn is_node_effectively_hidden(&self, id: &InstanceId) -> bool {
+        is_effectively_hidden(&self.nodes, id)
     }
 
     pub fn state(&self, id: &InstanceId) -> Option<&IndexMap<String, TypedValue>> {
@@ -305,7 +474,9 @@ pub struct CascadeInput {
     pub theme: IndexMap<String, TypedValue>,
     pub styles: Vec<(String, IndexMap<String, TypedValue>)>,
     pub local: IndexMap<String, TypedValue>,
+    pub instance_override: IndexMap<String, TypedValue>,
     pub binding: IndexMap<String, TypedValue>,
+    pub runtime_debug: IndexMap<String, TypedValue>,
     /// Active interaction states and their property overrides; sorted deterministically by `InteractionState`.
     pub active_states: Vec<(InteractionState, IndexMap<String, TypedValue>)>,
     pub disabled: bool,
@@ -365,8 +536,22 @@ pub fn resolve_property(prop: &str, input: &CascadeInput) -> Result<PropResoluti
         &mut trace,
     );
     apply_layer(
+        "instance_override".into(),
+        &input.instance_override,
+        &mut value,
+        &mut source,
+        &mut trace,
+    );
+    apply_layer(
         "binding".into(),
         &input.binding,
+        &mut value,
+        &mut source,
+        &mut trace,
+    );
+    apply_layer(
+        "runtime_debug".into(),
+        &input.runtime_debug,
         &mut value,
         &mut source,
         &mut trace,
@@ -511,12 +696,14 @@ pub struct HostWriteCommand {
     pub value: TypedValue,
 }
 
-/// Topological reactive graph with cycle rejection and authorized writable-ref boundary (`BIND-01`).
+/// Topological reactive graph with cycle rejection, typed writable-ref authorization,
+/// and strict host-authority write commit (`BIND-01`, `P1.4`).
 pub struct ReactiveGraph {
     inputs: IndexMap<String, TypedValue>,
     computed: IndexMap<String, ComputedNode>,
-    authorized_writable: IndexSet<String>,
+    authorized_writable: IndexMap<String, Option<ValueType>>,
     pending_writes: Vec<HostWriteCommand>,
+    in_flight_writes: IndexMap<String, TypedValue>,
     in_write_commit: bool,
 }
 
@@ -531,8 +718,9 @@ impl ReactiveGraph {
         Self {
             inputs: IndexMap::new(),
             computed: IndexMap::new(),
-            authorized_writable: IndexSet::new(),
+            authorized_writable: IndexMap::new(),
             pending_writes: Vec::new(),
+            in_flight_writes: IndexMap::new(),
             in_write_commit: false,
         }
     }
@@ -546,7 +734,12 @@ impl ReactiveGraph {
     }
 
     pub fn authorize_writable(&mut self, path: impl Into<String>) {
-        self.authorized_writable.insert(path.into());
+        self.authorized_writable.insert(path.into(), None);
+    }
+
+    /// Authorize a writable reference with an explicit declared `ValueType` (`P1.4`).
+    pub fn authorize_writable_typed(&mut self, path: impl Into<String>, ty: ValueType) {
+        self.authorized_writable.insert(path.into(), Some(ty));
     }
 
     pub fn define_computed<F>(&mut self, key: impl Into<String>, deps: Vec<String>, compute: F)
@@ -611,14 +804,16 @@ impl ReactiveGraph {
         Ok(out)
     }
 
-    /// Request a two-way `<->` write; rejects unauthorized refs and recursive setter re-entrancy (`BIND-01`).
+    /// Request a two-way `<->` write; rejects unauthorized refs, wrong types, and recursive
+    /// setter re-entrancy (`BIND-01`, `P1.4`). Does NOT mutate `self.inputs` until the host
+    /// explicitly acknowledges the write via `apply_host_ack`!
     pub fn request_write(&mut self, path: &str, value: TypedValue) -> Result<(), UiError> {
-        if !self.authorized_writable.contains(path) {
+        let Some(expected_ty) = self.authorized_writable.get(path) else {
             return Err(UiError::code(
                 "unauthorized_write",
                 format!("writable binding '{path}' is not authorized by host"),
             ));
-        }
+        };
         if self.in_write_commit {
             return Err(UiError::code(
                 "recursive_write",
@@ -628,6 +823,14 @@ impl ReactiveGraph {
         value
             .validate_finite()
             .map_err(|e| UiError::code("invalid_value", e))?;
+        if let Some(ty) = expected_ty {
+            if !ty.matches(&value) {
+                return Err(UiError::code(
+                    "type_mismatch",
+                    format!("writable binding '{path}' expected {ty:?}, got {value:?}"),
+                ));
+            }
+        }
         // Coalesce multiple writes to same path within one commit boundary
         if let Some(existing) = self.pending_writes.iter_mut().find(|c| c.path == path) {
             existing.value = value;
@@ -640,15 +843,85 @@ impl ReactiveGraph {
         Ok(())
     }
 
-    /// Commit coalesced host writes once at the safe frame boundary without triggering setter recursion.
+    /// Emit validated host write proposals at the frame boundary WITHOUT mutating `self.inputs`.
+    /// Call `apply_host_ack` / `reject_host_write` (or `commit_with_host`) to apply host authority (`P1.4`).
     pub fn commit_writes(&mut self) -> Vec<HostWriteCommand> {
-        self.in_write_commit = true;
         let cmds = std::mem::take(&mut self.pending_writes);
         for c in &cmds {
-            self.inputs.insert(c.path.clone(), c.value.clone());
+            self.in_flight_writes
+                .insert(c.path.clone(), c.value.clone());
+        }
+        cmds
+    }
+
+    /// Commit proposals through a host handler callback that may accept, normalize, or reject
+    /// each write while rejecting re-entrant `request_write` recursion across the boundary (`P1.4`).
+    pub fn commit_with_host<F>(
+        &mut self,
+        mut host_handler: F,
+    ) -> Result<Vec<HostWriteCommand>, UiError>
+    where
+        F: FnMut(&HostWriteCommand, &mut ReactiveGraph) -> Result<Option<TypedValue>, UiError>,
+    {
+        let cmds = self.commit_writes();
+        self.in_write_commit = true;
+        let mut accepted = Vec::new();
+        for cmd in cmds {
+            match host_handler(&cmd, self) {
+                Ok(Some(normalized)) => {
+                    normalized
+                        .validate_finite()
+                        .map_err(|e| UiError::code("invalid_value", e))?;
+                    self.in_flight_writes.shift_remove(&cmd.path);
+                    self.inputs.insert(cmd.path.clone(), normalized.clone());
+                    accepted.push(HostWriteCommand {
+                        path: cmd.path,
+                        value: normalized,
+                    });
+                }
+                Ok(None) => {
+                    self.in_flight_writes.shift_remove(&cmd.path);
+                }
+                Err(e) => {
+                    self.in_flight_writes.shift_remove(&cmd.path);
+                    self.in_write_commit = false;
+                    return Err(e);
+                }
+            }
         }
         self.in_write_commit = false;
-        cmds
+        Ok(accepted)
+    }
+
+    /// Apply a host-acknowledged (optionally normalized) value after `commit_writes()` (`P1.4`).
+    pub fn apply_host_ack(
+        &mut self,
+        path: &str,
+        accepted_value: TypedValue,
+    ) -> Result<(), UiError> {
+        accepted_value
+            .validate_finite()
+            .map_err(|e| UiError::code("invalid_value", e))?;
+        if let Some(Some(ty)) = self.authorized_writable.get(path) {
+            if !ty.matches(&accepted_value) {
+                return Err(UiError::code(
+                    "type_mismatch",
+                    format!("host ack for '{path}' failed type check ({ty:?})"),
+                ));
+            }
+        }
+        self.in_flight_writes.shift_remove(path);
+        self.inputs.insert(path.to_string(), accepted_value);
+        Ok(())
+    }
+
+    /// Reject an in-flight proposal so `self.inputs` remains untouched (`P1.4`).
+    pub fn reject_host_write(&mut self, path: &str) {
+        self.in_flight_writes.shift_remove(path);
+    }
+
+    pub fn in_flight_writes(&self) -> &IndexMap<String, TypedValue> {
+        &self.in_flight_writes
     }
 }
 
@@ -730,6 +1003,15 @@ where
         return Err(UiError::code(
             "unknown_target",
             format!("unknown dispatch target {:?}", effective_target),
+        ));
+    }
+    if tree.is_node_effectively_hidden(&effective_target) {
+        return Err(UiError::code(
+            "hidden_target",
+            format!(
+                "cannot dispatch event to hidden target {:?}",
+                effective_target
+            ),
         ));
     }
 
@@ -861,6 +1143,8 @@ impl Default for GestureConfig {
 #[derive(Debug, Clone)]
 struct ActivePointer {
     target: InstanceId,
+    drag_target: InstanceId,
+    scroll_target: InstanceId,
     start_x: f32,
     start_y: f32,
     last_x: f32,
@@ -930,7 +1214,9 @@ impl GestureArbiter {
         allow_long_press: bool,
     ) {
         let ptr = ActivePointer {
-            target,
+            target: target.clone(),
+            drag_target: target.clone(),
+            scroll_target: target,
             start_x: x,
             start_y: y,
             last_x: x,
@@ -960,7 +1246,7 @@ impl GestureArbiter {
         }
         self.pointers.insert(pointer_id, ptr);
 
-        // Multi-touch pinch activates only when 2 pointers land on the SAME target
+        // Multi-touch pinch activates when 2 pointers land on the SAME target
         // and no single-pointer drag/scroll has already been accepted.
         if self.pointers.len() == 2 {
             let pts: Vec<&ActivePointer> = self.pointers.values().collect();
@@ -976,6 +1262,45 @@ impl GestureArbiter {
         }
     }
 
+    /// Hierarchical gesture competition: child Drag target competes directly against ancestor
+    /// Scroll target inside the same conflict group (`P1.6`, `EVENT-02`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn pointer_down_hierarchy(
+        &mut self,
+        pointer_id: u32,
+        child_drag_target: InstanceId,
+        ancestor_scroll_target: InstanceId,
+        x: f32,
+        y: f32,
+        now_ms: u64,
+        allow_long_press: bool,
+    ) {
+        let ptr = ActivePointer {
+            target: child_drag_target.clone(),
+            drag_target: child_drag_target,
+            scroll_target: ancestor_scroll_target,
+            start_x: x,
+            start_y: y,
+            last_x: x,
+            last_y: y,
+            down_ms: now_ms,
+            allow_drag: true,
+            allow_long_press,
+            click_state: RecognizerState::Possible,
+            drag_state: RecognizerState::Possible,
+            scroll_state: RecognizerState::Possible,
+            long_press_state: if allow_long_press {
+                RecognizerState::Possible
+            } else {
+                RecognizerState::Rejected
+            },
+        };
+        if self.primary_owner.is_none() {
+            self.primary_owner = Some(pointer_id);
+        }
+        self.pointers.insert(pointer_id, ptr);
+    }
+
     pub fn pointer_move(&mut self, pointer_id: u32, x: f32, y: f32) -> Vec<GestureAction> {
         let mut emitted = Vec::new();
         let (dx, dy) = match self.pointers.get_mut(&pointer_id) {
@@ -988,15 +1313,27 @@ impl GestureArbiter {
             None => return emitted,
         };
 
-        // Multi-touch pinch arbitration
+        // Multi-touch pinch arbitration (`P1.6`): accepting pinch REJECTS Click, LongPress,
+        // Drag, and Scroll on ALL participating pointers so releasing in either order or
+        // advancing `tick()` NEVER double-fires Click or LongPress!
         if self.pointers.len() == 2 {
             if let Some(init_d) = self.initial_pinch_dist {
-                let pts: Vec<&ActivePointer> = self.pointers.values().collect();
-                let cur_d = (pts[0].last_x - pts[1].last_x).hypot(pts[0].last_y - pts[1].last_y);
+                let pts: Vec<(f32, f32, InstanceId)> = self
+                    .pointers
+                    .values()
+                    .map(|p| (p.last_x, p.last_y, p.target.clone()))
+                    .collect();
+                for p in self.pointers.values_mut() {
+                    p.click_state = RecognizerState::Rejected;
+                    p.long_press_state = RecognizerState::Rejected;
+                    p.drag_state = RecognizerState::Rejected;
+                    p.scroll_state = RecognizerState::Rejected;
+                }
+                let cur_d = (pts[0].0 - pts[1].0).hypot(pts[0].1 - pts[1].1);
                 let scale = (cur_d / init_d).clamp(0.1, 10.0);
                 let act = GestureAction {
                     kind: GestureKind::Pinch,
-                    target: pts[0].target.clone(),
+                    target: pts[0].2.clone(),
                     pointer_id,
                     x,
                     y,
@@ -1024,7 +1361,7 @@ impl GestureArbiter {
             if p.drag_state == RecognizerState::Accepted {
                 let act = GestureAction {
                     kind: GestureKind::Drag,
-                    target: p.target.clone(),
+                    target: p.drag_target.clone(),
                     pointer_id,
                     x,
                     y,
@@ -1039,7 +1376,7 @@ impl GestureArbiter {
             if p.scroll_state == RecognizerState::Accepted {
                 let act = GestureAction {
                     kind: GestureKind::Scroll,
-                    target: p.target.clone(),
+                    target: p.scroll_target.clone(),
                     pointer_id,
                     x,
                     y,
@@ -1053,8 +1390,6 @@ impl GestureArbiter {
             }
 
             // Conflict-group arbitration: Drag vs Scroll vs Click vs LongPress
-            // Dominant vertical motion favors Scroll when both Scroll and Drag are Possible;
-            // otherwise Drag wins at `drag_threshold_px`. Accepting either rejects Click & LongPress.
             if p.scroll_state == RecognizerState::Possible
                 && dist >= self.config.scroll_threshold_px
                 && (!p.allow_drag || abs_dy > abs_dx * 1.25)
@@ -1065,7 +1400,7 @@ impl GestureArbiter {
                 p.long_press_state = RecognizerState::Rejected;
                 let act = GestureAction {
                     kind: GestureKind::Scroll,
-                    target: p.target.clone(),
+                    target: p.scroll_target.clone(),
                     pointer_id,
                     x,
                     y,
@@ -1084,7 +1419,7 @@ impl GestureArbiter {
                 p.long_press_state = RecognizerState::Rejected;
                 let act = GestureAction {
                     kind: GestureKind::Drag,
-                    target: p.target.clone(),
+                    target: p.drag_target.clone(),
                     pointer_id,
                     x,
                     y,

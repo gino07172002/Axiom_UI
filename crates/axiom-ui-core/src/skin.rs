@@ -103,16 +103,58 @@ pub fn parse_single_skin(name: &str, val: &JsonValue) -> Result<SkinDef, UiError
     })
 }
 
-/// Strictly validate a declarative `SkinDef` against semantic control slot requirements (`SKIN-02`, `SKIN-03`).
+/// Generic semantic control contract against which declarative `SkinDef`s are validated (`P2.3`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SemanticControlSpec {
+    pub control_kind: String,
+    pub required_slots: Vec<(String, String)>,
+}
+
+impl SemanticControlSpec {
+    pub fn new(control_kind: impl Into<String>, slots: &[(&str, &str)]) -> Self {
+        Self {
+            control_kind: control_kind.into(),
+            required_slots: slots
+                .iter()
+                .map(|(k, r)| ((*k).to_string(), (*r).to_string()))
+                .collect(),
+        }
+    }
+}
+
+/// Strictly validate a declarative `SkinDef` against semantic control slot requirements (`SKIN-02`, `SKIN-03`, `P2.3`).
+/// Rejects missing required slots, role mismatches, invalid hit shapes/mappings, unknown paint ops,
+/// invalid expressions, AND undeclared interactive slots that could hijack hit targets!
 pub fn validate_skin(skin: &SkinDef, required_slots: &[(&str, &str)]) -> Result<(), UiError> {
-    for &(slot_name, expected_role) in required_slots {
+    let spec = SemanticControlSpec::new(&skin.target_control, required_slots);
+    validate_skin_for_spec(skin, &spec)
+}
+
+pub fn validate_skin_for_spec(skin: &SkinDef, spec: &SemanticControlSpec) -> Result<(), UiError> {
+    let allowed_names: std::collections::HashSet<&str> = spec
+        .required_slots
+        .iter()
+        .map(|(n, _)| n.as_str())
+        .collect();
+    for slot_name in skin.slots.keys() {
+        if !allowed_names.contains(slot_name.as_str()) {
+            return Err(UiError::code(
+                "undeclared_slot",
+                format!(
+                    "skin '{}' declares unauthorized interactive slot '{slot_name}' not in control '{}'",
+                    skin.name, spec.control_kind
+                ),
+            ));
+        }
+    }
+    for (slot_name, expected_role) in &spec.required_slots {
         let slot = skin.slots.get(slot_name).ok_or_else(|| {
             UiError::code(
                 "missing_slot",
                 format!("skin '{}' missing slot '{slot_name}'", skin.name),
             )
         })?;
-        if slot.role != expected_role {
+        if &slot.role != expected_role {
             return Err(UiError::code(
                 "role_mismatch",
                 format!(
@@ -284,6 +326,27 @@ impl SkinnedControlPair {
         if self.active_gesture.is_some() {
             self.cancel();
         }
+        // Reconcile visual child subtree inside `self.instances` so old skin visual instances
+        // genuinely unmount and new skin visual instances mount while semantic Control nodes
+        // (`activate`, `adjust`) preserve identity, state, and focus (`P2.3`, `SKIN-02`)!
+        let mut btn = InstanceSpec::new(InstanceId::simple("activate"), "Button");
+        btn.initial_state
+            .insert("count".into(), TypedValue::Int(self.count()));
+        btn.children.push(InstanceSpec::new(
+            InstanceId::scoped(format!("skin:{name}"), "activate_visual"),
+            format!("SkinVisual:{name}"),
+        ));
+        let mut sld = InstanceSpec::new(InstanceId::simple("adjust"), "Slider");
+        sld.initial_state
+            .insert("value".into(), TypedValue::Float(self.value()));
+        sld.children.push(InstanceSpec::new(
+            InstanceId::scoped(format!("skin:{name}"), "adjust_visual"),
+            format!("SkinVisual:{name}"),
+        ));
+        let mut root = InstanceSpec::new(InstanceId::simple("root"), "Root");
+        root.children = vec![btn, sld];
+        self.instances.reconcile(&root)?;
+
         self.active_skin = name.to_string();
         self.log.push(SkinEventLog::Skin(name.to_string()));
         Ok(())

@@ -58,22 +58,87 @@ pub struct UploadedTextureInfo {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct UiLayoutDiagnostic {
-    pub code: String,
-    pub targets: Vec<String>,
-    pub message: String,
+pub struct ObservedRegion {
+    pub region: String,
+    pub rect: [f32; 4],
 }
 
-/// Matches Axiom's `observe.ui_layout` projection (window-pixel `[x, y, w, h]` rects + bounded
-/// `ui_overlap` / `ui_offscreen` diagnostics).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ObservedPanel {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    pub rect: [f32; 4],
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ObservedWidget {
+    pub id: String,
+    pub panel: Option<String>,
+    pub rect: [f32; 4],
+}
+
+/// Exact Axiom Engine `observe.ui_layout` diagnostic wire variants (`bound_ui.rs:1727,1743`, `P1.14`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum UiLayoutDiagnostic {
+    UiOffscreen { id: String, rect: [f32; 4] },
+    UiOverlap { ids: [String; 2] },
+}
+
+impl UiLayoutDiagnostic {
+    pub fn code(&self) -> &'static str {
+        match self {
+            UiLayoutDiagnostic::UiOffscreen { .. } => "ui_offscreen",
+            UiLayoutDiagnostic::UiOverlap { .. } => "ui_overlap",
+        }
+    }
+}
+
+/// Exact wire-format match for Axiom Engine's `observe.ui_layout` projection
+/// (`D:\rust_learn\crates\axiom-runtime\src\bound_ui.rs:1670-1776`, `P1.14`).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct LayoutObservation {
-    pub viewport: [f32; 2],
-    pub scale_factor: f32,
-    pub regions: BTreeMap<String, [f32; 4]>,
-    pub panels: BTreeMap<String, [f32; 4]>,
-    pub widgets: BTreeMap<String, [f32; 4]>,
+    pub screen: [f32; 2],
+    pub scale: f32,
+    pub regions: Vec<ObservedRegion>,
+    pub panels: Vec<ObservedPanel>,
+    pub widgets: Vec<ObservedWidget>,
     pub diagnostics: Vec<UiLayoutDiagnostic>,
+}
+
+impl LayoutObservation {
+    pub fn has_panel(&self, id: &str) -> bool {
+        self.panels.iter().any(|p| p.id == id)
+    }
+
+    pub fn panel_rect(&self, id: &str) -> Option<[f32; 4]> {
+        self.panels.iter().find(|p| p.id == id).map(|p| p.rect)
+    }
+
+    pub fn widget_rect(&self, id: &str) -> Option<[f32; 4]> {
+        self.widgets.iter().find(|w| w.id == id).map(|w| w.rect)
+    }
+
+    pub fn region_rect(&self, name: &str) -> Option<[f32; 4]> {
+        self.regions
+            .iter()
+            .find(|r| r.region == name)
+            .map(|r| r.rect)
+    }
+}
+
+fn round_tenth(v: f32) -> f32 {
+    (v * 10.0).round() / 10.0
+}
+
+fn round_rect(r: Rect) -> [f32; 4] {
+    [
+        round_tenth(r.x),
+        round_tenth(r.y),
+        round_tenth(r.w),
+        round_tenth(r.h),
+    ]
 }
 
 /// Evaluates an Axiom gameplay `Condition` against `snapshot`.
@@ -292,7 +357,15 @@ fn lower_widget_ir(widget: &Widget, doc: &UiDocument, snapshot: &UiRuntimeSnapsh
         Widget::Text { id, binding, .. } => {
             let text = resolve_text_binding(doc, snapshot, binding);
             let mut n = IrNode::new("Text").with_id(id);
-            n.positional = Some(PropValue::Literal(TypedValue::String(text)));
+            n.positional = Some(match binding {
+                TextBinding::Variable { id: var_id } => {
+                    PropValue::Binding(format!("data.variables.{var_id}"))
+                }
+                TextBinding::LocalizedVariable { id: var_id } => {
+                    PropValue::Binding(format!("data.localized.{var_id}"))
+                }
+                _ => PropValue::Literal(TypedValue::String(text)),
+            });
             n
         }
         Widget::Button {
@@ -434,11 +507,11 @@ pub fn lower_to_display_list(
 
     let mut dl = DisplayList::new(viewport[0], viewport[1], ColorProfile::SrgbCompatibility);
     let mut obs = LayoutObservation {
-        viewport,
-        scale_factor: scale,
-        regions: BTreeMap::new(),
-        panels: BTreeMap::new(),
-        widgets: BTreeMap::new(),
+        screen: [round_tenth(viewport[0]), round_tenth(viewport[1])],
+        scale: (scale * 1000.0).round() / 1000.0,
+        regions: Vec::new(),
+        panels: Vec::new(),
+        widgets: Vec::new(),
         diagnostics: Vec::new(),
     };
 
@@ -487,7 +560,7 @@ pub fn lower_to_display_list(
     }
 
     for (reg, widgets) in region_groups {
-        let mut synthetic = UiPanel {
+        let synthetic = UiPanel {
             id: format!("region_{}", region_name(reg)),
             anchor: reg,
             offset: region_default_margin(reg),
@@ -515,9 +588,10 @@ pub fn lower_to_display_list(
             &mut dl,
             &mut obs,
         );
-        synthetic.id = region_name(reg).to_string();
-        obs.regions
-            .insert(synthetic.id, [rect.x, rect.y, rect.w, rect.h]);
+        obs.regions.push(ObservedRegion {
+            region: region_name(reg).to_string(),
+            rect: round_rect(rect),
+        });
     }
 
     if !unplaced.is_empty() {
@@ -551,8 +625,10 @@ pub fn lower_to_display_list(
             &mut dl,
             &mut obs,
         );
-        obs.regions
-            .insert("document".into(), [rect.x, rect.y, rect.w, rect.h]);
+        obs.regions.push(ObservedRegion {
+            region: "document".into(),
+            rect: round_rect(rect),
+        });
     }
 
     // Open pages in stack order (with modal dim scrim if page.modal == true)
@@ -677,8 +753,16 @@ fn render_root_panel(
         panel, None, doc, snapshot, panel_map, widget_map, ref_size, viewport, scale, textures,
         false, dl, obs,
     );
-    obs.panels
-        .insert(panel.id.clone(), [rect.x, rect.y, rect.w, rect.h]);
+    let parent_id = doc
+        .panels
+        .iter()
+        .find(|p| p.children.iter().any(|c| c == &panel.id))
+        .map(|p| p.id.clone());
+    obs.panels.push(ObservedPanel {
+        id: panel.id.clone(),
+        parent: parent_id,
+        rect: round_rect(rect),
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -895,11 +979,28 @@ fn draw_child(
             dl,
             obs,
         );
-        obs.panels.insert(sub.id.clone(), [r.x, r.y, r.w, r.h]);
+        let parent_id = doc
+            .panels
+            .iter()
+            .find(|p| p.children.iter().any(|c| c == &sub.id))
+            .map(|p| p.id.clone());
+        obs.panels.push(ObservedPanel {
+            id: sub.id.clone(),
+            parent: parent_id,
+            rect: round_rect(r),
+        });
     } else if let Some(w) = widget_map.get(ch) {
         draw_widget(w, rect, doc, snapshot, scale, textures, dl);
-        obs.widgets
-            .insert(w.id().to_string(), [rect.x, rect.y, rect.w, rect.h]);
+        let parent_id = doc
+            .panels
+            .iter()
+            .find(|p| p.children.iter().any(|c| c == w.id()))
+            .map(|p| p.id.clone());
+        obs.widgets.push(ObservedWidget {
+            id: w.id().to_string(),
+            panel: parent_id,
+            rect: round_rect(rect),
+        });
     }
 }
 
@@ -930,9 +1031,13 @@ fn draw_widget(
                 .map(rgba_color)
                 .unwrap_or_else(|| preset_text_color(style_preset));
             let baseline_y = rect.y + size * 0.92;
+            let font_family = tc
+                .and_then(|t| t.font.as_deref())
+                .unwrap_or("sans-serif")
+                .to_string();
             if let Some(shadow) = tc.and_then(|t| t.shadow) {
                 dl.push(DisplayCmd::DrawGlyphRun {
-                    font_family: "sans".into(),
+                    font_family: font_family.clone(),
                     text: text.clone(),
                     x: rect.x + 2.0 * scale,
                     y: baseline_y + 2.0 * scale,
@@ -945,7 +1050,7 @@ fn draw_widget(
                 });
             }
             dl.push(DisplayCmd::DrawGlyphRun {
-                font_family: "sans".into(),
+                font_family,
                 text,
                 x: rect.x,
                 y: baseline_y,
@@ -1208,12 +1313,16 @@ fn draw_button_visual(
     }
 
     let size = bc.and_then(|b| b.size).unwrap_or(14.0) * scale;
+    let font_family = bc
+        .and_then(|b| b.font.as_deref())
+        .unwrap_or("sans-serif")
+        .to_string();
     let text_col = bc
         .and_then(|b| b.normal.text)
         .map(rgba_color)
         .unwrap_or_else(|| Color::rgba(242, 236, 224, 255));
     dl.push(DisplayCmd::DrawGlyphRun {
-        font_family: "sans".into(),
+        font_family,
         text: label.to_string(),
         x: rect.x + rect.w * 0.5,
         y: rect.y + (rect.h + size * 0.72) * 0.5,
@@ -1424,9 +1533,19 @@ fn measure_child(
                     .and_then(|t| t.size)
                     .unwrap_or_else(|| preset_font_size(doc.styles.get(id)))
                     * scale;
-                let est_w = (text.chars().count() as f32 * size * 0.65)
-                    .min(max_w)
-                    .max(size);
+                let est_units: f32 = text
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_whitespace() || c == '.' || c == ',' || c == ':' || c == '/' {
+                            0.35
+                        } else if c.is_ascii() {
+                            0.55
+                        } else {
+                            1.0
+                        }
+                    })
+                    .sum();
+                let est_w = (est_units * size + 4.0 * scale).min(max_w).max(size);
                 (est_w, size * 1.35)
             }
             Widget::Button { text, .. } => {
@@ -1565,50 +1684,81 @@ fn compute_layout_diagnostics(
     child_panels: &BTreeSet<&str>,
     page_owned_panels: &BTreeSet<&str>,
 ) {
-    let vp = obs.viewport;
-    // Check offscreen panels & regions
-    let top_level_rects: Vec<(String, [f32; 4])> = obs
-        .panels
-        .iter()
-        .filter(|(id, _)| {
-            !child_panels.contains(id.as_str()) && !page_owned_panels.contains(id.as_str())
-        })
-        .map(|(k, &v)| (format!("panel:{k}"), v))
-        .chain(obs.regions.iter().map(|(k, &v)| (format!("region:{k}"), v)))
-        .collect();
-
-    for (name, r) in &top_level_rects {
-        if obs.diagnostics.len() >= MAX_LAYOUT_DIAGNOSTICS {
-            return;
+    let vp = obs.screen;
+    let mut push_diag = |diag: UiLayoutDiagnostic| {
+        if obs.diagnostics.len() < MAX_LAYOUT_DIAGNOSTICS {
+            obs.diagnostics.push(diag);
         }
+    };
+
+    // 1. Check ALL regions, panels, AND widgets for ui_offscreen (`bound_ui.rs:1725`)
+    let mut named: Vec<(String, [f32; 4])> = Vec::new();
+    for r in &obs.regions {
+        named.push((format!("region:{}", r.region), r.rect));
+    }
+    for p in &obs.panels {
+        named.push((format!("panel:{}", p.id), p.rect));
+    }
+    for w in &obs.widgets {
+        named.push((format!("widget:{}", w.id), w.rect));
+    }
+    for (name, r) in &named {
         if r[0] < -0.5 || r[1] < -0.5 || r[0] + r[2] > vp[0] + 0.5 || r[1] + r[3] > vp[1] + 0.5 {
-            obs.diagnostics.push(UiLayoutDiagnostic {
-                code: "ui_offscreen".into(),
-                targets: vec![name.clone()],
-                message: format!(
-                    "{name} rect [{:.1},{:.1},{:.1},{:.1}] extends outside viewport {}x{}",
-                    r[0], r[1], r[2], r[3], vp[0], vp[1]
-                ),
+            push_diag(UiLayoutDiagnostic::UiOffscreen {
+                id: name.clone(),
+                rect: *r,
             });
         }
     }
 
-    // Check pairwise overlaps among root panels/regions (ignoring Stack children intentionally overlapping)
-    let _ = doc;
-    for i in 0..top_level_rects.len() {
-        for j in (i + 1)..top_level_rects.len() {
-            if obs.diagnostics.len() >= MAX_LAYOUT_DIAGNOSTICS {
-                return;
+    let overlap_area = |a: [f32; 4], b: [f32; 4]| {
+        let ox = (a[0] + a[2]).min(b[0] + b[2]) - a[0].max(b[0]);
+        let oy = (a[1] + a[3]).min(b[1] + b[3]) - a[1].max(b[1]);
+        ox > 0.0 && oy > 0.0 && (ox * oy) > 1.0
+    };
+
+    // 2. Widgets against widgets (excluding siblings inside one PanelLayout::Stack panel — `bound_ui.rs:1735`)
+    let parent_panel = |wid: &str| {
+        doc.panels
+            .iter()
+            .find(|p| p.children.iter().any(|c| c == wid))
+    };
+    let widgets_snapshot = obs.widgets.clone();
+    for a in 0..widgets_snapshot.len() {
+        for b in (a + 1)..widgets_snapshot.len() {
+            let wa = &widgets_snapshot[a];
+            let wb = &widgets_snapshot[b];
+            let stacked = parent_panel(&wa.id).is_some_and(|p| {
+                p.layout == PanelLayout::Stack && p.children.iter().any(|c| c == &wb.id)
+            });
+            if !stacked && overlap_area(wa.rect, wb.rect) {
+                push_diag(UiLayoutDiagnostic::UiOverlap {
+                    ids: [format!("widget:{}", wa.id), format!("widget:{}", wb.id)],
+                });
             }
-            let (ref a_name, a) = top_level_rects[i];
-            let (ref b_name, b) = top_level_rects[j];
-            let ox = (a[0] + a[2]).min(b[0] + b[2]) - a[0].max(b[0]);
-            let oy = (a[1] + a[3]).min(b[1] + b[3]) - a[1].max(b[1]);
-            if ox > 1.0 && oy > 1.0 {
-                obs.diagnostics.push(UiLayoutDiagnostic {
-                    code: "ui_overlap".into(),
-                    targets: vec![a_name.clone(), b_name.clone()],
-                    message: format!("{a_name} overlaps {b_name} by {:.1}x{:.1}px", ox, oy),
+        }
+    }
+
+    // 3. Root panels and regions against each other (`bound_ui.rs:1749`)
+    let roots: Vec<(String, [f32; 4])> = obs
+        .regions
+        .iter()
+        .map(|r| (format!("region:{}", r.region), r.rect))
+        .chain(
+            obs.panels
+                .iter()
+                .filter(|p| {
+                    !child_panels.contains(p.id.as_str())
+                        && !page_owned_panels.contains(p.id.as_str())
+                })
+                .map(|p| (format!("panel:{}", p.id), p.rect)),
+        )
+        .collect();
+    for i in 0..roots.len() {
+        for j in (i + 1)..roots.len() {
+            if overlap_area(roots[i].1, roots[j].1) {
+                push_diag(UiLayoutDiagnostic::UiOverlap {
+                    ids: [roots[i].0.clone(), roots[j].0.clone()],
                 });
             }
         }

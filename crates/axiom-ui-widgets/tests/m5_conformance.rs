@@ -165,7 +165,7 @@ fn anim01_retarget_reverse_spring_ordering_clocks_unmount_and_hot_reload() {
         "opacity",
         0.5,
         0.5,
-        0.0,
+        0.5,
         Easing::Linear,
         AnimComposeMode::Multiply,
         ClockDomain::UiUnscaled,
@@ -177,7 +177,7 @@ fn anim01_retarget_reverse_spring_ordering_clocks_unmount_and_hot_reload() {
         "opacity",
         0.2,
         0.2,
-        0.0,
+        0.5,
         Easing::Linear,
         AnimComposeMode::Add,
         ClockDomain::UiUnscaled,
@@ -188,9 +188,19 @@ fn anim01_retarget_reverse_spring_ordering_clocks_unmount_and_hot_reload() {
         animations: eng.overlays_for("node", "opacity"),
         ..Default::default()
     };
-    // (0.6 + 0.2) * 0.5 = 0.4
+    // (0.6 + 0.2) * 0.5 = 0.4 while active
     let res = resolve_property("opacity", &c_in).unwrap();
     assert!((res.value.as_f64().unwrap() - 0.4).abs() < 1e-6);
+
+    // Once finished (default FillPolicy::RemoveOnFinish), base property is revealed (`P2.6`)
+    eng.step(0.6, 0.0);
+    let c_done = CascadeInput {
+        local: state_map(&[("opacity", TypedValue::Float(0.6))]),
+        animations: eng.overlays_for("node", "opacity"),
+        ..Default::default()
+    };
+    let res_done = resolve_property("opacity", &c_done).unwrap();
+    assert!((res_done.value.as_f64().unwrap() - 0.6).abs() < 1e-6);
 
     // Hot reload preserves surviving target progress, drops removed target
     let surviving = IndexSet::from(["btn".to_string(), "card".to_string()]);
@@ -391,12 +401,14 @@ fn vis01_vis02_vis03_gallery_responsive_dashboard_and_aaa_game_ui_gpu() {
         );
         gallery_imgs.push(img1);
     }
-    let grefs: Vec<&CpuImage> = gallery_imgs.iter().collect();
-    stitch_grid(&grefs, 3, 12, Color::rgb(17, 22, 30))
-        .save_png(&evidence_m5_dir().join("m5_visual_gallery_gpu.png"))
-        .unwrap();
+    if std::env::var_os("AXIOM_UI_UPDATE_GOLDENS").is_some() {
+        let grefs: Vec<&CpuImage> = gallery_imgs.iter().collect();
+        stitch_grid(&grefs, 3, 12, Color::rgb(17, 22, 30))
+            .save_png(&evidence_m5_dir().join("m5_visual_gallery_gpu.png"))
+            .unwrap();
+    }
 
-    // --- VIS-02: Responsive Dashboard at 320 / 768 / 1440 logical widths & 100%-200% DPI ---
+    // --- VIS-02: Responsive Dashboard at 320 / 768 / 1440 logical widths, 200% DPI & live data changes (`P3.1`) ---
     let dash_data = DashboardData::default();
     let mut dash_imgs = Vec::new();
     for &(w, h, dpi) in &[
@@ -411,6 +423,22 @@ fn vis01_vis02_vis03_gallery_responsive_dashboard_and_aaa_game_ui_gpu() {
             .unwrap();
         dash_imgs.push(img);
     }
+    // Live data binding mutation produces visibly different GPU render with zero overflow!
+    let mut updated_dash = dash_data.clone();
+    updated_dash.kpis[0].1 = "$999,420".into();
+    updated_dash.donut_direct_pct = 0.82;
+    updated_dash.revenue_series = vec![0.12, 0.28, 0.44, 0.62, 0.81, 0.95, 0.88, 0.99, 0.91, 0.98];
+    let (dl_updated, overflow_updated) =
+        build_responsive_dashboard(&updated_dash, 768.0, 640.0, &fonts);
+    assert!(!overflow_updated);
+    let (img_updated, _) = gpu
+        .render_offscreen_readback(&gpu_ctx, &dl_updated, &fonts, 1.0, None)
+        .unwrap();
+    assert_ne!(
+        dash_imgs[1].rgba, img_updated.rgba,
+        "live DashboardData mutation must visibly update rendered pixels"
+    );
+
     // Also verify 200% DPI renders cleanly at 768 logical width
     let (dl_hi, overflow_hi) = build_responsive_dashboard(&dash_data, 768.0, 640.0, &fonts);
     assert!(!overflow_hi);
@@ -419,10 +447,12 @@ fn vis01_vis02_vis03_gallery_responsive_dashboard_and_aaa_game_ui_gpu() {
         .unwrap();
     assert_eq!(hi_img.width, 1536);
 
-    let drefs: Vec<&CpuImage> = dash_imgs.iter().collect();
-    stitch_horizontal(&drefs, 14, Color::rgb(26, 33, 46))
-        .save_png(&evidence_m5_dir().join("m5_dashboard_responsive_gpu.png"))
-        .unwrap();
+    if std::env::var_os("AXIOM_UI_UPDATE_GOLDENS").is_some() {
+        let drefs: Vec<&CpuImage> = dash_imgs.iter().collect();
+        stitch_horizontal(&drefs, 14, Color::rgb(26, 33, 46))
+            .save_png(&evidence_m5_dir().join("m5_dashboard_responsive_gpu.png"))
+            .unwrap();
+    }
 
     // --- VIS-03: AAA Game UI with 3D RenderTexture, WGSL Material, Mask, Non-Rect Hit & Gamepad ---
     let rt_tex = gpu_ctx.device.create_texture(&wgpu::TextureDescriptor {
@@ -494,14 +524,27 @@ fn vis01_vis02_vis03_gallery_responsive_dashboard_and_aaa_game_ui_gpu() {
         Some("world_bg")
     );
 
-    let aaa_dl = build_aaa_game_ui_display_list(0, 1.0, rt_handle, 960.0, 540.0);
+    let aaa_dl_0 = build_aaa_game_ui_display_list(0, 1.0, rt_handle, 960.0, 540.0);
     let (aaa_img, stats) = gpu
-        .render_offscreen_readback(&gpu_ctx, &aaa_dl, &fonts, 1.5, None)
+        .render_offscreen_readback(&gpu_ctx, &aaa_dl_0, &fonts, 1.5, None)
         .unwrap();
     assert!(stats.draw_calls >= 5);
-    aaa_img
-        .save_png(&evidence_m5_dir().join("m5_aaa_game_ui_gpu.png"))
+
+    // Gamepad navigation selection (`selected_weapon = 1`) must visibly update the rendered GPU UI (`P3.1`)
+    let aaa_dl_1 = build_aaa_game_ui_display_list(selected_weapon, 1.4, rt_handle, 960.0, 540.0);
+    let (aaa_img_1, _) = gpu
+        .render_offscreen_readback(&gpu_ctx, &aaa_dl_1, &fonts, 1.5, None)
         .unwrap();
+    assert_ne!(
+        aaa_img.rgba, aaa_img_1.rgba,
+        "gamepad weapon switch + animated transition must visibly update rendered GPU pixels"
+    );
+
+    if std::env::var_os("AXIOM_UI_UPDATE_GOLDENS").is_some() {
+        aaa_img
+            .save_png(&evidence_m5_dir().join("m5_aaa_game_ui_gpu.png"))
+            .unwrap();
+    }
 }
 
 fn make_procedural_3d_orb_rgba(size: u32) -> Vec<u8> {

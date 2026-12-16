@@ -194,7 +194,9 @@ fn prop01_and_prop02_cascade_provenance_disabled_gate_and_animation_overlay() {
             ),
         ],
         local: state_map(&[("opacity", TypedValue::Float(0.6))]),
+        instance_override: Default::default(),
         binding: state_map(&[("opacity", TypedValue::Float(0.5))]),
+        runtime_debug: Default::default(),
         // Deliberately unsorted states; must resolve Pressed over Hover deterministically
         active_states: vec![
             (
@@ -332,12 +334,32 @@ fn bind01_reactive_topological_eval_cycles_and_writable_ref_auth() {
             .code,
         "unauthorized_write"
     );
-    g.authorize_writable("x");
+    g.authorize_writable_typed("x", ValueType::Float);
+    // Wrong type rejected before commit (`P1.4`)
+    assert_eq!(
+        g.request_write("x", TypedValue::String("bad".into()))
+            .unwrap_err()
+            .diagnostics[0]
+            .code,
+        "type_mismatch"
+    );
     g.request_write("x", TypedValue::Float(4.0)).unwrap();
     g.request_write("x", TypedValue::Float(5.0)).unwrap(); // coalesced to single write
-    let committed = g.commit_writes();
-    assert_eq!(committed.len(), 1);
-    assert_eq!(committed[0].value, TypedValue::Float(5.0));
+    let proposed = g.commit_writes();
+    assert_eq!(proposed.len(), 1);
+    assert_eq!(proposed[0].value, TypedValue::Float(5.0));
+    // Before host ack, graph STILL reflects authoritative host input (2.0 -> z=7.0)!
+    near(
+        g.evaluate_all()
+            .unwrap()
+            .get("z")
+            .unwrap()
+            .as_f64()
+            .unwrap(),
+        7.0,
+    );
+    // Host acknowledges (accepting 5.0) -> now z updates to 16.0!
+    g.apply_host_ack("x", TypedValue::Float(5.0)).unwrap();
     near(
         g.evaluate_all()
             .unwrap()
@@ -347,6 +369,26 @@ fn bind01_reactive_topological_eval_cycles_and_writable_ref_auth() {
             .unwrap(),
         16.0,
     );
+    // Host rejection leaves input untouched
+    g.request_write("x", TypedValue::Float(99.0)).unwrap();
+    let _ = g.commit_writes();
+    g.reject_host_write("x");
+    near(
+        g.evaluate_all()
+            .unwrap()
+            .get("z")
+            .unwrap()
+            .as_f64()
+            .unwrap(),
+        16.0,
+    );
+    // Re-entrant write during host commit callback is rejected (`P1.4`)
+    g.request_write("x", TypedValue::Float(10.0)).unwrap();
+    let rec_err = g.commit_with_host(|cmd, graph| {
+        graph.request_write("x", TypedValue::Float(11.0))?;
+        Ok(Some(cmd.value.clone()))
+    });
+    assert_eq!(rec_err.unwrap_err().diagnostics[0].code, "recursive_write");
 }
 
 #[test]
@@ -767,4 +809,372 @@ fn beh01_and_beh02_516_equivalence_widgets_private_state_and_atomic_rollback() {
     ).is_err());
 
     let _ = IndexMap::<String, ExprVal>::new();
+}
+
+#[test]
+fn codex_batch2_runtime_gestures_behaviors_skins_layout_virt_anim() {
+    use axiom_ui_core::{
+        compute_layout, execute_authoring_commands, validate_skin_for_spec, ActionRef,
+        AnimationEngine, BehaviorCmd, ClockDomain, CommandPermissions, CustomLayoutAlgorithm,
+        Easing, ExecutionBudget, ExprEnv, ExprVal, FillPolicy, HeuristicTextMeasurer, LayoutNode,
+        LayoutRegistry, Length, Rect, RepeatKey, SemanticControlSpec, Shape, SkinDef, SkinSlotDef,
+        VirtualListController,
+    };
+    use indexmap::IndexMap;
+
+    // 1. P1.5: Typed repeat keys (`Int(42) != Str("42")`), same-kind schema change resets state,
+    //    ancestor hiding cancels descendant capture, multi-surface capture keys, and live teardown callbacks!
+    let k_int = InstanceId::keyed_typed("doc", vec![], vec![RepeatKey::Int(42)], "row");
+    let k_str = InstanceId::keyed_typed("doc", vec![], vec![RepeatKey::Str("42".into())], "row");
+    assert_ne!(k_int, k_str);
+
+    let mut tree = InstanceTree::new();
+    let mut leaf = InstanceSpec::new(InstanceId::simple("leaf"), "Panel");
+    leaf.initial_state
+        .insert("count".into(), TypedValue::Int(1));
+    let mut parent = InstanceSpec::new(InstanceId::simple("parent"), "Box");
+    parent.children.push(leaf.clone());
+    let mut root = InstanceSpec::new(InstanceId::simple("root"), "Window");
+    root.children.push(parent.clone());
+    tree.reconcile(&root).unwrap();
+    tree.nodes
+        .get_mut(&InstanceId::simple("leaf"))
+        .unwrap()
+        .state
+        .insert("count".into(), TypedValue::Int(99));
+
+    // Multi-surface capture isolation: same pointer_id 1 on surface 1 and surface 2 do NOT collide
+    tree.set_capture_on_surface(1, 1, InstanceId::simple("leaf"))
+        .unwrap();
+    tree.set_capture_on_surface(2, 1, InstanceId::simple("parent"))
+        .unwrap();
+    assert_eq!(tree.capture_owner(1, 1), Some(&InstanceId::simple("leaf")));
+    assert_eq!(
+        tree.capture_owner(2, 1),
+        Some(&InstanceId::simple("parent"))
+    );
+
+    // Hiding ANCESTOR `parent` MUST cancel descendant `leaf` capture while old live instance exists in callback!
+    let mut saw_live_during_cancel = false;
+    let mut root_hidden = root.clone();
+    root_hidden.children[0].hidden = true;
+    let evs = tree
+        .reconcile_with_callbacks(&root_hidden, |ev, live_tree| {
+            if let LifecycleEvent::PointerCancel { id, .. } = ev {
+                if id == &InstanceId::simple("leaf") && live_tree.nodes.contains_key(id) {
+                    saw_live_during_cancel = true;
+                }
+            }
+        })
+        .unwrap();
+    assert!(saw_live_during_cancel);
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        LifecycleEvent::PointerCancel { id, pointer_id: 1 } if id == &InstanceId::simple("leaf")
+    )));
+    assert!(tree.capture_owner(1, 1).is_none());
+    // Dispatching to effectively-hidden descendant is rejected!
+    assert!(dispatch_event(
+        &tree,
+        "pointermove",
+        &InstanceId::simple("leaf"),
+        Some(1),
+        0.0,
+        0.0,
+        None,
+        |_| {}
+    )
+    .is_err());
+
+    // Same-kind schema change (field type Int -> String) MUST reset incompatible state!
+    let mut root_schema2 = root.clone();
+    root_schema2.children[0].children[0]
+        .initial_state
+        .insert("count".into(), TypedValue::String("reset".into()));
+    tree.reconcile(&root_schema2).unwrap();
+    assert_eq!(
+        tree.state(&InstanceId::simple("leaf"))
+            .unwrap()
+            .get("count"),
+        Some(&TypedValue::String("reset".into()))
+    );
+
+    // 2. P1.6: Pinch rejects Click and LongPress on BOTH pointers + hierarchical child-drag vs parent-scroll
+    let mut ga = GestureArbiter::default();
+    let canvas = InstanceId::simple("canvas");
+    ga.pointer_down(1, canvas.clone(), 100.0, 100.0, 0, true, false, true);
+    ga.pointer_down(2, canvas.clone(), 200.0, 100.0, 10, true, false, true);
+    let pinch_acts = ga.pointer_move(2, 240.0, 100.0);
+    assert_eq!(pinch_acts.len(), 1);
+    assert_eq!(pinch_acts[0].kind, GestureKind::Pinch);
+    // Advancing clock past long_press_ms MUST NOT emit LongPress during pinch!
+    assert!(ga.tick(1000).is_empty());
+    // Releasing primary pointer over original target MUST NOT emit Click after pinch!
+    assert!(ga
+        .pointer_up(1, Some(&canvas), 100.0, 100.0, 1050)
+        .is_empty());
+    assert!(ga
+        .pointer_up(2, Some(&canvas), 240.0, 100.0, 1060)
+        .is_empty());
+
+    // Hierarchical child-drag vs ancestor-scroll competition
+    let mut ga_h = GestureArbiter::default();
+    let child_item = InstanceId::simple("slider_knob");
+    let scroll_pane = InstanceId::simple("scroll_view");
+    ga_h.pointer_down_hierarchy(
+        1,
+        child_item.clone(),
+        scroll_pane.clone(),
+        50.0,
+        50.0,
+        0,
+        false,
+    );
+    let scroll_win = ga_h.pointer_move(1, 51.0, 75.0);
+    assert_eq!(scroll_win[0].kind, GestureKind::Scroll);
+    assert_eq!(scroll_win[0].target, scroll_pane);
+    ga_h.cancel_all();
+    ga_h.pointer_down_hierarchy(
+        2,
+        child_item.clone(),
+        scroll_pane.clone(),
+        50.0,
+        50.0,
+        0,
+        false,
+    );
+    let drag_win = ga_h.pointer_move(2, 75.0, 51.0);
+    assert_eq!(drag_win[0].kind, GestureKind::Drag);
+    assert_eq!(drag_win[0].target, child_item);
+
+    // 3. P1.7: Aggregate nested repeat budget + unified authoring BehaviorCmd interpreter atomic rollback
+    let nested_bomb = r##"
+widget Bomb 100 100:
+  repeat i 100:
+    repeat j 100:
+      Rect r x=i y=j w=1 h=1 fill="#ffffff"
+"##;
+    let prog = ComposableProgram::compile(nested_bomb).unwrap();
+    assert_eq!(
+        ComposableRuntime::new(prog, "Bomb")
+            .unwrap_err()
+            .diagnostics[0]
+            .code,
+        "primitive_budget_exceeded"
+    );
+
+    let mut st = IndexMap::new();
+    st.insert("x".into(), ExprVal::Num(1.0));
+    let mut cap = false;
+    let mut perms = CommandPermissions::default();
+    perms.allowed_state_writes.insert("x".into());
+    perms.allowed_emit_actions.insert("save".into());
+    perms.allow_capture_control = true;
+    let mut budget = ExecutionBudget::default();
+    // Second command (`emit forbidden`) fails -> BOTH `x` write and `RequestCapture` roll back!
+    let err = execute_authoring_commands(
+        &[
+            BehaviorCmd::Set {
+                target: "x".into(),
+                expr: "42".into(),
+            },
+            BehaviorCmd::RequestCapture,
+            BehaviorCmd::Emit {
+                action: ActionRef {
+                    name: "forbidden".into(),
+                    args: vec![],
+                },
+            },
+        ],
+        &mut st,
+        &mut cap,
+        &ExprEnv::new(),
+        &perms,
+        &mut budget,
+    );
+    assert_eq!(err.unwrap_err().diagnostics[0].code, "permission_denied");
+    assert_eq!(st["x"].as_num().unwrap(), 1.0);
+    assert!(!cap);
+
+    // Valid batch commits state + capture + typed action atomically
+    let out = execute_authoring_commands(
+        &[
+            BehaviorCmd::Set {
+                target: "x".into(),
+                expr: "42".into(),
+            },
+            BehaviorCmd::RequestCapture,
+            BehaviorCmd::Emit {
+                action: ActionRef {
+                    name: "save".into(),
+                    args: vec![],
+                },
+            },
+        ],
+        &mut st,
+        &mut cap,
+        &ExprEnv::new(),
+        &perms,
+        &mut budget,
+    )
+    .unwrap();
+    assert_eq!(st["x"].as_num().unwrap(), 42.0);
+    assert!(cap);
+    assert_eq!(out.emitted_actions.len(), 1);
+
+    // 4. P2.3: Skin validation rejects undeclared interactive extra slots
+    let mut bad_slots = IndexMap::new();
+    bad_slots.insert(
+        "activate".into(),
+        SkinSlotDef {
+            role: "button".into(),
+            hit: Shape::Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 40.0,
+                h: 20.0,
+                radius: 0.0,
+            },
+            mapping: None,
+        },
+    );
+    bad_slots.insert(
+        "hijack".into(),
+        SkinSlotDef {
+            role: "button".into(),
+            hit: Shape::Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 40.0,
+                h: 20.0,
+                radius: 0.0,
+            },
+            mapping: None,
+        },
+    );
+    let extra_skin = SkinDef {
+        name: "Extra".into(),
+        target_control: "Button".into(),
+        slots: bad_slots,
+        paint: vec![],
+    };
+    let spec = SemanticControlSpec::new("Button", &[("activate", "button")]);
+    assert_eq!(
+        validate_skin_for_spec(&extra_skin, &spec)
+            .unwrap_err()
+            .diagnostics[0]
+            .code,
+        "undeclared_slot"
+    );
+
+    // 5. P2.4: Layout rejects duplicate ID, inverted min>max, and short custom placement vector
+    let mut dup_root = LayoutNode::new("r", "flex_column");
+    dup_root.children.push(LayoutNode::leaf("dup", 10.0, 10.0));
+    dup_root.children.push(LayoutNode::leaf("dup", 10.0, 10.0));
+    assert_eq!(
+        compute_layout(
+            &dup_root,
+            Rect::new(0.0, 0.0, 200.0, 200.0),
+            &LayoutRegistry::new(),
+            &HeuristicTextMeasurer
+        )
+        .unwrap_err()
+        .diagnostics[0]
+            .code,
+        "duplicate_layout_id"
+    );
+    let mut inv = LayoutNode::leaf("inv", 50.0, 50.0);
+    inv.style.min_width = 100.0;
+    inv.style.max_width = 50.0;
+    assert_eq!(
+        compute_layout(
+            &inv,
+            Rect::new(0.0, 0.0, 200.0, 200.0),
+            &LayoutRegistry::new(),
+            &HeuristicTextMeasurer
+        )
+        .unwrap_err()
+        .diagnostics[0]
+            .code,
+        "invalid_bounds"
+    );
+    struct ShortLayout;
+    impl CustomLayoutAlgorithm for ShortLayout {
+        fn measure(
+            &self,
+            _n: &LayoutNode,
+            _c: axiom_ui_core::Constraints,
+            _s: &[(f32, f32)],
+        ) -> (f32, f32) {
+            (100.0, 100.0)
+        }
+        fn arrange(&self, _n: &LayoutNode, _r: Rect, _s: &[(f32, f32)]) -> Vec<Rect> {
+            vec![Rect::new(0.0, 0.0, 10.0, 10.0)] // only 1 placement for 2 children!
+        }
+    }
+    let mut reg = LayoutRegistry::new();
+    reg.register("short_bad", std::sync::Arc::new(ShortLayout));
+    let mut short_root = LayoutNode::new("sr", "short_bad");
+    short_root.children.push(LayoutNode::leaf("c1", 10.0, 10.0));
+    short_root.children.push(LayoutNode::leaf("c2", 10.0, 10.0));
+    assert_eq!(
+        compute_layout(
+            &short_root,
+            Rect::new(0.0, 0.0, 200.0, 200.0),
+            &reg,
+            &HeuristicTextMeasurer
+        )
+        .unwrap_err()
+        .diagnostics[0]
+            .code,
+        "invalid_layout_placements"
+    );
+
+    // 6. P2.5: Variable-height anchor compensation + stale async generation rejection + mounted_rows
+    let keys: Vec<String> = (0..200).map(|i| format!("r{i}")).collect();
+    let mut vl = VirtualListController::new(keys, 24.0, 240.0, 2);
+    let reqs = vl.set_scroll_requests(480.0); // anchor at r20 (top = 480)
+    assert_eq!(vl.anchor_key.as_deref(), Some("r20"));
+    assert!(vl.mounted_rows.len() <= 16);
+    // Measuring row r5 ABOVE anchor grows it from 24 -> 64 (+40px); scroll_y MUST compensate to 520!
+    vl.set_measured_height("r5", 64.0);
+    assert!((vl.scroll_y - 520.0).abs() < 1e-3);
+    assert!((vl.row_top(20) - 520.0).abs() < 1e-3);
+    // Updating keys increments data_generation; stale page completion from old gen is rejected!
+    let old_req = reqs[0];
+    let mut reordered = vl.keys.clone();
+    reordered.insert(0, "r_new".into());
+    vl.update_keys(reordered);
+    assert!(!vl.complete_page_load(old_req.page, old_req.generation));
+
+    // 7. P2.6: Finished animation stops masking base property (default RemoveOnFinish) + repeated reverse
+    let mut anim = AnimationEngine::new();
+    anim.start_tween(
+        "fade",
+        "btn",
+        "opacity",
+        0.0,
+        1.0,
+        100.0,
+        Easing::Linear,
+        AnimComposeMode::Replace,
+        ClockDomain::UiUnscaled,
+        0,
+    );
+    anim.step(50.0, 50.0);
+    assert_eq!(anim.overlays_for("btn", "opacity").len(), 1);
+    // Repeated reversal toggles cleanly between true origin 0.0 and 1.0!
+    anim.reverse("fade"); // target -> 0.0
+    assert!((anim.get("fade").unwrap().to - 0.0).abs() < 1e-6);
+    anim.step(20.0, 20.0);
+    anim.reverse("fade"); // target -> 1.0 (NOT intermediate 0.5!)
+    assert!((anim.get("fade").unwrap().to - 1.0).abs() < 1e-6);
+    anim.step(120.0, 120.0);
+    assert!(anim.get("fade").unwrap().finished);
+    // Default FillPolicy::RemoveOnFinish reveals base property once finished!
+    assert!(anim.overlays_for("btn", "opacity").is_empty());
+    // Opt-in Hold keeps overlay active
+    anim.set_fill_policy("fade", FillPolicy::Hold);
+    assert_eq!(anim.overlays_for("btn", "opacity").len(), 1);
+    let _ = Length::Auto;
 }

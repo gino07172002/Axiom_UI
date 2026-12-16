@@ -4,7 +4,7 @@
 use crate::compiler::compile_document;
 use crate::parser::{parse_aul, parse_kv_prop, tokenize_line};
 use axiom_ui_core::{
-    ActionRef, AuthorDocument, Catalog, CompiledTemplate, ComponentDef, IrNode, PropValue,
+    ActionRef, AuthorDocument, Catalog, CompiledTemplate, ComponentDef, IrNode, PropValue, SkinDef,
     SourceSpan, StyleDef, TypedValue, UiError, SCHEMA_VERSION,
 };
 use indexmap::IndexMap;
@@ -74,6 +74,12 @@ pub enum PatchOp {
     RemoveComponent {
         name: String,
     },
+    UpsertSkin {
+        skin: SkinDef,
+    },
+    RemoveSkin {
+        name: String,
+    },
     SetTheme {
         theme: String,
     },
@@ -116,18 +122,24 @@ pub enum JournalEvent {
     Redo { resulting_rev: u64 },
 }
 
-/// Authoring store with atomic validation, monotonic revision history, and runtime-debug isolation.
+pub type InstanceOverrideMap = IndexMap<String, IndexMap<String, PropValue>>;
+type HistorySnapshot = (AuthorDocument, InstanceOverrideMap);
+
+/// Authoring store with atomic validation, monotonic revision history, scope-isolated
+/// instance overrides, and runtime-debug isolation (`PATCH-01..03`, `P2.2`).
 #[derive(Debug, Clone)]
 pub struct DocumentStore {
     catalog: Catalog,
     initial_doc: AuthorDocument,
     doc: AuthorDocument,
     compiled: CompiledTemplate,
-    history: Vec<AuthorDocument>,
-    redo_stack: Vec<AuthorDocument>,
+    /// Scope-isolated per-instance overrides (`EditScope::InstanceOverride`); never mutate `self.doc`!
+    instance_overrides: InstanceOverrideMap,
+    history: Vec<HistorySnapshot>,
+    redo_stack: Vec<HistorySnapshot>,
     journal: Vec<JournalEvent>,
     /// Strictly separated from persisted `AuthorDocument` (`PATCH-03`).
-    runtime_debug_overrides: IndexMap<String, IndexMap<String, PropValue>>,
+    runtime_debug_overrides: InstanceOverrideMap,
 }
 
 impl DocumentStore {
@@ -138,6 +150,7 @@ impl DocumentStore {
             initial_doc: doc.clone(),
             doc,
             compiled,
+            instance_overrides: IndexMap::new(),
             history: Vec::new(),
             redo_stack: Vec::new(),
             journal: Vec::new(),
@@ -207,6 +220,10 @@ impl DocumentStore {
         &self.runtime_debug_overrides
     }
 
+    pub fn instance_overrides(&self) -> &IndexMap<String, IndexMap<String, PropValue>> {
+        &self.instance_overrides
+    }
+
     pub fn clear_runtime_debug_overrides(&mut self) {
         self.runtime_debug_overrides.clear();
     }
@@ -247,30 +264,43 @@ impl DocumentStore {
             ));
         }
 
-        // Work exclusively on a cloned draft; original `self.doc` is untouched until compilation succeeds.
+        // Work exclusively on cloned drafts; original state is untouched until validation/compilation succeeds.
         let mut draft = self.doc.clone();
+        let mut draft_overrides = self.instance_overrides.clone();
         for op in &tx.ops {
             validate_op_scope(tx.scope, op)?;
-            apply_op(&mut draft, op, &self.catalog)?;
+            if tx.scope == EditScope::InstanceOverride {
+                apply_instance_override_op(
+                    &self.compiled,
+                    &mut draft_overrides,
+                    op,
+                    &self.catalog,
+                )?;
+            } else {
+                apply_op(&mut draft, op, &self.catalog)?;
+            }
         }
         draft.revision = self.doc.revision + 1;
 
-        // Full re-compile validates IDs, references, component cycles, and every property type.
+        // Full re-compile validates IDs, references, component cycles, tokens, expressions, and property types.
         let next_compiled = compile_document(&draft, &self.catalog)?;
 
         let from_rev = self.doc.revision;
         let to_rev = draft.revision;
         let ops_applied = tx.ops.len();
+        let scope = tx.scope;
 
-        self.history.push(self.doc.clone());
+        self.history
+            .push((self.doc.clone(), self.instance_overrides.clone()));
         self.redo_stack.clear();
         self.doc = draft;
+        self.instance_overrides = draft_overrides;
         self.compiled = next_compiled;
         self.journal.push(JournalEvent::Patch(tx));
 
         Ok(PatchReceipt {
             document_id: self.doc.document_id.clone(),
-            scope: EditScope::DocumentNode,
+            scope,
             from_rev,
             to_rev,
             ops_applied,
@@ -283,16 +313,18 @@ impl DocumentStore {
         self.apply(tx)
     }
 
-    /// Undo restores the prior document state with a FRESH monotonic revision (`PATCH-02`).
+    /// Undo restores the prior document & instance-override state with a FRESH monotonic revision (`PATCH-02`).
     pub fn undo(&mut self) -> Result<u64, UiError> {
-        let Some(mut prev) = self.history.pop() else {
+        let Some((mut prev_doc, prev_ov)) = self.history.pop() else {
             return Err(UiError::code("nothing_to_undo", "undo history is empty"));
         };
         let next_rev = self.doc.revision + 1;
-        prev.revision = next_rev;
-        let compiled = compile_document(&prev, &self.catalog)?;
-        self.redo_stack.push(self.doc.clone());
-        self.doc = prev;
+        prev_doc.revision = next_rev;
+        let compiled = compile_document(&prev_doc, &self.catalog)?;
+        self.redo_stack
+            .push((self.doc.clone(), self.instance_overrides.clone()));
+        self.doc = prev_doc;
+        self.instance_overrides = prev_ov;
         self.compiled = compiled;
         self.journal.push(JournalEvent::Undo {
             resulting_rev: next_rev,
@@ -302,14 +334,16 @@ impl DocumentStore {
 
     /// Redo reapplies an undone state with a FRESH monotonic revision.
     pub fn redo(&mut self) -> Result<u64, UiError> {
-        let Some(mut next) = self.redo_stack.pop() else {
+        let Some((mut next_doc, next_ov)) = self.redo_stack.pop() else {
             return Err(UiError::code("nothing_to_redo", "redo stack is empty"));
         };
         let next_rev = self.doc.revision + 1;
-        next.revision = next_rev;
-        let compiled = compile_document(&next, &self.catalog)?;
-        self.history.push(self.doc.clone());
-        self.doc = next;
+        next_doc.revision = next_rev;
+        let compiled = compile_document(&next_doc, &self.catalog)?;
+        self.history
+            .push((self.doc.clone(), self.instance_overrides.clone()));
+        self.doc = next_doc;
+        self.instance_overrides = next_ov;
         self.compiled = compiled;
         self.journal.push(JournalEvent::Redo {
             resulting_rev: next_rev,
@@ -344,7 +378,7 @@ impl DocumentStore {
 fn validate_op_scope(scope: EditScope, op: &PatchOp) -> Result<(), UiError> {
     match (scope, op) {
         (
-            EditScope::DocumentNode | EditScope::InstanceOverride,
+            EditScope::DocumentNode,
             PatchOp::SetProp { .. }
             | PatchOp::UnsetProp { .. }
             | PatchOp::SetText { .. }
@@ -355,16 +389,73 @@ fn validate_op_scope(scope: EditScope, op: &PatchOp) -> Result<(), UiError> {
             | PatchOp::RemoveNode { .. }
             | PatchOp::SetTheme { .. },
         ) => Ok(()),
+        (EditScope::InstanceOverride, PatchOp::SetProp { .. } | PatchOp::UnsetProp { .. }) => {
+            Ok(())
+        }
         (EditScope::StyleDef, PatchOp::UpsertStyle { .. } | PatchOp::RemoveStyle { .. }) => Ok(()),
         (
             EditScope::ComponentDef,
             PatchOp::UpsertComponent { .. } | PatchOp::RemoveComponent { .. },
         ) => Ok(()),
+        (EditScope::SkinDef, PatchOp::UpsertSkin { .. } | PatchOp::RemoveSkin { .. }) => Ok(()),
         _ => Err(UiError::code(
             "scope_violation",
             format!("operation {op:?} is not permitted in scope {scope:?}"),
         )),
     }
+}
+
+fn apply_instance_override_op(
+    compiled: &CompiledTemplate,
+    overrides: &mut IndexMap<String, IndexMap<String, PropValue>>,
+    op: &PatchOp,
+    catalog: &Catalog,
+) -> Result<(), UiError> {
+    match op {
+        PatchOp::SetProp { id, prop, value } => {
+            if matches!(prop.as_str(), "__proto__" | "constructor" | "prototype") {
+                return Err(UiError::code("invalid_property", "forbidden property key"));
+            }
+            if compiled.node_by_id(id).is_none() {
+                return Err(UiError::code(
+                    "unknown_id",
+                    format!("unknown instance/node ID '#{id}'"),
+                ));
+            }
+            let spec = catalog.property(prop).ok_or_else(|| {
+                UiError::code("unknown_property", format!("unknown property '{prop}'"))
+            })?;
+            value
+                .validate_finite()
+                .map_err(|e| UiError::code("invalid_value", e))?;
+            if let PropValue::Literal(tv) = value {
+                spec.validate_value(tv)
+                    .map_err(|e| UiError::code("type_mismatch", e))?;
+            }
+            overrides
+                .entry(id.clone())
+                .or_default()
+                .insert(spec.id.clone(), value.clone());
+        }
+        PatchOp::UnsetProp { id, prop } => {
+            let spec = catalog.property(prop).ok_or_else(|| {
+                UiError::code("unknown_property", format!("unknown property '{prop}'"))
+            })?;
+            if let Some(map) = overrides.get_mut(id) {
+                map.shift_remove(&spec.id);
+                if map.is_empty() {
+                    overrides.shift_remove(id);
+                }
+            }
+        }
+        _ => {
+            return Err(UiError::code(
+                "scope_violation",
+                "only SetProp/UnsetProp are permitted in InstanceOverride scope",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn apply_op(doc: &mut AuthorDocument, op: &PatchOp, catalog: &Catalog) -> Result<(), UiError> {
@@ -534,6 +625,17 @@ fn apply_op(doc: &mut AuthorDocument, op: &PatchOp, catalog: &Catalog) -> Result
                 return Err(UiError::code(
                     "unknown_component",
                     format!("unknown component '{name}'"),
+                ));
+            }
+        }
+        PatchOp::UpsertSkin { skin } => {
+            doc.skins.insert(skin.name.clone(), skin.clone());
+        }
+        PatchOp::RemoveSkin { name } => {
+            if doc.skins.shift_remove(name).is_none() {
+                return Err(UiError::code(
+                    "unknown_skin",
+                    format!("unknown skin '{name}'"),
                 ));
             }
         }

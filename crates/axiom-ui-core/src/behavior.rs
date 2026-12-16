@@ -9,13 +9,149 @@
 //! - Backend-neutral `DisplayList` output (renderer never switches on widget names).
 
 use crate::display_list::{DisplayCmd, DisplayList, PaintFill, StrokeStyle, TextAlign};
-use crate::expr::{eval_expr, parse_expr, ExprAst, ExprEnv, ExprVal};
-use crate::types::{Color, ColorProfile, Shape, UiError};
+use crate::expr::{eval_expr, eval_expr_budgeted, parse_expr, ExprAst, ExprEnv, ExprVal};
+use crate::ir::BehaviorCmd;
+use crate::types::{ActionRef, Color, ColorProfile, Shape, TypedValue, UiError};
 use indexmap::{IndexMap, IndexSet};
 use std::collections::HashSet;
 
 pub const MAX_REPEAT_COUNT: usize = 1000;
+pub const MAX_PRIMITIVES_PER_FRAME: usize = 2048;
+pub const MAX_AGGREGATE_EXPR_OPS: usize = 16_384;
 pub const MAX_COMMANDS_PER_DISPATCH: usize = 256;
+
+/// Shared aggregate work budget across nested `repeat` expansion, expression evaluation,
+/// and command preparation (`P1.7`).
+#[derive(Debug, Clone, Copy)]
+pub struct ExecutionBudget {
+    pub remaining_primitives: usize,
+    pub remaining_expr_ops: usize,
+}
+
+impl Default for ExecutionBudget {
+    fn default() -> Self {
+        Self {
+            remaining_primitives: MAX_PRIMITIVES_PER_FRAME,
+            remaining_expr_ops: MAX_AGGREGATE_EXPR_OPS,
+        }
+    }
+}
+
+/// Explicit permission boundary for executing authoring IR `BehaviorCmd`s (`BEH-02`, `P1.7`).
+#[derive(Debug, Clone, Default)]
+pub struct CommandPermissions {
+    pub allowed_state_writes: IndexSet<String>,
+    pub allowed_emit_actions: IndexSet<String>,
+    pub allow_capture_control: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BehaviorDispatchOutcome {
+    pub emitted_actions: Vec<ActionRef>,
+    pub capture_requested: Option<bool>,
+}
+
+/// Unified bounded transactional interpreter for authoring IR `BehaviorCmd`s (`BEH-02`, `P1.7`).
+/// Drafts state writes, capture transitions, and typed action proposals, validating ALL permissions,
+/// types, finite numbers, and aggregate op budget before committing atomically (or rolling back).
+pub fn execute_authoring_commands(
+    cmds: &[BehaviorCmd],
+    state: &mut IndexMap<String, ExprVal>,
+    capture_held: &mut bool,
+    env_base: &ExprEnv,
+    permissions: &CommandPermissions,
+    budget: &mut ExecutionBudget,
+) -> Result<BehaviorDispatchOutcome, UiError> {
+    if cmds.len() > MAX_COMMANDS_PER_DISPATCH {
+        return Err(UiError::code(
+            "command_budget",
+            format!("command list exceeded limit {MAX_COMMANDS_PER_DISPATCH}"),
+        ));
+    }
+    let mut draft_state = state.clone();
+    let mut draft_capture = *capture_held;
+    let mut capture_changed: Option<bool> = None;
+    let mut emitted_actions = Vec::new();
+
+    for cmd in cmds {
+        match cmd {
+            BehaviorCmd::Set { target, expr } => {
+                if !permissions.allowed_state_writes.contains(target) {
+                    return Err(UiError::code(
+                        "permission_denied",
+                        format!("command write to '{target}' is not permitted"),
+                    ));
+                }
+                let ast = parse_expr(expr)?;
+                let mut env = env_base.clone();
+                env.insert("s", ExprVal::Map(draft_state.clone()));
+                let val = eval_expr_budgeted(&ast, &env, &mut budget.remaining_expr_ops)?;
+                validate_scalar(&val)?;
+                if let Some(existing) = draft_state.get(target) {
+                    if !existing.is_same_scalar_kind(&val) {
+                        return Err(UiError::code(
+                            "type_mismatch",
+                            format!("state type mismatch on '{target}'"),
+                        ));
+                    }
+                }
+                draft_state.insert(target.clone(), val);
+            }
+            BehaviorCmd::Emit { action } => {
+                if !permissions.allowed_emit_actions.contains(&action.name) {
+                    return Err(UiError::code(
+                        "permission_denied",
+                        format!("emitting action '{}' is not permitted", action.name),
+                    ));
+                }
+                emitted_actions.push(action.clone());
+            }
+            BehaviorCmd::RequestCapture => {
+                if !permissions.allow_capture_control {
+                    return Err(UiError::code(
+                        "permission_denied",
+                        "request_capture is not permitted",
+                    ));
+                }
+                draft_capture = true;
+                capture_changed = Some(true);
+            }
+            BehaviorCmd::ReleaseCapture => {
+                if !permissions.allow_capture_control {
+                    return Err(UiError::code(
+                        "permission_denied",
+                        "release_capture is not permitted",
+                    ));
+                }
+                draft_capture = false;
+                capture_changed = Some(false);
+            }
+        }
+    }
+
+    *state = draft_state;
+    *capture_held = draft_capture;
+    Ok(BehaviorDispatchOutcome {
+        emitted_actions,
+        capture_requested: capture_changed,
+    })
+}
+
+/// Convert `TypedValue` map into `ExprVal` map for unified pipeline invocation.
+pub fn typed_state_to_expr(map: &IndexMap<String, TypedValue>) -> IndexMap<String, ExprVal> {
+    let mut out = IndexMap::with_capacity(map.len());
+    for (k, v) in map {
+        let ev = match v {
+            TypedValue::Bool(b) => ExprVal::Bool(*b),
+            TypedValue::Int(i) => ExprVal::Num(*i as f64),
+            TypedValue::Float(f) => ExprVal::Num(*f),
+            TypedValue::String(s) => ExprVal::Str(s.clone()),
+            _ => ExprVal::Str(String::new()),
+        };
+        out.insert(k.clone(), ev);
+    }
+    out
+}
 
 #[derive(Debug, Clone)]
 pub struct BehaviorCommand {
@@ -292,6 +428,7 @@ impl ComposableRuntime {
         let mut out = Vec::new();
         let mut defs_map = IndexMap::new();
         let mut seen = HashSet::new();
+        let mut budget = ExecutionBudget::default();
 
         #[allow(clippy::too_many_arguments)]
         fn visit(
@@ -304,6 +441,7 @@ impl ComposableRuntime {
             seen: &mut HashSet<String>,
             priv_state: &mut IndexMap<String, IndexMap<String, ExprVal>>,
             behaviors: &IndexMap<String, CompiledBehavior>,
+            budget: &mut ExecutionBudget,
         ) -> Result<(), UiError> {
             for n in nodes {
                 let mut env = ExprEnv::new();
@@ -317,7 +455,9 @@ impl ComposableRuntime {
                         count,
                         children,
                     } => {
-                        let cnt_f = eval_expr(count, &env)?.as_num()?;
+                        let cnt_f =
+                            eval_expr_budgeted(count, &env, &mut budget.remaining_expr_ops)?
+                                .as_num()?;
                         if cnt_f < 0.0
                             || cnt_f.fract() != 0.0
                             || (cnt_f as usize) > MAX_REPEAT_COUNT
@@ -342,6 +482,7 @@ impl ComposableRuntime {
                                 seen,
                                 priv_state,
                                 behaviors,
+                                budget,
                             )?;
                         }
                     }
@@ -352,9 +493,18 @@ impl ComposableRuntime {
                         uses,
                         handlers,
                     } => {
+                        if budget.remaining_primitives == 0 {
+                            return Err(UiError::code(
+                                "primitive_budget_exceeded",
+                                format!(
+                                    "widget expansion exceeded aggregate limit of {MAX_PRIMITIVES_PER_FRAME} primitives"
+                                ),
+                            ));
+                        }
+                        budget.remaining_primitives -= 1;
                         let mut evaluated = IndexMap::with_capacity(props.len());
                         for (k, ast) in props {
-                            let v = eval_expr(ast, &env)?;
+                            let v = eval_expr_budgeted(ast, &env, &mut budget.remaining_expr_ops)?;
                             if let ExprVal::Num(num) = v {
                                 if !num.is_finite() {
                                     return Err(UiError::code(
@@ -446,6 +596,7 @@ impl ComposableRuntime {
             &mut seen,
             &mut self.behavior_private_state,
             &self.program.behaviors,
+            &mut budget,
         )?;
         self.nodes = out.iter().cloned().map(|n| (n.id.clone(), n)).collect();
         self.node_defs = defs_map;
@@ -668,6 +819,7 @@ impl ComposableRuntime {
         let before_priv = self.behavior_private_state.clone();
         let mut draft_state = before_state.clone();
         let mut draft_priv = before_priv.clone();
+        let mut dispatch_ops_budget = MAX_AGGREGATE_EXPR_OPS;
 
         for task in tasks {
             if !task.is_private {
@@ -692,7 +844,7 @@ impl ComposableRuntime {
                 env.insert("p", ExprVal::Map(pm.clone()));
             }
 
-            let val = eval_expr(&task.cmd.expr, &env)?;
+            let val = eval_expr_budgeted(&task.cmd.expr, &env, &mut dispatch_ops_budget)?;
             validate_scalar(&val)?;
 
             if task.is_private {

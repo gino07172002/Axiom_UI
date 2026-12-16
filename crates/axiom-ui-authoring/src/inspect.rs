@@ -1,14 +1,21 @@
-//! Read-Only Bounded AI Inspection, Provenance, `why`, Diff & Replay API (`AI-01`, `SPECIFICATION.md` §7.4).
+//! Read-Only Bounded AI Inspection, Provenance, `why`, Diff & Replay API (`AI-01`, `P2.1`, `P2.11`).
 //!
 //! Strictly immutable (`&DocumentStore`): queries NEVER mutate author or runtime state.
+//! `tree` and `find` terminate early once page capacity or `max_work` is reached (true bounded work),
+//! `style` preserves exact source-layer provenance (default -> style -> local -> instance_override ->
+//! runtime_debug), and `diff` compares definitions and child trees by stable identity with an
+//! explicit change budget.
 
 use crate::patch::DocumentStore;
 use axiom_ui_core::{
     resolve_property, AuthorDocument, CascadeInput, IrNode, LayoutOutput, PropResolution,
     PropValue, Rect, SourceSpan, TypedValue, UiError,
 };
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_MAX_QUERY_WORK: usize = 4096;
+pub const DEFAULT_MAX_DIFF_ENTRIES: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TreeSummaryNode {
@@ -26,6 +33,9 @@ pub struct BoundedTreePage {
     pub revision: u64,
     pub items: Vec<TreeSummaryNode>,
     pub next_cursor: Option<usize>,
+    /// Revision-tagged cursor (`"rev:offset"`) to detect stale pagination across commits.
+    pub next_cursor_token: Option<String>,
+    pub visited_nodes: usize,
     pub total_matching: usize,
     pub truncated: bool,
 }
@@ -36,6 +46,8 @@ pub struct NodeQuery {
     pub class: Option<String>,
     pub id_prefix: Option<String>,
     pub limit: usize,
+    /// Optional hard cap on visited nodes (defaults to `DEFAULT_MAX_QUERY_WORK`).
+    pub max_work: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -51,6 +63,7 @@ pub struct NodeInspection {
     pub action: Option<String>,
     pub span: Option<SourceSpan>,
     pub layout_rect: Option<Rect>,
+    pub instance_override_active: bool,
     pub runtime_override_active: bool,
 }
 
@@ -75,10 +88,17 @@ pub struct DiffEntry {
     pub change: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoundedDiff {
+    pub entries: Vec<DiffEntry>,
+    pub truncated: bool,
+}
+
 /// Strictly read-only AI inspector over a `DocumentStore` (`AI-01`).
 pub struct AiInspector<'a> {
     store: &'a DocumentStore,
     layout: Option<&'a LayoutOutput>,
+    max_work: usize,
 }
 
 impl<'a> AiInspector<'a> {
@@ -86,6 +106,7 @@ impl<'a> AiInspector<'a> {
         Self {
             store,
             layout: None,
+            max_work: DEFAULT_MAX_QUERY_WORK,
         }
     }
 
@@ -94,84 +115,169 @@ impl<'a> AiInspector<'a> {
         self
     }
 
-    /// Bounded tree traversal with explicit `max_depth`, `limit`, and pagination `cursor` (`AI-01`).
+    pub fn with_max_work(mut self, max_work: usize) -> Self {
+        self.max_work = max_work.max(1);
+        self
+    }
+
+    /// True early-exit bounded tree traversal (`AI-01`, `P2.11`).
+    ///
+    /// Stops traversing as soon as `cursor + limit + 1` eligible nodes are seen (the +1 determines
+    /// `truncated` without walking the rest of the tree) or `max_work` is exhausted.
     pub fn tree(&self, max_depth: usize, limit: usize, cursor: usize) -> BoundedTreePage {
-        let mut all = Vec::new();
-        fn collect(
-            n: &IrNode,
-            depth: usize,
+        let cap = limit.max(1);
+        let target_seen = cursor.saturating_add(cap).saturating_add(1);
+        let mut items = Vec::with_capacity(cap.min(256));
+        let mut seen = 0usize;
+        let mut visited = 0usize;
+        let mut truncated = false;
+
+        struct Walk<'b> {
             max_depth: usize,
-            path: String,
-            out: &mut Vec<TreeSummaryNode>,
-        ) {
-            out.push(TreeSummaryNode {
-                id: n.id.clone(),
-                kind: n.kind.clone(),
-                depth,
-                path: path.clone(),
-                classes: n.classes.clone(),
-                child_count: n.children.len(),
-            });
-            if depth >= max_depth {
+            cursor: usize,
+            cap: usize,
+            target_seen: usize,
+            max_work: usize,
+            seen: &'b mut usize,
+            visited: &'b mut usize,
+            truncated: &'b mut bool,
+            items: &'b mut Vec<TreeSummaryNode>,
+        }
+
+        fn visit(n: &IrNode, depth: usize, path: String, w: &mut Walk<'_>) {
+            if *w.truncated {
+                return;
+            }
+            if *w.visited >= w.max_work {
+                *w.truncated = true;
+                return;
+            }
+            *w.visited += 1;
+            let idx = *w.seen;
+            *w.seen += 1;
+            if idx >= w.cursor && w.items.len() < w.cap {
+                w.items.push(TreeSummaryNode {
+                    id: n.id.clone(),
+                    kind: n.kind.clone(),
+                    depth,
+                    path: path.clone(),
+                    classes: n.classes.clone(),
+                    child_count: n.children.len(),
+                });
+            }
+            if *w.seen >= w.target_seen {
+                *w.truncated = true;
+                return;
+            }
+            if depth >= w.max_depth {
                 return;
             }
             for (i, c) in n.children.iter().enumerate() {
+                if *w.truncated {
+                    return;
+                }
                 let cpath = if let Some(ref cid) = c.id {
                     format!("{path}/#{cid}")
                 } else {
                     format!("{path}/[{i}]")
                 };
-                collect(c, depth + 1, max_depth, cpath, out);
+                visit(c, depth + 1, cpath, w);
             }
         }
-        collect(
-            &self.store.compiled().root,
-            0,
+
+        let mut walker = Walk {
             max_depth,
-            "/root".into(),
-            &mut all,
-        );
-        let total = all.len();
-        let cap = limit.max(1);
-        let items: Vec<TreeSummaryNode> = all.into_iter().skip(cursor).take(cap).collect();
-        let consumed = cursor + items.len();
-        let truncated = consumed < total;
+            cursor,
+            cap,
+            target_seen,
+            max_work: self.max_work,
+            seen: &mut seen,
+            visited: &mut visited,
+            truncated: &mut truncated,
+            items: &mut items,
+        };
+        visit(&self.store.compiled().root, 0, "/root".into(), &mut walker);
+
+        let rev = self.store.revision();
+        let next_off = cursor + items.len();
         BoundedTreePage {
             document_id: self.store.document().document_id.clone(),
-            revision: self.store.revision(),
+            revision: rev,
             items,
-            next_cursor: truncated.then_some(consumed),
-            total_matching: total,
+            next_cursor: truncated.then_some(next_off),
+            next_cursor_token: truncated.then(|| format!("{rev}:{next_off}")),
+            visited_nodes: visited,
+            total_matching: seen,
             truncated,
         }
     }
 
-    /// Bounded search by kind / class / id prefix (`AI-01`).
+    /// True early-exit bounded search by kind / class / id prefix (`AI-01`, `P2.11`).
+    /// Never builds a full tree projection before filtering; stops immediately at `limit` or `max_work`.
     pub fn find(&self, q: &NodeQuery) -> Vec<TreeSummaryNode> {
-        let page = self.tree(usize::MAX, usize::MAX, 0);
         let cap = if q.limit == 0 { 64 } else { q.limit };
-        page.items
-            .into_iter()
-            .filter(|item| {
-                if let Some(ref k) = q.kind {
-                    if &item.kind != k {
-                        return false;
-                    }
+        let budget = q.max_work.unwrap_or(self.max_work).max(1);
+        let mut results = Vec::with_capacity(cap.min(64));
+        let mut visited = 0usize;
+
+        #[allow(clippy::too_many_arguments)]
+        fn scan(
+            n: &IrNode,
+            depth: usize,
+            path: String,
+            q: &NodeQuery,
+            cap: usize,
+            budget: usize,
+            visited: &mut usize,
+            out: &mut Vec<TreeSummaryNode>,
+        ) {
+            if out.len() >= cap || *visited >= budget {
+                return;
+            }
+            *visited += 1;
+            let matches_kind = q.kind.as_deref().is_none_or(|k| n.kind == k);
+            let matches_class = q.class.as_ref().is_none_or(|c| n.classes.contains(c));
+            let matches_prefix = q
+                .id_prefix
+                .as_deref()
+                .is_none_or(|p| n.id.as_deref().is_some_and(|id| id.starts_with(p)));
+            if matches_kind && matches_class && matches_prefix {
+                out.push(TreeSummaryNode {
+                    id: n.id.clone(),
+                    kind: n.kind.clone(),
+                    depth,
+                    path: path.clone(),
+                    classes: n.classes.clone(),
+                    child_count: n.children.len(),
+                });
+                if out.len() >= cap {
+                    return;
                 }
-                if let Some(ref c) = q.class {
-                    if !item.classes.contains(c) {
-                        return false;
-                    }
+            }
+            for (i, c) in n.children.iter().enumerate() {
+                if out.len() >= cap || *visited >= budget {
+                    return;
                 }
-                if let Some(ref pref) = q.id_prefix {
-                    if !item.id.as_deref().is_some_and(|id| id.starts_with(pref)) {
-                        return false;
-                    }
-                }
-                true
-            })
-            .take(cap)
-            .collect()
+                let cpath = if let Some(ref cid) = c.id {
+                    format!("{path}/#{cid}")
+                } else {
+                    format!("{path}/[{i}]")
+                };
+                scan(c, depth + 1, cpath, q, cap, budget, visited, out);
+            }
+        }
+
+        scan(
+            &self.store.compiled().root,
+            0,
+            "/root".into(),
+            q,
+            cap,
+            budget,
+            &mut visited,
+            &mut results,
+        );
+        results
     }
 
     /// Detailed typed inspection for one stable author ID (`AI-01`).
@@ -182,6 +288,7 @@ impl<'a> AiInspector<'a> {
             .node_by_id(id)
             .ok_or_else(|| UiError::code("unknown_id", format!("unknown node ID '#{id}'")))?;
         let layout_rect = self.layout.and_then(|lo| lo.rects.get(id).copied());
+        let instance_override_active = self.store.instance_overrides().contains_key(id);
         let runtime_override_active = self.store.runtime_debug_overrides().contains_key(id);
         Ok(NodeInspection {
             document_id: self.store.document().document_id.clone(),
@@ -195,17 +302,22 @@ impl<'a> AiInspector<'a> {
             action: node.action.as_ref().map(|a| a.to_aul()),
             span: node.span,
             layout_rect,
+            instance_override_active,
             runtime_override_active,
         })
     }
 
-    /// Computed style & full provenance trace for `(id, prop)` (`AI-01`, `PROP-01`).
+    /// Computed style & exact source-layer provenance trace for `(id, prop)` (`AI-01`, `PROP-01`, `P2.1`).
+    /// Reads unflattened local declarations from `AuthorDocument` and separates `style`, `local`,
+    /// `instance_override`, and `runtime_debug` cleanly (never misreporting style props as local or
+    /// debug overrides as bindings).
     pub fn style(&self, id: &str, prop: &str) -> Result<PropResolution, UiError> {
-        let node = self
+        let compiled_node = self
             .store
             .compiled()
             .node_by_id(id)
             .ok_or_else(|| UiError::code("unknown_id", format!("unknown node ID '#{id}'")))?;
+        let raw_node = self.store.document().root.find_by_id(id);
         let spec = self.store.catalog().property(prop).ok_or_else(|| {
             UiError::code("unknown_property", format!("unknown property '{prop}'"))
         })?;
@@ -214,7 +326,7 @@ impl<'a> AiInspector<'a> {
         let mut input = CascadeInput::default();
         input.defaults.insert(canon.clone(), spec.default.clone());
 
-        for cls in &node.classes {
+        for cls in &compiled_node.classes {
             if let Some(st) = self.store.compiled().styles.get(cls) {
                 let mut map = IndexMap::new();
                 if let Some(PropValue::Literal(tv)) = st.props.get(&canon) {
@@ -223,12 +335,37 @@ impl<'a> AiInspector<'a> {
                 input.styles.push((cls.clone(), map));
             }
         }
-        if let Some(PropValue::Literal(tv)) = node.props.get(&canon) {
-            input.local.insert(canon.clone(), tv.clone());
+        // Pull ONLY truly local authored declarations (unflattened) when available
+        if let Some(local_node) = raw_node {
+            for (k, v) in &local_node.props {
+                if self.store.catalog().resolve_property_id(k) == Some(canon.as_str()) {
+                    if let PropValue::Literal(tv) = v {
+                        input.local.insert(canon.clone(), tv.clone());
+                    }
+                }
+            }
+        } else if let Some(PropValue::Literal(tv)) = compiled_node.props.get(&canon) {
+            // Component-expanded node with no direct raw author node: check whether value came from style
+            let from_style = compiled_node.classes.iter().any(|cls| {
+                self.store
+                    .compiled()
+                    .styles
+                    .get(cls)
+                    .and_then(|s| s.props.get(&canon))
+                    == Some(&PropValue::Literal(tv.clone()))
+            });
+            if !from_style {
+                input.local.insert(canon.clone(), tv.clone());
+            }
+        }
+        if let Some(ov_map) = self.store.instance_overrides().get(id) {
+            if let Some(PropValue::Literal(tv)) = ov_map.get(&canon) {
+                input.instance_override.insert(canon.clone(), tv.clone());
+            }
         }
         if let Some(rt_map) = self.store.runtime_debug_overrides().get(id) {
             if let Some(PropValue::Literal(tv)) = rt_map.get(&canon) {
-                input.binding.insert(canon.clone(), tv.clone());
+                input.runtime_debug.insert(canon.clone(), tv.clone());
             }
         }
         resolve_property(&canon, &input)
@@ -273,8 +410,12 @@ impl<'a> AiInspector<'a> {
                     factors.push(format!("positional binding @{p}"));
                 }
                 for (k, v) in &node.props {
-                    if let PropValue::Binding(p) = v {
-                        factors.push(format!("prop {k} bound to @{p}"));
+                    match v {
+                        PropValue::Binding(p) => factors.push(format!("prop {k} bound to @{p}")),
+                        PropValue::WritableBinding(p) => {
+                            factors.push(format!("prop {k} writable bound to @!{p}"))
+                        }
+                        _ => {}
                     }
                 }
                 (
@@ -315,67 +456,219 @@ impl<'a> AiInspector<'a> {
         })
     }
 
-    /// Compact deterministic diff between two revisions of an `AuthorDocument` (`AI-01`).
+    /// Bounded deterministic semantic diff by stable node identity, covering theme, styles,
+    /// components, behaviors, skins, bindings, actions, node moves, and ID replacements (`P2.11`).
     pub fn diff(before: &AuthorDocument, after: &AuthorDocument) -> Vec<DiffEntry> {
-        let mut out = Vec::new();
+        Self::diff_bounded(before, after, DEFAULT_MAX_DIFF_ENTRIES).entries
+    }
+
+    pub fn diff_bounded(
+        before: &AuthorDocument,
+        after: &AuthorDocument,
+        max_entries: usize,
+    ) -> BoundedDiff {
+        let cap = max_entries.max(1);
+        let mut entries = Vec::new();
+        let mut truncated = false;
+
+        let mut push = |path: String, change: String| {
+            if entries.len() >= cap {
+                truncated = true;
+            } else {
+                entries.push(DiffEntry { path, change });
+            }
+        };
+
         if before.theme != after.theme {
-            out.push(DiffEntry {
-                path: "/theme".into(),
-                change: format!("{} -> {}", before.theme, after.theme),
-            });
+            push(
+                "/theme".into(),
+                format!("{} -> {}", before.theme, after.theme),
+            );
         }
-        diff_nodes(&before.root, &after.root, "/root", &mut out);
-        out
+        diff_map_keys(
+            "/styles",
+            &before.styles,
+            &after.styles,
+            &mut push,
+            |a, b| a.props == b.props && a.states == b.states && a.transitions == b.transitions,
+        );
+        diff_map_keys(
+            "/behaviors",
+            &before.behaviors,
+            &after.behaviors,
+            &mut push,
+            |a, b| {
+                a.args == b.args && a.private_state == b.private_state && a.handlers == b.handlers
+            },
+        );
+        diff_map_keys("/skins", &before.skins, &after.skins, &mut push, |a, b| {
+            a == b
+        });
+
+        // Detect cross-parent moves by comparing parent paths of stable IDs
+        let mut before_parents: IndexMap<String, String> = IndexMap::new();
+        let mut after_parents: IndexMap<String, String> = IndexMap::new();
+        collect_id_parents(&before.root, "/root", &mut before_parents);
+        collect_id_parents(&after.root, "/root", &mut after_parents);
+        for (id, after_parent) in &after_parents {
+            if let Some(before_parent) = before_parents.get(id) {
+                if before_parent != after_parent {
+                    push(
+                        format!("/move/#{id}"),
+                        format!("{before_parent} -> {after_parent}"),
+                    );
+                }
+            }
+        }
+
+        diff_nodes(&before.root, &after.root, "/root", &mut push);
+        BoundedDiff { entries, truncated }
     }
 }
 
-fn diff_nodes(a: &IrNode, b: &IrNode, path: &str, out: &mut Vec<DiffEntry>) {
+fn diff_map_keys<T>(
+    prefix: &str,
+    a: &IndexMap<String, T>,
+    b: &IndexMap<String, T>,
+    push: &mut impl FnMut(String, String),
+    eq: impl Fn(&T, &T) -> bool,
+) {
+    for (k, vb) in b {
+        match a.get(k) {
+            None => push(format!("{prefix}/{k}"), "+ added".into()),
+            Some(va) if !eq(va, vb) => push(format!("{prefix}/{k}"), "~ modified".into()),
+            _ => {}
+        }
+    }
+    for k in a.keys() {
+        if !b.contains_key(k) {
+            push(format!("{prefix}/{k}"), "- removed".into());
+        }
+    }
+}
+
+fn collect_id_parents(node: &IrNode, path: &str, out: &mut IndexMap<String, String>) {
+    for (i, c) in node.children.iter().enumerate() {
+        if let Some(id) = &c.id {
+            out.insert(id.clone(), path.to_string());
+        }
+        let cpath =
+            c.id.as_deref()
+                .map(|id| format!("{path}/#{id}"))
+                .unwrap_or_else(|| format!("{path}/[{i}]"));
+        collect_id_parents(c, &cpath, out);
+    }
+}
+
+fn diff_nodes(a: &IrNode, b: &IrNode, path: &str, push: &mut impl FnMut(String, String)) {
+    if a.id != b.id {
+        push(format!("{path}/id"), format!("{:?} -> {:?}", a.id, b.id));
+    }
     if a.kind != b.kind {
-        out.push(DiffEntry {
-            path: format!("{path}/kind"),
-            change: format!("{} -> {}", a.kind, b.kind),
-        });
+        push(format!("{path}/kind"), format!("{} -> {}", a.kind, b.kind));
+    }
+    if a.classes != b.classes {
+        push(
+            format!("{path}/classes"),
+            format!("{:?} -> {:?}", a.classes, b.classes),
+        );
+    }
+    if a.flags != b.flags {
+        push(
+            format!("{path}/flags"),
+            format!("{:?} -> {:?}", a.flags, b.flags),
+        );
     }
     if a.positional != b.positional {
-        out.push(DiffEntry {
-            path: format!("{path}/positional"),
-            change: format!("{:?} -> {:?}", a.positional, b.positional),
-        });
+        push(
+            format!("{path}/positional"),
+            format!("{:?} -> {:?}", a.positional, b.positional),
+        );
+    }
+    if a.bind != b.bind {
+        push(
+            format!("{path}/bind"),
+            format!("{:?} -> {:?}", a.bind, b.bind),
+        );
+    }
+    if a.action != b.action {
+        push(
+            format!("{path}/action"),
+            format!("{:?} -> {:?}", a.action, b.action),
+        );
+    }
+    if a.skin != b.skin {
+        push(
+            format!("{path}/skin"),
+            format!("{:?} -> {:?}", a.skin, b.skin),
+        );
+    }
+    if a.handlers != b.handlers {
+        push(
+            format!("{path}/handlers"),
+            format!("{} -> {} handler(s)", a.handlers.len(), b.handlers.len()),
+        );
     }
     for (k, v) in &b.props {
         match a.props.get(k) {
             Some(old) if old == v => {}
-            Some(old) => out.push(DiffEntry {
-                path: format!("{path}/props/{k}"),
-                change: format!("{old:?} -> {v:?}"),
-            }),
-            None => out.push(DiffEntry {
-                path: format!("{path}/props/{k}"),
-                change: format!("+ {v:?}"),
-            }),
+            Some(old) => push(format!("{path}/props/{k}"), format!("{old:?} -> {v:?}")),
+            None => push(format!("{path}/props/{k}"), format!("+ {v:?}")),
         }
     }
     for k in a.props.keys() {
         if !b.props.contains_key(k) {
-            out.push(DiffEntry {
-                path: format!("{path}/props/{k}"),
-                change: "- removed".into(),
-            });
+            push(format!("{path}/props/{k}"), "- removed".into());
         }
     }
-    let common = a.children.len().min(b.children.len());
-    for i in 0..common {
-        let label = b.children[i]
-            .id
-            .as_deref()
-            .map(|id| format!("{path}/#{id}"))
-            .unwrap_or_else(|| format!("{path}/[{i}]"));
-        diff_nodes(&a.children[i], &b.children[i], &label, out);
+
+    // Match children with stable IDs first (catching reorders/insertions/removals cleanly),
+    // then compare remaining anonymous children by positional index.
+    let mut a_by_id: IndexMap<&str, (usize, &IrNode)> = IndexMap::new();
+    let mut b_by_id: IndexMap<&str, (usize, &IrNode)> = IndexMap::new();
+    for (idx, c) in a.children.iter().enumerate() {
+        if let Some(id) = c.id.as_deref() {
+            a_by_id.insert(id, (idx, c));
+        }
     }
-    if a.children.len() != b.children.len() {
-        out.push(DiffEntry {
-            path: format!("{path}/children.len"),
-            change: format!("{} -> {}", a.children.len(), b.children.len()),
-        });
+    for (idx, c) in b.children.iter().enumerate() {
+        if let Some(id) = c.id.as_deref() {
+            b_by_id.insert(id, (idx, c));
+        }
+    }
+
+    let mut matched_ids = IndexSet::new();
+    for (&id, &(b_idx, b_child)) in &b_by_id {
+        let label = format!("{path}/#{id}");
+        if let Some(&(a_idx, a_child)) = a_by_id.get(id) {
+            matched_ids.insert(id);
+            if a_idx != b_idx {
+                push(format!("{label}/index"), format!("{a_idx} -> {b_idx}"));
+            }
+            diff_nodes(a_child, b_child, &label, push);
+        } else {
+            push(label, format!("+ added {}", b_child.kind));
+        }
+    }
+    for (&id, &(_, a_child)) in &a_by_id {
+        if !matched_ids.contains(id) {
+            push(
+                format!("{path}/#{id}"),
+                format!("- removed {}", a_child.kind),
+            );
+        }
+    }
+
+    let a_anon: Vec<&IrNode> = a.children.iter().filter(|c| c.id.is_none()).collect();
+    let b_anon: Vec<&IrNode> = b.children.iter().filter(|c| c.id.is_none()).collect();
+    let common = a_anon.len().min(b_anon.len());
+    for i in 0..common {
+        diff_nodes(a_anon[i], b_anon[i], &format!("{path}/[{i}]"), push);
+    }
+    if a_anon.len() != b_anon.len() {
+        push(
+            format!("{path}/anon_children.len"),
+            format!("{} -> {}", a_anon.len(), b_anon.len()),
+        );
     }
 }

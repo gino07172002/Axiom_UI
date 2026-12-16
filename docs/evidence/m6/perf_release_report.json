@@ -1,10 +1,21 @@
 {
-  "animations_1k_concurrent": {
-    "frames": 600,
-    "mean_ms": 0.007,
-    "median_ms": 0.004,
-    "p95_ms": 0.024,
-    "p99_ms": 0.039
+  "animations_1k_concurrent_sustained_600f": {
+    "active_at_frame_600": 1000,
+    "retarget_cadence_frames": 30,
+    "timing": {
+      "frames": 600,
+      "mean_ms": 0.024,
+      "median_ms": 0.023,
+      "p95_ms": 0.03,
+      "p99_ms": 0.041
+    }
+  },
+  "budgets_checked": {
+    "animations_1k_active_at_frame_600": true,
+    "animations_p95_lt_2ms": true,
+    "incremental_p95_lt_4ms": true,
+    "incremental_zero_unrelated_relayout": true,
+    "virtual_list_max_mounted_le_27": true
   },
   "build_profile": "release",
   "gpu_adapter": "NVIDIA GeForce MX150",
@@ -15,32 +26,40 @@
     "mounted_nodes": 10000,
     "timing": {
       "frames": 600,
-      "mean_ms": 0.06,
-      "median_ms": 0.059,
-      "p95_ms": 0.078,
-      "p99_ms": 0.098
+      "mean_ms": 0.003,
+      "median_ms": 0.003,
+      "p95_ms": 0.003,
+      "p99_ms": 0.012
     },
     "total_layout_recomputes": 0
   },
+  "process_peak_working_set_mib": 269.62,
   "resolution": "1920x1080",
   "studio_editor_1080p_cpu_encode": {
     "frames": 600,
-    "mean_ms": 3.124,
-    "median_ms": 3.001,
-    "p95_ms": 4.23,
-    "p99_ms": 4.984
+    "mean_ms": 2.889,
+    "median_ms": 2.544,
+    "p95_ms": 4.469,
+    "p99_ms": 5.699
+  },
+  "studio_editor_1080p_cpu_plus_gpu_sync_wait": {
+    "frames": 600,
+    "mean_ms": 3.792,
+    "median_ms": 3.405,
+    "p95_ms": 5.54,
+    "p99_ms": 8.066
   },
   "studio_editor_draw_calls": 46,
   "studio_editor_offscreen_bytes": 0,
   "studio_editor_triangles": 2716,
   "virtual_list_100k_rows": {
-    "max_mounted_rows": 27,
+    "max_mounted_rows": 26,
     "timing": {
       "frames": 600,
-      "mean_ms": 0.001,
-      "median_ms": 0.001,
-      "p95_ms": 0.002,
-      "p99_ms": 0.004
+      "mean_ms": 0.007,
+      "median_ms": 0.007,
+      "p95_ms": 0.008,
+      "p99_ms": 0.017
     }
   }
 }

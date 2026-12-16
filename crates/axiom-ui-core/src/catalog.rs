@@ -125,6 +125,7 @@ pub struct Catalog {
     layouts: IndexSet<String>,
     materials: IndexSet<String>,
     allowed_flags: IndexSet<String>,
+    theme_tokens: IndexSet<String>,
 }
 
 impl Default for Catalog {
@@ -143,6 +144,7 @@ impl Catalog {
             layouts: IndexSet::new(),
             materials: IndexSet::new(),
             allowed_flags: IndexSet::new(),
+            theme_tokens: IndexSet::new(),
         }
     }
 
@@ -153,6 +155,46 @@ impl Catalog {
         // Standard themes (extensible via `register_theme`)
         for t in ["Classic", "Studio", "Modern", "Arcane", "Graphic"] {
             c.register_theme(t);
+        }
+
+        // Standard semantic theme tokens (extensible via `register_theme_token`)
+        for tok in [
+            "accent",
+            "accentHover",
+            "accentActive",
+            "accent.primary",
+            "accent.secondary",
+            "bg",
+            "bg.canvas",
+            "bg.panel",
+            "bg.elevated",
+            "surface",
+            "surfaceHover",
+            "surface.card",
+            "surface.hover",
+            "text",
+            "text.primary",
+            "text.secondary",
+            "text.muted",
+            "muted",
+            "border",
+            "border.subtle",
+            "danger",
+            "success",
+            "warning",
+            "primary",
+            "secondary",
+            "panel",
+            "card",
+            "radius.sm",
+            "radius.md",
+            "radius.lg",
+            "space.xs",
+            "space.sm",
+            "space.md",
+            "space.lg",
+        ] {
+            c.register_theme_token(tok);
         }
 
         // Standard layout algorithms (extensible via `register_layout`)
@@ -968,6 +1010,10 @@ impl Catalog {
         self.allowed_flags.insert(flag.into());
     }
 
+    pub fn register_theme_token(&mut self, token: impl Into<String>) {
+        self.theme_tokens.insert(token.into());
+    }
+
     pub fn resolve_property_id<'a>(&'a self, name: &'a str) -> Option<&'a str> {
         if self.properties.contains_key(name) {
             Some(name)
@@ -999,6 +1045,10 @@ impl Catalog {
 
     pub fn has_flag(&self, flag: &str) -> bool {
         self.allowed_flags.contains(flag)
+    }
+
+    pub fn has_theme_token(&self, token: &str) -> bool {
+        self.theme_tokens.contains(token)
     }
 
     /// Parse a raw AUL literal RHS according to a registered property's `ValueType`.
@@ -1183,8 +1233,27 @@ fn try_parse_linear_gradient(s: &str) -> Result<Option<LinearGradient>, String> 
     let n = color_parts.len();
     let mut stops = Vec::with_capacity(n);
     for (idx, cp) in color_parts.iter().enumerate() {
-        let color = Color::parse(cp)?;
-        let offset = if n == 1 {
+        // Support both `#ff0000` (evenly spaced) and `#ff0000@25%` / `#ff0000 25%` (explicit offset)
+        let (color_str, explicit_off) = if let Some((c, o)) = cp.split_once('@') {
+            (c.trim(), Some(o.trim()))
+        } else {
+            let mut ws = cp.split_whitespace();
+            let c = ws.next().unwrap_or(cp);
+            (c, ws.next())
+        };
+        let color = Color::parse(color_str)?;
+        let offset = if let Some(off_str) = explicit_off {
+            if let Some(pct) = off_str.strip_suffix('%') {
+                let p: f32 = pct
+                    .parse()
+                    .map_err(|_| format!("invalid gradient stop offset '{off_str}'"))?;
+                p / 100.0
+            } else {
+                off_str
+                    .parse::<f32>()
+                    .map_err(|_| format!("invalid gradient stop offset '{off_str}'"))?
+            }
+        } else if n == 1 {
             0.0
         } else {
             idx as f32 / (n - 1) as f32

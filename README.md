@@ -73,24 +73,25 @@ All screenshots below were rendered directly by `axiom-ui-render`'s native `wgpu
 | **M6 · Unseen Extensions (`CurveEditor` + `RadialColorPicker`, zero core IR changes, `INT-02`)** | ![M6 Unseen Extensions](docs/evidence/m6/m6_unseen_extensions_gpu.png) |
 | **M7 · Lowered Axiom Game Engine `axiom-town` v2 `ui.document` HUD (`INT-01`)** | ![M7 Axiom ui.document](docs/evidence/m7/m7_axiom_uidoc_gpu.png) |
 
-## Measured Release Performance & Token Efficiency (M6)
+## Measured Release Performance & Local Patch Scaling (M6)
 
-Measured in `release` profile (`rustc 1.99.1`, `NVIDIA GeForce MX150` Vulkan, 600 frames per scenario; raw JSON in [perf_release_report.json](docs/evidence/m6/perf_release_report.json) & [token_report.json](docs/evidence/m6/token_report.json)):
+Measured in `release` profile (`rustc 1.99.1`, `NVIDIA GeForce MX150` Vulkan, 600 frames per scenario, process peak working set `269.62 MiB`; raw JSON in [perf_release_report.json](docs/evidence/m6/perf_release_report.json) & [token_report.json](docs/evidence/m6/token_report.json)):
 
 | Benchmark Scenario | Median | p95 | p99 | Key Counters |
 |---|---:|---:|---:|---|
-| Studio Editor `1920×1080` GPU encode+submit | `3.001 ms` | `4.230 ms` | `4.984 ms` | `46` draw calls, `2,716` tris, `0 B` offscreen |
-| `10,000` mounted nodes @ 120 Hz telemetry | `0.059 ms` | `0.078 ms` | `0.098 ms` | `0` unrelated sibling relayouts (`PERF-01`) |
-| `1,000` concurrent animations | `0.004 ms` | `0.024 ms` | `0.039 ms` | Velocity-preserving spring & clock isolation |
-| `100,000`-row virtual list scroll | `0.001 ms` | `0.002 ms` | `0.004 ms` | `27` max mounted instances (`VIRT-01`) |
-| Local tokenizer (`deterministic_cl100k_style_local_v1`) | — | — | — | AUL vs compact JSON IR: `-90.9%` to `-92.7%` tokens; local patch constant `13` tokens (`O(1)`) from `10` to `10,000` nodes |
+| Studio Editor `1920×1080` GPU encode+submit (CPU) | `2.544 ms` | `4.469 ms` | `5.699 ms` | `46` draw calls, `2,716` tris, `0 B` offscreen |
+| Studio Editor `1920×1080` CPU + `device.poll(Wait)` | `3.405 ms` | `5.540 ms` | `8.066 ms` | Includes full GPU queue drain per frame |
+| `10,000` mounted nodes @ 120 Hz incremental update | `0.003 ms` | `0.003 ms` | `0.012 ms` | `O(|dirty|)` traversal, `0` unrelated sibling relayouts (`PERF-01`) |
+| `1,000` concurrent animations (sustained active 600f) | `0.023 ms` | `0.030 ms` | `0.041 ms` | `1,000 / 1,000` active at frame 600 (retargeted every 30f) |
+| `100,000`-row virtual list scroll | `0.007 ms` | `0.008 ms` | `0.017 ms` | `26` max retained `mounted_rows` (`VIRT-01`) |
+| Applied local patch scaling (`byte_heuristic_proxy_v1`) | — | — | — | Real `DocumentStore::apply_patch_aul` stays `38–41 B` (`13` proxy units, `O(1)`) from `10` to `10,000` nodes (NOT a BPE model tokenizer) |
 
-> **Transparency note:** GPU hardware timestamp pass readback and live external LLM API agent-loop trials (`AI-02`) are explicitly tracked as remaining external gates rather than extrapolated.
+> **Transparency note:** GPU hardware render-pass timestamp query readback (`PERF-02`), pinned BPE tokenizer + live LLM agent trials (`AI-02`), live OS desktop IME/screen-reader QA (`DESK-02`/`DESK-03`), human visual rubric sign-off (`VIS-01`), live 3D engine pass (`VIS-03`), and `D:\rust_learn` feature-flag wire-up (`INT-01`) are explicitly tracked as `Partial-native` gates rather than extrapolated.
 
 ## Documentation & Conformance
 
 - **Specification**: [docs/research/axiom-ui/SPECIFICATION.md](docs/research/axiom-ui/SPECIFICATION.md)
-- **Conformance Matrix**: [docs/research/axiom-ui/CONFORMANCE.csv](docs/research/axiom-ui/CONFORMANCE.csv) (**46 / 48 `Native-pass`**, **2 / 48 `Partial-native`** for external LLM API `AI-02` and human visual sign-off `INT-01`)
+- **Conformance Matrix**: [docs/research/axiom-ui/CONFORMANCE.csv](docs/research/axiom-ui/CONFORMANCE.csv) (**40 / 48 `Native-pass`**, **8 / 48 `Partial-native`** — 33 / 38 P0 `Native-pass`, 5 / 38 P0 `Partial-native`: `DESK-02`, `VIS-01`, `AI-02`, `INT-01`, `INT-02`; 7 / 10 P1 `Native-pass`, 3 / 10 P1 `Partial-native`: `DESK-03`, `VIS-03`, `PERF-02`)
 - **M0 Repository Audit & Integration Plan**: [docs/M0-AUDIT.md](docs/M0-AUDIT.md)
 - **Axiom Engine Migration & `egui` Coexistence Guide**: [docs/MIGRATION-GUIDE.md](docs/MIGRATION-GUIDE.md)
 - **Architecture Decision Records**: [docs/adr/](docs/adr/)
@@ -99,4 +100,4 @@ Measured in `release` profile (`rustc 1.99.1`, `NVIDIA GeForce MX150` Vulkan, 60
 
 ## Status
 
-Milestones **M0–M7** are implemented, tested, and verified on real hardware `wgpu 24`. Existing `egui` backend in `axiom-game-engine` remains intact behind `UiBackendMode::EguiLegacy` until human visual parity acceptance is granted.
+Milestones **M0–M7** plus the full post-M7 adversarial review remediation (30 findings across P0–P3) are implemented and verified on real hardware `wgpu 24`. Existing `egui` backend in `D:\rust_learn` remains untouched behind `UiBackendMode::EguiLegacy` until engine wire-up and human visual parity acceptance are completed (`INT-01`, `ADR-0014`).

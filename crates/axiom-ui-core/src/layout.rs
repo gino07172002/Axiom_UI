@@ -282,7 +282,7 @@ pub fn compute_layout(
     registry: &LayoutRegistry,
     measurer: &dyn TextMeasurer,
 ) -> Result<LayoutOutput, UiError> {
-    validate_constraint_cycles(root)?;
+    let topo_order = validate_layout_tree_and_cycles(root)?;
     let mut out = LayoutOutput::default();
     let root_constraints = Constraints::tight(viewport.w, viewport.h);
     measure_node(
@@ -293,27 +293,84 @@ pub fn compute_layout(
         &mut out.measured,
     )?;
     arrange_node(root, viewport, registry, &out.measured, &mut out.rects)?;
+
+    // Apply directed constraint dependencies in topological order (`P2.4`):
+    // if node N declares `constraint_deps: [target]`, align N's left edge / non-overlap with target.
+    let mut dep_map: IndexMap<String, Vec<String>> = IndexMap::new();
+    fn collect_deps(n: &LayoutNode, m: &mut IndexMap<String, Vec<String>>) {
+        if !n.style.constraint_deps.is_empty() {
+            m.insert(n.id.clone(), n.style.constraint_deps.clone());
+        }
+        for c in &n.children {
+            collect_deps(c, m);
+        }
+    }
+    collect_deps(root, &mut dep_map);
+    for id in topo_order {
+        if let Some(deps) = dep_map.get(&id) {
+            if let Some(first_dep) = deps.first() {
+                if let (Some(&dep_r), Some(mut cur_r)) =
+                    (out.rects.get(first_dep), out.rects.get(&id).copied())
+                {
+                    if cur_r.x < dep_r.x {
+                        cur_r.x = dep_r.x;
+                        out.rects.insert(id, cur_r);
+                    }
+                }
+            }
+        }
+    }
+
     Ok(out)
 }
 
-fn validate_constraint_cycles(root: &LayoutNode) -> Result<(), UiError> {
+fn validate_layout_tree_and_cycles(root: &LayoutNode) -> Result<Vec<String>, UiError> {
     let mut deps_map: IndexMap<String, Vec<String>> = IndexMap::new();
-    fn collect(n: &LayoutNode, map: &mut IndexMap<String, Vec<String>>) {
-        map.insert(n.id.clone(), n.style.constraint_deps.clone());
-        for c in &n.children {
-            collect(c, map);
+    fn collect(n: &LayoutNode, map: &mut IndexMap<String, Vec<String>>) -> Result<(), UiError> {
+        if map.contains_key(&n.id) {
+            return Err(UiError::code(
+                "duplicate_layout_id",
+                format!("duplicate layout node ID '{}'", n.id),
+            ));
         }
+        let s = &n.style;
+        let max_w_ok = !s.max_width.is_nan() && s.max_width >= 0.0;
+        let max_h_ok = !s.max_height.is_nan() && s.max_height >= 0.0;
+        if !s.min_width.is_finite()
+            || !s.min_height.is_finite()
+            || !max_w_ok
+            || !max_h_ok
+            || s.min_width < 0.0
+            || s.min_height < 0.0
+            || s.min_width > s.max_width
+            || s.min_height > s.max_height
+        {
+            return Err(UiError::code(
+                "invalid_bounds",
+                format!(
+                    "invalid min/max bounds on '{}' (w: {}..{}, h: {}..{})",
+                    n.id, s.min_width, s.max_width, s.min_height, s.max_height
+                ),
+            ));
+        }
+        map.insert(n.id.clone(), s.constraint_deps.clone());
+        for c in &n.children {
+            collect(c, map)?;
+        }
+        Ok(())
     }
-    collect(root, &mut deps_map);
+    collect(root, &mut deps_map)?;
 
     let mut visiting = HashSet::new();
     let mut visited = HashSet::new();
+    let mut topo = Vec::with_capacity(deps_map.len());
 
     fn dfs(
         id: &str,
         map: &IndexMap<String, Vec<String>>,
         visiting: &mut HashSet<String>,
         visited: &mut HashSet<String>,
+        topo: &mut Vec<String>,
     ) -> Result<(), UiError> {
         if visited.contains(id) {
             return Ok(());
@@ -332,19 +389,20 @@ fn validate_constraint_cycles(root: &LayoutNode) -> Result<(), UiError> {
                         format!("unknown layout constraint target '{d}' from '{id}'"),
                     ));
                 }
-                dfs(d, map, visiting, visited)?;
+                dfs(d, map, visiting, visited, topo)?;
             }
         }
         visiting.remove(id);
         visited.insert(id.to_string());
+        topo.push(id.to_string());
         Ok(())
     }
 
     let ids: Vec<String> = deps_map.keys().cloned().collect();
     for id in ids {
-        dfs(&id, &deps_map, &mut visiting, &mut visited)?;
+        dfs(&id, &deps_map, &mut visiting, &mut visited, &mut topo)?;
     }
-    Ok(())
+    Ok(topo)
 }
 
 fn resolve_dim(len: Length, avail: f32, min_v: f32, max_v: f32) -> Option<f32> {
@@ -512,7 +570,28 @@ fn arrange_node(
 
     if let Some(custom) = registry.get(&s.algorithm) {
         let placements = custom.arrange(node, inner, &child_sizes);
+        if placements.len() != node.children.len() {
+            return Err(UiError::code(
+                "invalid_layout_placements",
+                format!(
+                    "custom layout '{}' returned {} placements for {} children on '{}'",
+                    s.algorithm,
+                    placements.len(),
+                    node.children.len(),
+                    node.id
+                ),
+            ));
+        }
         for (c, cr) in node.children.iter().zip(placements) {
+            if !cr.is_valid() {
+                return Err(UiError::code(
+                    "invalid_layout_placements",
+                    format!(
+                        "custom layout '{}' produced invalid rect for '{}'",
+                        s.algorithm, c.id
+                    ),
+                ));
+            }
             arrange_node(c, cr, registry, measured, rects)?;
         }
         return Ok(());

@@ -226,6 +226,7 @@ fn int01_uidoc_v2_templates_commands_pages_and_ai_inspect_parity() {
         class: Some("emote".into()),
         id_prefix: Some("emote_".into()),
         limit: 16,
+        max_work: None,
     });
     assert_eq!(
         found.len(),
@@ -271,7 +272,7 @@ fn int01_uidoc_v2_templates_commands_pages_and_ai_inspect_parity() {
     let (_dl_paused, obs_paused) =
         lower_to_display_list(&doc, &snap, [1280.0, 720.0], &BTreeMap::new()).unwrap();
     assert!(
-        obs_paused.panels.contains_key("pause_menu"),
+        obs_paused.has_panel("pause_menu"),
         "pause page panel visible while open"
     );
 
@@ -281,7 +282,7 @@ fn int01_uidoc_v2_templates_commands_pages_and_ai_inspect_parity() {
     let (_dl_closed, obs_closed) =
         lower_to_display_list(&doc, &snap, [1280.0, 720.0], &BTreeMap::new()).unwrap();
     assert!(
-        !obs_closed.panels.contains_key("pause_menu"),
+        !obs_closed.has_panel("pause_menu"),
         "pause page panel hidden once closed"
     );
 
@@ -315,11 +316,11 @@ fn int01_observe_ui_layout_overlap_and_offscreen_diagnostics() {
 
     let (_dl, obs) = lower_to_display_list(&doc, &snap, [1280.0, 720.0], &BTreeMap::new()).unwrap();
     assert!(
-        obs.diagnostics.iter().any(|d| d.code == "ui_offscreen"),
+        obs.diagnostics.iter().any(|d| d.code() == "ui_offscreen"),
         "offscreen panel must trigger ui_offscreen diagnostic"
     );
     assert!(
-        obs.diagnostics.iter().any(|d| d.code == "ui_overlap"),
+        obs.diagnostics.iter().any(|d| d.code() == "ui_overlap"),
         "overlapping root panels must trigger ui_overlap diagnostic"
     );
 }
@@ -435,9 +436,9 @@ fn int01_real_axiom_content_packs_and_wgpu_render_evidence() {
             }
             real_packs_verified += 1;
         }
-        assert!(
-            real_packs_verified >= 8,
-            "expected to verify real Axiom content packs when D:\\rust_learn is present, got {real_packs_verified}"
+        assert_eq!(
+            real_packs_verified, 10,
+            "expected to verify ALL 10 real Axiom content packs when D:\\rust_learn is present, got {real_packs_verified}"
         );
     }
 
@@ -468,72 +469,104 @@ fn int01_real_axiom_content_packs_and_wgpu_render_evidence() {
         wgpu::TextureFormat::Rgba8Unorm,
     );
 
-    // Upload genuine 9-slice textures for dialog, tracker, and btn_normal frames
-    let h_dialog = ResourceHandle::new(701, 1);
-    let h_tracker = ResourceHandle::new(702, 1);
-    let h_btn = ResourceHandle::new(703, 1);
-
-    let dialog_rgba = make_ornate_nine_slice_rgba(
-        96,
-        [214, 178, 108, 255],
-        [92, 74, 48, 255],
-        [20, 24, 34, 232],
-    );
-    let tracker_rgba = make_ornate_nine_slice_rgba(
-        64,
-        [88, 206, 184, 255],
-        [36, 86, 88, 255],
-        [14, 22, 30, 224],
-    );
-    let btn_rgba = make_ornate_nine_slice_rgba(
-        48,
-        [182, 148, 92, 255],
-        [72, 60, 44, 255],
-        [36, 42, 56, 238],
-    );
-    gpu.upload_rgba_texture(
-        &gpu_ctx.device,
-        &gpu_ctx.queue,
-        h_dialog,
-        96,
-        96,
-        &dialog_rgba,
-    );
-    gpu.upload_rgba_texture(
-        &gpu_ctx.device,
-        &gpu_ctx.queue,
-        h_tracker,
-        64,
-        64,
-        &tracker_rgba,
-    );
-    gpu.upload_rgba_texture(&gpu_ctx.device, &gpu_ctx.queue, h_btn, 48, 48, &btn_rgba);
-
+    // Upload real PNG textures from D:\rust_learn\content\axiom-town\ui\* when present,
+    // falling back to procedural 9-slice frames only in standalone CI without D:\rust_learn (`P2.10`).
+    let town_dir = content_root.join("axiom-town");
     let mut textures = BTreeMap::new();
-    textures.insert(
-        "dialog".into(),
-        UploadedTextureInfo {
-            handle: h_dialog,
-            width: 96.0,
-            height: 96.0,
-        },
-    );
-    textures.insert(
-        "tracker".into(),
-        UploadedTextureInfo {
-            handle: h_tracker,
-            width: 64.0,
-            height: 64.0,
-        },
-    );
-    textures.insert(
-        "btn_normal".into(),
-        UploadedTextureInfo {
-            handle: h_btn,
-            width: 48.0,
-            height: 48.0,
-        },
-    );
+    let mut next_tex_id = 701u32;
+    let mut loaded_real_pngs = 0usize;
+    for (img_key, rel_path) in &doc.images {
+        let full = town_dir.join(rel_path);
+        if full.exists() {
+            if let Ok(cpu_img) = axiom_ui_render::CpuImage::load_png(&full) {
+                let h = ResourceHandle::new(next_tex_id, 1);
+                next_tex_id += 1;
+                gpu.upload_rgba_texture(
+                    &gpu_ctx.device,
+                    &gpu_ctx.queue,
+                    h,
+                    cpu_img.width,
+                    cpu_img.height,
+                    &cpu_img.rgba,
+                );
+                textures.insert(
+                    img_key.clone(),
+                    UploadedTextureInfo {
+                        handle: h,
+                        width: cpu_img.width as f32,
+                        height: cpu_img.height as f32,
+                    },
+                );
+                loaded_real_pngs += 1;
+            }
+        }
+    }
+    if loaded_real_pngs == 0 {
+        let h_dialog = ResourceHandle::new(701, 1);
+        let h_tracker = ResourceHandle::new(702, 1);
+        let h_btn = ResourceHandle::new(703, 1);
+
+        let dialog_rgba = make_ornate_nine_slice_rgba(
+            96,
+            [214, 178, 108, 255],
+            [92, 74, 48, 255],
+            [20, 24, 34, 232],
+        );
+        let tracker_rgba = make_ornate_nine_slice_rgba(
+            64,
+            [88, 206, 184, 255],
+            [36, 86, 88, 255],
+            [14, 22, 30, 224],
+        );
+        let btn_rgba = make_ornate_nine_slice_rgba(
+            48,
+            [182, 148, 92, 255],
+            [72, 60, 44, 255],
+            [36, 42, 56, 238],
+        );
+        gpu.upload_rgba_texture(
+            &gpu_ctx.device,
+            &gpu_ctx.queue,
+            h_dialog,
+            96,
+            96,
+            &dialog_rgba,
+        );
+        gpu.upload_rgba_texture(
+            &gpu_ctx.device,
+            &gpu_ctx.queue,
+            h_tracker,
+            64,
+            64,
+            &tracker_rgba,
+        );
+        gpu.upload_rgba_texture(&gpu_ctx.device, &gpu_ctx.queue, h_btn, 48, 48, &btn_rgba);
+
+        textures.insert(
+            "dialog".into(),
+            UploadedTextureInfo {
+                handle: h_dialog,
+                width: 96.0,
+                height: 96.0,
+            },
+        );
+        textures.insert(
+            "tracker".into(),
+            UploadedTextureInfo {
+                handle: h_tracker,
+                width: 64.0,
+                height: 64.0,
+            },
+        );
+        textures.insert(
+            "btn_normal".into(),
+            UploadedTextureInfo {
+                handle: h_btn,
+                width: 48.0,
+                height: 48.0,
+            },
+        );
+    }
 
     let (ui_dl, obs) = lower_to_display_list(&doc, &snap, [1280.0, 720.0], &textures).unwrap();
     assert!(
@@ -622,12 +655,230 @@ fn int01_real_axiom_content_packs_and_wgpu_render_evidence() {
         .expect("wgpu render axiom-town ui.document");
     assert!(stats.draw_calls > 0 && stats.triangles > 0);
 
-    let out_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/evidence/m7");
-    std::fs::create_dir_all(&out_dir).unwrap();
-    img.save_png(&out_dir.join("m7_axiom_uidoc_gpu.png"))
-        .expect("save m7_axiom_uidoc_gpu.png");
+    if std::env::var_os("AXIOM_UI_UPDATE_GOLDENS").is_some() {
+        let out_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/evidence/m7");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        img.save_png(&out_dir.join("m7_axiom_uidoc_gpu.png"))
+            .expect("save m7_axiom_uidoc_gpu.png");
+    }
     println!(
-        "M7 verified {real_packs_verified} real Axiom content packs; rendered 1280x720 GPU HUD ({} draw calls, {} tris)",
+        "M7 verified {real_packs_verified} real Axiom content packs ({loaded_real_pngs} real PNG textures); rendered 1280x720 GPU HUD ({} draw calls, {} tris)",
         stats.draw_calls, stats.triangles
     );
+}
+
+#[test]
+fn codex_batch5_host_commands_observe_wire_format_template_strictness_and_null_main_dock() {
+    use axiom_ui_axiom_adapter::{
+        HostCommandContext, UiEffect, UiEffectKind, UiLayoutDiagnostic, UiTrigger,
+    };
+
+    // -------------------------------------------------------------------------
+    // P1.13: Host command authority, integer slider snapping + Call/arg injection,
+    //        and unified select_backend validation (including AxiomFull & effects fallback)
+    // -------------------------------------------------------------------------
+    let mut doc: UiDocument = serde_json::from_str(sample_axiom_town_v2_json()).unwrap();
+    // Add an integer-variable slider that also triggers a capability Call with arg injection
+    doc.widgets.push(axiom_ui_axiom_adapter::Widget::Slider {
+        id: "difficulty_slider".into(),
+        text: "coins_label".into(),
+        min: 1.0,
+        max: 5.0,
+        step: Some(0.5),
+        variable: Some("difficulty".into()),
+        value: Some(2.0),
+        command: Some(RuntimeCommand::Call {
+            capability: "game".into(),
+            action: "set_difficulty".into(),
+            args: json!({"source": "hud"}),
+        }),
+        arg: Some("level".into()),
+        when: Default::default(),
+    });
+    let expanded = doc.expand_templates().unwrap();
+
+    let mut snap = UiRuntimeSnapshot::for_document(&expanded);
+    snap.variables.insert("difficulty".into(), Scalar::Int(2));
+    let mut host = HostCommandContext::default();
+    host.capabilities
+        .insert(("game".into(), "set_difficulty".into()));
+    host.active_node = Some("plaza_lumi".into());
+    host.active_choices.insert("chat".into());
+    host.event_schemas
+        .insert("emote_wave".into(), vec!["intensity".into()]);
+    host.integer_variables.insert("difficulty".into());
+
+    let mut bus = RuntimeCommandBus::new();
+    // Unregistered Call rejected
+    assert!(bus
+        .execute_with_host(
+            &expanded,
+            &mut snap,
+            &host,
+            RuntimeCommand::Call {
+                capability: "unknown_cap".into(),
+                action: "hack".into(),
+                args: json!({}),
+            }
+        )
+        .is_err());
+    // Inactive narrative choice rejected
+    assert!(bus
+        .execute_with_host(
+            &expanded,
+            &mut snap,
+            &host,
+            RuntimeCommand::Choose {
+                node: "plaza_lumi".into(),
+                choice: "nonexistent_branch".into()
+            }
+        )
+        .is_err());
+    // Wrong active narrative node rejected
+    assert!(bus
+        .execute_with_host(
+            &expanded,
+            &mut snap,
+            &host,
+            RuntimeCommand::Choose {
+                node: "wrong_node".into(),
+                choice: "chat".into()
+            }
+        )
+        .is_err());
+    // Emit missing required schema field rejected
+    assert!(bus
+        .execute_with_host(
+            &expanded,
+            &mut snap,
+            &host,
+            RuntimeCommand::Emit {
+                event: "emote_wave".into(),
+                fields: BTreeMap::new(),
+            }
+        )
+        .is_err());
+    // Integer slider snaps 3.4 -> 3.5 (step) -> 4 (integer round!), stores Scalar::Int(4),
+    // AND injects `level: 4` into the triggered `game.set_difficulty` Call command!
+    let dispatched = bus
+        .execute_with_host(
+            &expanded,
+            &mut snap,
+            &host,
+            RuntimeCommand::Slide {
+                widget: "difficulty_slider".into(),
+                value: 3.4,
+            },
+        )
+        .unwrap();
+    assert_eq!(snap.variables["difficulty"], Scalar::Int(4));
+    assert_eq!(
+        dispatched[0].triggered_command.as_deref(),
+        Some(&RuntimeCommand::Call {
+            capability: "game".into(),
+            action: "set_difficulty".into(),
+            args: json!({"source": "hud", "level": 4}),
+        })
+    );
+
+    // Unified select_backend fallback for AxiomFull when doc has invalid template or unsupported effects
+    let mut doc_with_effects = doc.clone();
+    doc_with_effects.effects.push(UiEffect {
+        id: "fx_tracker_in".into(),
+        widget: "title".into(),
+        kind: UiEffectKind::FadeIn,
+        on: Some(UiTrigger::Show),
+        event: None,
+        when: Default::default(),
+        ticks: Some(20),
+        ease: None,
+        direction: None,
+        amount: None,
+        from: None,
+    });
+    let dec_eff = select_backend(UiBackendMode::AxiomFull, &doc_with_effects, false, true);
+    assert!(dec_eff.fell_back_to_egui);
+    assert_eq!(dec_eff.effective, UiBackendMode::EguiLegacy);
+
+    let mut invalid_doc = doc.clone();
+    invalid_doc
+        .pages
+        .get_mut("pause")
+        .unwrap()
+        .panels
+        .push("no_such_panel".into());
+    let dec_bad = select_backend(UiBackendMode::AxiomFull, &invalid_doc, false, true);
+    assert!(dec_bad.fell_back_to_egui);
+    assert_eq!(dec_bad.effective, UiBackendMode::EguiLegacy);
+
+    // -------------------------------------------------------------------------
+    // P1.14: Exact Axiom Engine `observe.ui_layout` wire JSON format!
+    // -------------------------------------------------------------------------
+    let mut wire_doc: UiDocument = serde_json::from_str(sample_axiom_town_v2_json()).unwrap();
+    wire_doc.panels[0].offset = [-25.0, 10.0]; // pushes tracker + its child widgets offscreen
+    let mut wire_snap = UiRuntimeSnapshot::for_document(&wire_doc);
+    wire_snap
+        .variables
+        .insert("quest".into(), Scalar::Text("quest_find".into()));
+    let (_dl, obs) =
+        lower_to_display_list(&wire_doc, &wire_snap, [1280.0, 720.0], &BTreeMap::new()).unwrap();
+    let v = serde_json::to_value(&obs).unwrap();
+    assert_eq!(v["screen"], json!([1280.0, 720.0]));
+    assert!(v["scale"].is_number());
+    assert!(v["regions"].is_array());
+    assert!(v["panels"].is_array());
+    assert!(v["widgets"].is_array());
+    // Nested panel `coins_row` must carry `"parent": "tracker"` just like bound_ui.rs:1701!
+    let coins_row_panel = v["panels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "coins_row")
+        .expect("nested panel coins_row present");
+    assert_eq!(coins_row_panel["parent"], json!("tracker"));
+    // Diagnostics use exact engine shape: {code:"ui_offscreen", id:"widget:...", rect:[...]}
+    assert!(obs.diagnostics.iter().any(|d| matches!(
+        d,
+        UiLayoutDiagnostic::UiOffscreen { id, .. } if id.starts_with("widget:")
+    )));
+    let first_diag = &v["diagnostics"][0];
+    assert_eq!(first_diag["code"], json!("ui_offscreen"));
+    assert!(first_diag["id"].is_string() && first_diag["rect"].is_array());
+
+    // -------------------------------------------------------------------------
+    // P2.9: Floating-only Axiom Editor workspace (`"main": null`) round-trips losslessly!
+    // -------------------------------------------------------------------------
+    let floating_only_spec = json!({
+        "v": 1,
+        "main": null,
+        "windows": [
+            {"rect": [120.0, 80.0, 420.0, 560.0], "node": {"tabs": ["inspector", "world"], "active": 1}}
+        ]
+    });
+    let rt = round_trip_editor_dock_spec_v1(&serde_json::to_string(&floating_only_spec).unwrap())
+        .unwrap();
+    let rt_val: serde_json::Value = serde_json::from_str(&rt).unwrap();
+    assert!(rt_val["main"].is_null());
+    assert_eq!(rt_val["windows"][0]["node"]["active"], json!(1));
+
+    // -------------------------------------------------------------------------
+    // P2.10: Strict `ui_template.rs` parity (reserved 'i', extra param, invalid value chars)
+    // -------------------------------------------------------------------------
+    let mut bad_tpl_i: UiDocument = serde_json::from_str(sample_axiom_town_v2_json()).unwrap();
+    bad_tpl_i
+        .templates
+        .get_mut("emote_button")
+        .unwrap()
+        .params
+        .push("i".into());
+    assert!(bad_tpl_i.expand_templates().is_err());
+
+    let mut bad_extra_param: UiDocument =
+        serde_json::from_str(sample_axiom_town_v2_json()).unwrap();
+    bad_extra_param.uses[0].instances[0].insert("undeclared".into(), "x".into());
+    assert!(bad_extra_param.expand_templates().is_err());
+
+    let mut bad_val_chars: UiDocument = serde_json::from_str(sample_axiom_town_v2_json()).unwrap();
+    bad_val_chars.uses[0].instances[0].insert("name".into(), "bad space!".into());
+    assert!(bad_val_chars.expand_templates().is_err());
 }

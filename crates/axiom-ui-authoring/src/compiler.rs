@@ -2,8 +2,9 @@
 //! canonical normalization -> reference/cycle/budget validation (`GRAM-01`, `GRAM-02`, `IR-01`).
 
 use axiom_ui_core::{
-    ActionRef, AuthorDocument, Catalog, CompiledTemplate, ComponentDef, IrNode, ParamType,
-    PropValue, RepeatSpec, SourceSpan, StateRule, TransitionRule, TypedValue, UiError,
+    parse_expr, ActionRef, AuthorDocument, Catalog, CompiledTemplate, ComponentDef, IrNode,
+    ParamType, PropValue, RepeatSpec, SourceSpan, StateRule, TransitionRule, TypedValue, UiError,
+    SCHEMA_VERSION,
 };
 use indexmap::{IndexMap, IndexSet};
 
@@ -15,6 +16,15 @@ pub fn compile_document(
     doc: &AuthorDocument,
     catalog: &Catalog,
 ) -> Result<CompiledTemplate, UiError> {
+    if doc.schema_version != SCHEMA_VERSION {
+        return Err(UiError::code(
+            "unsupported_schema_version",
+            format!(
+                "unsupported document schema_version {} (expected {SCHEMA_VERSION})",
+                doc.schema_version
+            ),
+        ));
+    }
     if !catalog.has_theme(&doc.theme) {
         return Err(UiError::code(
             "unknown_theme",
@@ -33,18 +43,7 @@ pub fn compile_document(
             }
         }
         for tr in &style.transitions {
-            if catalog.property(&tr.property).is_none() {
-                return Err(UiError::code(
-                    "unknown_property",
-                    format!("unknown transition property '{}'", tr.property),
-                ));
-            }
-            if !tr.duration_ms.is_finite() || tr.duration_ms < 0.0 {
-                return Err(UiError::code(
-                    "invalid_value",
-                    "invalid transition duration",
-                ));
-            }
+            validate_transition(tr, tr.span.or(style.span), catalog)?;
         }
     }
 
@@ -202,8 +201,7 @@ impl<'a> CompileCtx<'a> {
                     canonical_props.insert(sk.clone(), sv.clone());
                 }
                 for sr in &style.states {
-                    inherited_states.retain(|x| x.state != sr.state);
-                    inherited_states.push(sr.clone());
+                    merge_state_rule(&mut inherited_states, sr);
                 }
                 for tr in &style.transitions {
                     inherited_transitions.retain(|x| x.property != tr.property);
@@ -218,33 +216,43 @@ impl<'a> CompileCtx<'a> {
         }
         cur.props = canonical_props;
 
-        // Merge local state/transition rules over style ones
+        // Merge local state/transition rules BY (state, property) so local `hover opacity`
+        // preserves inherited `hover bg` (`P2.1`)!
         for sr in &cur.states {
+            let mut canonical_sr = StateRule {
+                state: sr.state,
+                props: IndexMap::new(),
+                span: sr.span,
+            };
             for (k, v) in &sr.props {
-                validate_prop(k, v, sr.span.or(cur.span), self.catalog)?;
+                let canon_k = validate_prop(k, v, sr.span.or(cur.span), self.catalog)?;
+                canonical_sr.props.insert(canon_k, v.clone());
             }
-            inherited_states.retain(|x| x.state != sr.state);
-            inherited_states.push(sr.clone());
+            merge_state_rule(&mut inherited_states, &canonical_sr);
         }
         cur.states = inherited_states;
 
         for tr in &cur.transitions {
-            if self.catalog.property(&tr.property).is_none() {
-                return Err(opt_span(
-                    "unknown_property",
-                    format!("unknown transition property '{}'", tr.property),
-                    tr.span.or(cur.span),
-                ));
-            }
+            validate_transition(tr, tr.span.or(cur.span), self.catalog)?;
             inherited_transitions.retain(|x| x.property != tr.property);
             inherited_transitions.push(tr.clone());
         }
         cur.transitions = inherited_transitions;
 
-        // Validate positional value finiteness
+        // Validate positional value finiteness & references/expressions/tokens (`P1.3`)
         if let Some(pos) = &cur.positional {
-            pos.validate_finite()
-                .map_err(|e| opt_span("invalid_value", e, cur.span))?;
+            validate_prop_value_common(pos, cur.span, self.catalog)?;
+        }
+
+        // Validate skin reference if doc declares skins and node specifies a skin
+        if let Some(skin_name) = &cur.skin {
+            if !self.doc.skins.is_empty() && !self.doc.skins.contains_key(skin_name) {
+                return Err(opt_span(
+                    "unknown_skin",
+                    format!("unknown skin '{skin_name}'"),
+                    cur.span,
+                ));
+            }
         }
 
         // Validate behavior references
@@ -450,6 +458,84 @@ fn validate_param_type(
     Ok(())
 }
 
+fn merge_state_rule(target: &mut Vec<StateRule>, incoming: &StateRule) {
+    if let Some(existing) = target.iter_mut().find(|r| r.state == incoming.state) {
+        for (k, v) in &incoming.props {
+            existing.props.insert(k.clone(), v.clone());
+        }
+        if incoming.span.is_some() {
+            existing.span = incoming.span;
+        }
+    } else {
+        target.push(incoming.clone());
+    }
+}
+
+fn validate_transition(
+    tr: &TransitionRule,
+    span: Option<SourceSpan>,
+    catalog: &Catalog,
+) -> Result<(), UiError> {
+    if catalog.property(&tr.property).is_none() {
+        return Err(opt_span(
+            "unknown_property",
+            format!("unknown transition property '{}'", tr.property),
+            span,
+        ));
+    }
+    if !tr.duration_ms.is_finite() || tr.duration_ms < 0.0 {
+        return Err(opt_span(
+            "invalid_value",
+            format!(
+                "invalid transition duration '{}' on '{}'",
+                tr.duration_ms, tr.property
+            ),
+            span,
+        ));
+    }
+    Ok(())
+}
+
+fn validate_prop_value_common(
+    val: &PropValue,
+    span: Option<SourceSpan>,
+    catalog: &Catalog,
+) -> Result<(), UiError> {
+    val.validate_finite()
+        .map_err(|e| opt_span("invalid_value", e, span))?;
+    match val {
+        PropValue::ThemeToken(tok) => {
+            if !catalog.has_theme_token(tok) {
+                return Err(opt_span(
+                    "unknown_token",
+                    format!("unknown theme token '${tok}'"),
+                    span,
+                ));
+            }
+        }
+        PropValue::Expr(src) => {
+            parse_expr(src).map_err(|e| {
+                opt_span(
+                    "invalid_expression",
+                    format!("invalid expression '{src}': {e}"),
+                    span,
+                )
+            })?;
+        }
+        PropValue::Binding(p) | PropValue::WritableBinding(p) => {
+            if !crate::parser::valid_binding_path(p) {
+                return Err(opt_span(
+                    "invalid_binding",
+                    format!("invalid binding path '{p}'"),
+                    span,
+                ));
+            }
+        }
+        PropValue::Literal(_) => {}
+    }
+    Ok(())
+}
+
 fn validate_prop(
     key: &str,
     val: &PropValue,
@@ -463,8 +549,7 @@ fn validate_prop(
             span,
         ));
     };
-    val.validate_finite()
-        .map_err(|e| opt_span("invalid_value", e, span))?;
+    validate_prop_value_common(val, span, catalog)?;
     if let PropValue::Literal(tv) = val {
         spec.validate_value(tv)
             .map_err(|e| opt_span("type_mismatch", e, span))?;

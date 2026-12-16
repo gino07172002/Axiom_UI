@@ -7,6 +7,7 @@ use axiom_ui_core::Rect;
 use axiom_ui_widgets::dock::{DockController, DockNode, DockWorkspace, FloatingPane, SplitAxis};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Feature-flag backend mode preserving `egui` intact until human visual parity sign-off.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,8 +36,9 @@ pub struct BackendDecision {
     pub reasons: Vec<String>,
 }
 
-/// Selects the active UI backend with explicit fallback safety when legacy plugin `draw_ui`
-/// hooks exist or when human visual sign-off has not been explicitly granted.
+/// Selects the active UI backend through ONE unified validation & capability check for all
+/// modes (`P1.13`, `P2.10`): invalid documents or unsupported `ui.document.effects` fall back
+/// explicitly to `EguiLegacy` regardless of whether `AxiomHybrid` or `AxiomFull` was requested.
 pub fn select_backend(
     requested: UiBackendMode,
     doc: &UiDocument,
@@ -44,22 +46,20 @@ pub fn select_backend(
     human_visual_parity_approved: bool,
 ) -> BackendDecision {
     let mut reasons = Vec::new();
-    match requested {
-        UiBackendMode::EguiLegacy => BackendDecision {
+    if matches!(requested, UiBackendMode::EguiLegacy) {
+        return BackendDecision {
             requested,
             effective: UiBackendMode::EguiLegacy,
             fell_back_to_egui: false,
             reasons: vec!["default egui backend selected".into()],
-        },
-        UiBackendMode::AxiomHybrid {
-            ui_document_native,
-            editor_chrome_egui,
-            legacy_draw_ui_egui,
-        } => {
-            if let Err(e) = doc.expand_templates().and_then(|d| {
-                d.validate_expanded()?;
-                Ok(())
-            }) {
+        };
+    }
+
+    // Unified document + capability validation gate for BOTH AxiomHybrid and AxiomFull
+    let expanded = match doc.expand_templates() {
+        Ok(d) => match d.validate_expanded() {
+            Ok(()) => d,
+            Err(e) => {
                 reasons.push(format!(
                     "ui.document validation failed ({e}); falling back to egui"
                 ));
@@ -70,6 +70,40 @@ pub fn select_backend(
                     reasons,
                 };
             }
+        },
+        Err(e) => {
+            reasons.push(format!(
+                "ui.document template expansion failed ({e}); falling back to egui"
+            ));
+            return BackendDecision {
+                requested,
+                effective: UiBackendMode::EguiLegacy,
+                fell_back_to_egui: true,
+                reasons,
+            };
+        }
+    };
+
+    if !expanded.effects.is_empty() {
+        reasons.push(format!(
+            "ui.document declares {} unsupported ui.effects; falling back to egui",
+            expanded.effects.len()
+        ));
+        return BackendDecision {
+            requested,
+            effective: UiBackendMode::EguiLegacy,
+            fell_back_to_egui: true,
+            reasons,
+        };
+    }
+
+    match requested {
+        UiBackendMode::EguiLegacy => unreachable!(),
+        UiBackendMode::AxiomHybrid {
+            ui_document_native,
+            editor_chrome_egui,
+            legacy_draw_ui_egui,
+        } => {
             let effective_legacy = legacy_draw_ui_egui || has_legacy_plugin_draw_ui;
             if has_legacy_plugin_draw_ui && !legacy_draw_ui_egui {
                 reasons.push(
@@ -131,6 +165,18 @@ pub fn select_backend(
     }
 }
 
+/// Host runtime authority context validated by `RuntimeCommandBus::execute_with_host` (`P1.13`):
+/// mirrors Axiom's registered capability actions, active narrative choices, event schemas, and
+/// integer variable declarations (`axiom-core/src/gameplay.rs:716`, `axiom-runtime/src/gameplay.rs:424`).
+#[derive(Clone, Debug, Default)]
+pub struct HostCommandContext {
+    pub capabilities: BTreeSet<(String, String)>,
+    pub active_node: Option<String>,
+    pub active_choices: BTreeSet<String>,
+    pub event_schemas: BTreeMap<String, Vec<String>>,
+    pub integer_variables: BTreeSet<String>,
+}
+
 /// Typed host-side record produced when `RuntimeCommandBus` executes a `RuntimeCommand`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DispatchedCommand {
@@ -138,6 +184,8 @@ pub struct DispatchedCommand {
     pub applied_locale: Option<String>,
     pub opened_page: Option<String>,
     pub closed_page: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triggered_command: Option<Box<RuntimeCommand>>,
 }
 
 /// Deterministic `RuntimeCommand` validator and dispatcher shared by UI clicks, scenarios, and
@@ -160,18 +208,41 @@ impl RuntimeCommandBus {
         snapshot: &mut UiRuntimeSnapshot,
         cmd: RuntimeCommand,
     ) -> Result<Vec<DispatchedCommand>, AdapterError> {
+        self.execute_inner(doc, snapshot, None, cmd)
+    }
+
+    /// Validates and executes `cmd` against `doc`, `snapshot`, AND host authority (`HostCommandContext`),
+    /// enforcing registered capability/actions, active narrative choices, event schemas, integer slider
+    /// snapping, and slider `Call`/`arg` injection (`P1.13`).
+    pub fn execute_with_host(
+        &mut self,
+        doc: &UiDocument,
+        snapshot: &mut UiRuntimeSnapshot,
+        host: &HostCommandContext,
+        cmd: RuntimeCommand,
+    ) -> Result<Vec<DispatchedCommand>, AdapterError> {
+        self.execute_inner(doc, snapshot, Some(host), cmd)
+    }
+
+    fn execute_inner(
+        &mut self,
+        doc: &UiDocument,
+        snapshot: &mut UiRuntimeSnapshot,
+        host: Option<&HostCommandContext>,
+        cmd: RuntimeCommand,
+    ) -> Result<Vec<DispatchedCommand>, AdapterError> {
         validate_command(&cmd, 0)?;
-        self.validate_against_doc(doc, &cmd)?;
+        self.validate_against_doc(doc, host, &cmd)?;
 
         let mut emitted = Vec::new();
         match cmd {
             RuntimeCommand::Batch { commands } => {
                 for c in commands {
-                    emitted.push(self.apply_single(doc, snapshot, c)?);
+                    emitted.push(self.apply_single(doc, snapshot, host, c)?);
                 }
             }
             other => {
-                emitted.push(self.apply_single(doc, snapshot, other)?);
+                emitted.push(self.apply_single(doc, snapshot, host, other)?);
             }
         }
         self.history.extend(emitted.clone());
@@ -181,12 +252,13 @@ impl RuntimeCommandBus {
     fn validate_against_doc(
         &self,
         doc: &UiDocument,
+        host: Option<&HostCommandContext>,
         cmd: &RuntimeCommand,
     ) -> Result<(), AdapterError> {
         match cmd {
             RuntimeCommand::Batch { commands } => {
                 for c in commands {
-                    self.validate_against_doc(doc, c)?;
+                    self.validate_against_doc(doc, host, c)?;
                 }
             }
             RuntimeCommand::Locale { locale } => {
@@ -213,9 +285,63 @@ impl RuntimeCommandBus {
                     ));
                 }
             }
+            RuntimeCommand::Call {
+                capability, action, ..
+            } => {
+                if let Some(h) = host {
+                    if !h
+                        .capabilities
+                        .contains(&(capability.clone(), action.clone()))
+                    {
+                        return Err(AdapterError::validation(
+                            "/command/call",
+                            format!("unregistered capability action '{capability}.{action}'"),
+                        ));
+                    }
+                }
+            }
+            RuntimeCommand::Choose { node, choice } => {
+                if let Some(h) = host {
+                    if let Some(active) = &h.active_node {
+                        if active != node {
+                            return Err(AdapterError::validation(
+                                "/command/choose",
+                                format!(
+                                    "choice targets node '{node}', but active node is '{active}'"
+                                ),
+                            ));
+                        }
+                    }
+                    if !h.active_choices.contains(choice) {
+                        return Err(AdapterError::validation(
+                            "/command/choose",
+                            format!("choice '{choice}' is not offered by active narrative node"),
+                        ));
+                    }
+                }
+            }
+            RuntimeCommand::Emit { event, fields } => {
+                if let Some(h) = host {
+                    let Some(required) = h.event_schemas.get(event) else {
+                        return Err(AdapterError::validation(
+                            "/command/emit",
+                            format!("unknown gameplay event '{event}'"),
+                        ));
+                    };
+                    for req_key in required {
+                        if !fields.contains_key(req_key) {
+                            return Err(AdapterError::validation(
+                                format!("/command/emit/{req_key}"),
+                                format!("event '{event}' missing required field '{req_key}'"),
+                            ));
+                        }
+                    }
+                }
+            }
             RuntimeCommand::Slide { widget, value } => {
-                let Some(Widget::Slider { min, max, .. }) =
-                    doc.widgets.iter().find(|w| w.id() == widget)
+                let Some(Widget::Slider {
+                    min, max, command, ..
+                }) = doc.widgets.iter().find(|w| w.id() == widget)
                 else {
                     return Err(AdapterError::validation(
                         "/command/slide",
@@ -228,6 +354,9 @@ impl RuntimeCommandBus {
                         "invalid slider range or non-finite value",
                     ));
                 }
+                if let Some(sub_cmd) = command {
+                    self.validate_against_doc(doc, host, sub_cmd)?;
+                }
             }
             _ => {}
         }
@@ -238,11 +367,13 @@ impl RuntimeCommandBus {
         &self,
         doc: &UiDocument,
         snapshot: &mut UiRuntimeSnapshot,
+        host: Option<&HostCommandContext>,
         cmd: RuntimeCommand,
     ) -> Result<DispatchedCommand, AdapterError> {
         let mut applied_locale = None;
         let mut opened_page = None;
         let mut closed_page = None;
+        let mut triggered_command = None;
 
         match &cmd {
             RuntimeCommand::Locale { locale } => {
@@ -271,21 +402,68 @@ impl RuntimeCommandBus {
                     step,
                     variable,
                     command,
+                    arg,
                     ..
                 }) = doc.widgets.iter().find(|w| w.id() == widget)
                 {
+                    let is_integer = variable.as_ref().is_some_and(|var| {
+                        host.is_some_and(|h| h.integer_variables.contains(var))
+                            || matches!(snapshot.variables.get(var), Some(Scalar::Int(_)))
+                    });
                     let mut v = value.clamp(*min, *max);
                     if let Some(s) = step {
                         if *s > 0.0 {
                             v = (*min + ((v - *min) / *s).round() * *s).clamp(*min, *max);
                         }
                     }
+                    if is_integer {
+                        v = v.round().clamp(min.ceil(), max.floor());
+                    }
                     snapshot.slider_values.insert(widget.clone(), v);
                     if let Some(var) = variable {
-                        snapshot.variables.insert(var.clone(), Scalar::Number(v));
+                        let scalar = if is_integer {
+                            Scalar::Int(v as i64)
+                        } else {
+                            Scalar::Number(v)
+                        };
+                        snapshot.variables.insert(var.clone(), scalar);
                     }
-                    if let Some(RuntimeCommand::Setting { key, .. }) = command {
-                        snapshot.settings.insert(key.clone(), Value::from(v));
+                    match command {
+                        Some(RuntimeCommand::Setting { key, .. }) => {
+                            let val = if is_integer {
+                                json!(v as i64)
+                            } else {
+                                json!(v)
+                            };
+                            snapshot.settings.insert(key.clone(), val.clone());
+                            triggered_command = Some(Box::new(RuntimeCommand::Setting {
+                                key: key.clone(),
+                                value: val,
+                            }));
+                        }
+                        Some(RuntimeCommand::Call {
+                            capability,
+                            action,
+                            args,
+                        }) => {
+                            let mut injected = if args.is_object() {
+                                args.clone()
+                            } else {
+                                json!({})
+                            };
+                            let arg_key = arg.as_deref().unwrap_or("value");
+                            injected[arg_key] = if is_integer {
+                                json!(v as i64)
+                            } else {
+                                json!(v)
+                            };
+                            triggered_command = Some(Box::new(RuntimeCommand::Call {
+                                capability: capability.clone(),
+                                action: action.clone(),
+                                args: injected,
+                            }));
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -303,6 +481,7 @@ impl RuntimeCommandBus {
             applied_locale,
             opened_page,
             closed_page,
+            triggered_command,
         })
     }
 }
@@ -341,10 +520,10 @@ pub fn round_trip_editor_dock_spec_v1(spec_json: &str) -> Result<String, Adapter
     if v != 1 {
         return Err(AdapterError::validation("/dock/v", "expected Spec v1"));
     }
-    let main_val = raw
-        .get("main")
-        .ok_or_else(|| AdapterError::validation("/dock/main", "missing main dock node"))?;
-    let main = parse_axiom_spec_node(main_val)?;
+    let main = match raw.get("main") {
+        Some(Value::Null) | None => None,
+        Some(main_val) => Some(parse_axiom_spec_node(main_val)?),
+    };
     let mut windows = Vec::new();
     if let Some(arr) = raw.get("windows").and_then(Value::as_array) {
         for (idx, w) in arr.iter().enumerate() {
@@ -392,7 +571,7 @@ pub fn round_trip_editor_dock_spec_v1(spec_json: &str) -> Result<String, Adapter
 
     let spec_out = json!({
         "v": 1,
-        "main": emit_axiom_spec_node(&reloaded.workspace.main),
+        "main": reloaded.workspace.main.as_ref().map(emit_axiom_spec_node).unwrap_or(Value::Null),
         "windows": reloaded.workspace.windows.iter().map(|w| json!({
             "rect": [w.bounds.x, w.bounds.y, w.bounds.w, w.bounds.h],
             "node": emit_axiom_spec_node(&w.root),

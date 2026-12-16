@@ -12,12 +12,15 @@ pub use axiom_ui_core::SCHEMA_VERSION;
 pub use compiler::{compile_aul, compile_document};
 pub use formatter::{format_compiled, format_document};
 pub use inspect::{
-    AiInspector, BoundedTreePage, DiffEntry, NodeInspection, NodeQuery, TreeSummaryNode, WhyAspect,
-    WhyExplanation,
+    AiInspector, BoundedDiff, BoundedTreePage, DiffEntry, NodeInspection, NodeQuery,
+    TreeSummaryNode, WhyAspect, WhyExplanation, DEFAULT_MAX_DIFF_ENTRIES, DEFAULT_MAX_QUERY_WORK,
 };
 pub use parser::parse_aul;
 pub use patch::{
     parse_patch_aul, DocumentStore, EditScope, JournalEvent, PatchOp, PatchReceipt,
     PatchTransaction,
 };
-pub use persistence::{load_store_verified, save_store_atomic, PersistedEnvelope};
+pub use persistence::{
+    load_store_verified, save_store_atomic, save_store_atomic_with_fault, PersistFault,
+    PersistedEnvelope,
+};

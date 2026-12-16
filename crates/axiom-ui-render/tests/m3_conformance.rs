@@ -512,15 +512,17 @@ fn rend02_to_rend06_cpu_reference_and_native_wgpu_gpu_fixtures() {
         );
     }
 
-    // Save composite PNG strip of all 5 native GPU fixtures + 5 native GPU skins to docs/evidence/m3/
-    let strip = stitch_horizontal(
-        &[&gpu_ga, &gpu_nc, &gpu_mk, &gpu_mul, &gpu_grad],
-        8,
-        Color::rgb(17, 22, 30),
-    );
-    strip
-        .save_png(&evidence_m3_dir().join("m3_render_fixtures_gpu.png"))
-        .unwrap();
+    // Save composite PNG strip only when AXIOM_UI_UPDATE_GOLDENS is explicitly set (`P3.1`)
+    if std::env::var_os("AXIOM_UI_UPDATE_GOLDENS").is_some() {
+        let strip = stitch_horizontal(
+            &[&gpu_ga, &gpu_nc, &gpu_mk, &gpu_mul, &gpu_grad],
+            8,
+            Color::rgb(17, 22, 30),
+        );
+        strip
+            .save_png(&evidence_m3_dir().join("m3_render_fixtures_gpu.png"))
+            .unwrap();
+    }
 
     // Render all 5 declarative skins (Classic, Studio, Modern, Arcane, Graphic) natively on wgpu 24!
     let skins_src = std::fs::read_to_string(fixtures_dir().join("v05/skins.json")).unwrap();
@@ -537,11 +539,13 @@ fn rend02_to_rend06_cpu_reference_and_native_wgpu_gpu_fixtures() {
         assert!(stats.draw_calls > 0 && stats.triangles > 0);
         skin_imgs.push(img);
     }
-    let refs: Vec<&CpuImage> = skin_imgs.iter().collect();
-    let gallery = stitch_grid(&refs, 3, 16, Color::rgb(17, 22, 30));
-    gallery
-        .save_png(&evidence_m3_dir().join("m3_five_skins_gpu.png"))
-        .unwrap();
+    if std::env::var_os("AXIOM_UI_UPDATE_GOLDENS").is_some() {
+        let refs: Vec<&CpuImage> = skin_imgs.iter().collect();
+        let gallery = stitch_grid(&refs, 3, 16, Color::rgb(17, 22, 30));
+        gallery
+            .save_png(&evidence_m3_dir().join("m3_five_skins_gpu.png"))
+            .unwrap();
+    }
 }
 
 #[test]
@@ -679,24 +683,33 @@ fn rend07_native_text_cjk_bidi_graphemes_and_dpi_scaling() {
             .unwrap();
         assert_eq!(img.width, (480.0 * dpi) as u32);
         assert_eq!(img.height, (180.0 * dpi) as u32);
-        // Verify non-background bright text pixels actually rendered inside title band (Latin + CJK)
-        let bright_text_px = count_bright_pixels(
+        // Verify BOTH Latin sub-band AND CJK sub-band independently contain rendered glyph pixels (`P1.11`)
+        let latin_px = count_bright_pixels(
             &img,
             (16.0 * dpi) as u32,
+            (10.0 * dpi) as u32,
+            (140.0 * dpi) as u32,
+            (42.0 * dpi) as u32,
+        );
+        let cjk_px = count_bright_pixels(
+            &img,
+            (145.0 * dpi) as u32,
             (10.0 * dpi) as u32,
             (360.0 * dpi) as u32,
             (42.0 * dpi) as u32,
         );
         assert!(
-            bright_text_px > 20,
-            "DPI {dpi} should render crisp Latin+CJK glyphs (bright_px={bright_text_px})"
+            latin_px > 10 && cjk_px > 10,
+            "DPI {dpi} should render crisp Latin ({latin_px}px) AND CJK ({cjk_px}px) glyphs"
         );
         dpi_imgs.push(img);
     }
 
-    dpi_imgs[2]
-        .save_png(&evidence_m3_dir().join("m3_text_dpi200_cjk_gpu.png"))
-        .unwrap();
+    if std::env::var_os("AXIOM_UI_UPDATE_GOLDENS").is_some() {
+        dpi_imgs[2]
+            .save_png(&evidence_m3_dir().join("m3_text_dpi200_cjk_gpu.png"))
+            .unwrap();
+    }
 }
 
 fn count_bright_pixels(img: &CpuImage, x0: u32, y0: u32, x1: u32, y1: u32) -> usize {
@@ -769,4 +782,540 @@ fn blit(dst: &mut CpuImage, src: &CpuImage, ox: u32, oy: u32) {
             dst.rgba[di..di + 4].copy_from_slice(&src.rgba[si..si + 4]);
         }
     }
+}
+
+#[test]
+fn codex_batch4_renderer_preflight_srgb_layers_atlas_gradients_tiles_and_external() {
+    use axiom_ui_core::{
+        FillRule, FilterOp, GradientStop, LinearGradient, NineSlice, NineSliceCenter,
+    };
+    use axiom_ui_render::validate_wgsl_material;
+    let err_code = |e: axiom_ui_core::UiError| e.diagnostics[0].code.clone();
+
+    let gpu_ctx = HeadlessGpuContext::new().expect("wgpu adapter");
+    let fonts = FontSystem::with_system_defaults();
+
+    // -------------------------------------------------------------------------
+    // P1.9: Preflight validation rejects unregistered textures, bad src_rect,
+    //       oversized 9-slice margins, and unregistered materials BEFORE encode.
+    // -------------------------------------------------------------------------
+    let mut gpu = AxiomWgpuRenderer::new(
+        &gpu_ctx.device,
+        &gpu_ctx.queue,
+        wgpu::TextureFormat::Rgba8Unorm,
+    );
+    let mut bad_tex_dl = DisplayList::new(64.0, 64.0, ColorProfile::SrgbCompatibility);
+    bad_tex_dl.push(DisplayCmd::DrawImage {
+        texture: ResourceHandle::new(999, 1),
+        src_rect: Rect::new(0.0, 0.0, 16.0, 16.0),
+        dst_rect: Rect::new(0.0, 0.0, 16.0, 16.0),
+        tint: Color::WHITE,
+        nine_slice: None,
+    });
+    assert_eq!(
+        err_code(
+            gpu.render_offscreen_readback(&gpu_ctx, &bad_tex_dl, &fonts, 1.0, None)
+                .unwrap_err()
+        ),
+        "unregistered_texture"
+    );
+
+    let tex_h = ResourceHandle::new(50, 1);
+    let small_rgba = vec![255u8; 8 * 8 * 4];
+    gpu.upload_rgba_texture(&gpu_ctx.device, &gpu_ctx.queue, tex_h, 8, 8, &small_rgba);
+
+    let mut bad_src_dl = DisplayList::new(64.0, 64.0, ColorProfile::SrgbCompatibility);
+    bad_src_dl.push(DisplayCmd::DrawImage {
+        texture: tex_h,
+        src_rect: Rect::new(0.0, 0.0, 16.0, 8.0), // exceeds 8x8!
+        dst_rect: Rect::new(0.0, 0.0, 16.0, 8.0),
+        tint: Color::WHITE,
+        nine_slice: None,
+    });
+    assert_eq!(
+        err_code(
+            gpu.render_offscreen_readback(&gpu_ctx, &bad_src_dl, &fonts, 1.0, None)
+                .unwrap_err()
+        ),
+        "invalid_src_rect"
+    );
+
+    let mut bad_ns_dl = DisplayList::new(64.0, 64.0, ColorProfile::SrgbCompatibility);
+    bad_ns_dl.push(DisplayCmd::DrawImage {
+        texture: tex_h,
+        src_rect: Rect::new(0.0, 0.0, 8.0, 8.0),
+        dst_rect: Rect::new(0.0, 0.0, 32.0, 32.0),
+        tint: Color::WHITE,
+        nine_slice: Some(NineSlice {
+            margins: [5, 2, 5, 2], // 5 + 5 = 10 > 8!
+            center: NineSliceCenter::Stretch,
+        }),
+    });
+    assert_eq!(
+        err_code(
+            gpu.render_offscreen_readback(&gpu_ctx, &bad_ns_dl, &fonts, 1.0, None)
+                .unwrap_err()
+        ),
+        "invalid_nine_slice"
+    );
+
+    let mut bad_mat_dl = DisplayList::new(64.0, 64.0, ColorProfile::SrgbCompatibility);
+    bad_mat_dl.push(DisplayCmd::DrawMaterial {
+        shape: Shape::rect(0.0, 0.0, 32.0, 32.0),
+        material_id: "does_not_exist".into(),
+        uniforms: Default::default(),
+        textures: vec![],
+    });
+    assert_eq!(
+        err_code(
+            gpu.render_offscreen_readback(&gpu_ctx, &bad_mat_dl, &fonts, 1.0, None)
+                .unwrap_err()
+        ),
+        "unregistered_material"
+    );
+
+    // P1.9: Compatibility DisplayList rendered onto an sRGB platform target (`Rgba8UnormSrgb`)
+    // uses explicit LinearPremultiplied conversion (50% red over blue -> linear (0.5, 0, 0.5)
+    // -> sRGB ~(187, 0, 187), NOT straight-alpha corruption!).
+    let mut gpu_srgb_swapchain = AxiomWgpuRenderer::new(
+        &gpu_ctx.device,
+        &gpu_ctx.queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+    );
+    let mut srgb_dl = DisplayList::new(64.0, 64.0, ColorProfile::SrgbCompatibility);
+    srgb_dl.push(DisplayCmd::DrawGeometry {
+        shape: Shape::rect(0.0, 0.0, 64.0, 64.0),
+        fill: Some(PaintFill::Solid(Color::rgba(0, 0, 255, 255))),
+        stroke: None,
+        shadow: None,
+        antialias: false,
+    });
+    srgb_dl.push(DisplayCmd::DrawGeometry {
+        shape: Shape::rect(0.0, 0.0, 64.0, 64.0),
+        fill: Some(PaintFill::Solid(Color::rgba(255, 0, 0, 128))),
+        stroke: None,
+        shadow: None,
+        antialias: false,
+    });
+    let (srgb_img, _) = gpu_srgb_swapchain
+        .render_offscreen_readback(&gpu_ctx, &srgb_dl, &fonts, 1.0, None)
+        .unwrap();
+    let mid = srgb_img.pixel(32, 32);
+    assert!(
+        (mid[0] as i32 - 187).abs() <= 8
+            && mid[1] <= 3
+            && (mid[2] as i32 - 187).abs() <= 8
+            && mid[3] == 255,
+        "Rgba8UnormSrgb swapchain target must blend in linear premultiplied space, got {:?}",
+        mid
+    );
+
+    // -------------------------------------------------------------------------
+    // P1.10: Bounded BackdropBlur over checkerboard with empty layer content,
+    //        FillRule::EvenOdd clip parity, and offscreen texture pool reuse!
+    // -------------------------------------------------------------------------
+    let mut blur_dl = DisplayList::new(80.0, 80.0, ColorProfile::SrgbCompatibility);
+    for gy in 0..20 {
+        for gx in 0..20 {
+            let col = if (gx + gy) % 2 == 0 {
+                Color::WHITE
+            } else {
+                Color::BLACK
+            };
+            blur_dl.push(DisplayCmd::DrawGeometry {
+                shape: Shape::rect(gx as f32 * 4.0, gy as f32 * 4.0, 4.0, 4.0),
+                fill: Some(PaintFill::Solid(col)),
+                stroke: None,
+                shadow: None,
+                antialias: false,
+            });
+        }
+    }
+    blur_dl.push(DisplayCmd::Layer {
+        bounds: Some(Rect::new(20.0, 20.0, 40.0, 40.0)),
+        opacity: 1.0,
+        blend: BlendMode::SourceOver,
+        mask: None,
+        filters: vec![FilterOp::BackdropBlur { radius: 6.0 }],
+        children: vec![], // EMPTY layer content!
+    });
+
+    let cpu = CpuReferenceRenderer::new(&fonts);
+    let cpu_blur = cpu.render(&blur_dl).unwrap();
+    let (gpu_blur_f1, stats_f1) = gpu
+        .render_offscreen_readback(&gpu_ctx, &blur_dl, &fonts, 1.0, None)
+        .unwrap();
+    let (_gpu_blur_f2, stats_f2) = gpu
+        .render_offscreen_readback(&gpu_ctx, &blur_dl, &fonts, 1.0, None)
+        .unwrap();
+
+    // Frame 2 reuses pooled offscreen textures with zero new allocations!
+    assert!(
+        stats_f1.offscreen_bytes > 0
+            && stats_f2.offscreen_pool_reuses >= 2
+            && stats_f2.offscreen_bytes == 0,
+        "offscreen pool must reuse targets across frames: f1={:?}, f2={:?}",
+        stats_f1,
+        stats_f2
+    );
+
+    for (label, img) in [("CPU", &cpu_blur), ("GPU", &gpu_blur_f1)] {
+        // Inside BackdropBlur bounds (40, 40): checkerboard blurred to mid-gray!
+        let inside = img.pixel(40, 40);
+        assert!(
+            inside[0] > 60 && inside[0] < 200,
+            "{label} BackdropBlur interior must blur checkerboard, got {:?}",
+            inside
+        );
+        // Outside BackdropBlur bounds: crisp black (6,2) and crisp white (2,2)!
+        let out_w = img.pixel(2, 2);
+        let out_b = img.pixel(6, 2);
+        assert!(
+            out_w[0] >= 250 && out_b[0] <= 5,
+            "{label} BackdropBlur must NOT mutate pixels outside bounds: white={:?}, black={:?}",
+            out_w,
+            out_b
+        );
+    }
+
+    // FillRule::EvenOdd 5-point star clip: center pentagon must be HOLLOW on both CPU and GPU!
+    let mut star_pts = Vec::new();
+    for k in 0..5 {
+        let angle =
+            -std::f32::consts::FRAC_PI_2 + (k as f32) * 2.0 * 2.0 * std::f32::consts::PI / 5.0;
+        star_pts.push([40.0 + 34.0 * angle.cos(), 40.0 + 34.0 * angle.sin()]);
+    }
+    let mut eo_dl = DisplayList::new(80.0, 80.0, ColorProfile::SrgbCompatibility);
+    eo_dl.push(DisplayCmd::DrawGeometry {
+        shape: Shape::rect(0.0, 0.0, 80.0, 80.0),
+        fill: Some(PaintFill::Solid(Color::BLACK)),
+        stroke: None,
+        shadow: None,
+        antialias: false,
+    });
+    eo_dl.push(DisplayCmd::Clip {
+        shape: Shape::Polygon { points: star_pts },
+        rule: FillRule::EvenOdd,
+        children: vec![DisplayCmd::DrawGeometry {
+            shape: Shape::rect(0.0, 0.0, 80.0, 80.0),
+            fill: Some(PaintFill::Solid(Color::rgba(255, 60, 60, 255))),
+            stroke: None,
+            shadow: None,
+            antialias: false,
+        }],
+    });
+    let cpu_eo = cpu.render(&eo_dl).unwrap();
+    let (gpu_eo, _) = gpu
+        .render_offscreen_readback(&gpu_ctx, &eo_dl, &fonts, 1.0, None)
+        .unwrap();
+    for (label, img) in [("CPU", &cpu_eo), ("GPU", &gpu_eo)] {
+        let center = img.pixel(40, 40);
+        let tip = img.pixel(40, 12);
+        assert!(
+            center[0] < 10 && tip[0] > 200,
+            "{label} EvenOdd star must leave center hollow ({:?}) and fill outer tip ({:?})",
+            center,
+            tip
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // P2.7: Rotated linear gradients, NineSliceCenter::Tile, and Material ABI
+    // -------------------------------------------------------------------------
+    let make_grad = |angle_deg: f32| {
+        let mut dl = DisplayList::new(80.0, 80.0, ColorProfile::SrgbCompatibility);
+        dl.push(DisplayCmd::DrawGeometry {
+            shape: Shape::rect(0.0, 0.0, 80.0, 80.0),
+            fill: Some(PaintFill::LinearGradient {
+                rect: Rect::new(0.0, 0.0, 80.0, 80.0),
+                gradient: LinearGradient {
+                    angle_deg,
+                    stops: vec![
+                        GradientStop {
+                            offset: 0.0,
+                            color: Color::rgba(255, 0, 0, 255),
+                        },
+                        GradientStop {
+                            offset: 1.0,
+                            color: Color::rgba(0, 0, 255, 255),
+                        },
+                    ],
+                },
+            }),
+            stroke: None,
+            shadow: None,
+            antialias: false,
+        });
+        dl
+    };
+    let grad90 = make_grad(90.0);
+    let cpu_g90 = cpu.render(&grad90).unwrap();
+    let (gpu_g90, _) = gpu
+        .render_offscreen_readback(&gpu_ctx, &grad90, &fonts, 1.0, None)
+        .unwrap();
+    for (label, img) in [("CPU", &cpu_g90), ("GPU", &gpu_g90)] {
+        // 90° vertical: top is red, bottom is blue!
+        let top = img.pixel(40, 4);
+        let bot = img.pixel(40, 75);
+        assert!(
+            top[0] > 200 && top[2] < 40 && bot[2] > 200 && bot[0] < 40,
+            "{label} 90-deg gradient must run top-red to bottom-blue: top={:?}, bot={:?}",
+            top,
+            bot
+        );
+    }
+
+    // NineSliceCenter::Tile vs Stretch
+    let mut tile_tex = CpuImage::new(16, 16);
+    for y in 0..16u32 {
+        for x in 0..16u32 {
+            let border = !(4..12).contains(&x) || !(4..12).contains(&y);
+            let px = if border {
+                [80, 80, 80, 255]
+            } else if x < 8 {
+                [255, 255, 255, 255]
+            } else {
+                [0, 0, 0, 255]
+            };
+            let off = ((y * 16 + x) * 4) as usize;
+            tile_tex.rgba[off..off + 4].copy_from_slice(&px);
+        }
+    }
+    let tile_h = ResourceHandle::new(51, 1);
+    gpu.upload_rgba_texture(
+        &gpu_ctx.device,
+        &gpu_ctx.queue,
+        tile_h,
+        16,
+        16,
+        &tile_tex.rgba,
+    );
+    let mut cpu_img_renderer = CpuReferenceRenderer::new(&fonts);
+    cpu_img_renderer.register_image(tile_h, tile_tex);
+
+    let make_ns_dl = |center: NineSliceCenter| {
+        let mut dl = DisplayList::new(40.0, 24.0, ColorProfile::SrgbCompatibility);
+        dl.push(DisplayCmd::DrawImage {
+            texture: tile_h,
+            src_rect: Rect::new(0.0, 0.0, 16.0, 16.0),
+            dst_rect: Rect::new(0.0, 0.0, 40.0, 24.0),
+            tint: Color::WHITE,
+            nine_slice: Some(NineSlice {
+                margins: [4, 4, 4, 4],
+                center,
+            }),
+        });
+        dl
+    };
+    let cpu_tile = cpu_img_renderer
+        .render(&make_ns_dl(NineSliceCenter::Tile))
+        .unwrap();
+    let cpu_stretch = cpu_img_renderer
+        .render(&make_ns_dl(NineSliceCenter::Stretch))
+        .unwrap();
+    let (gpu_tile, _) = gpu
+        .render_offscreen_readback(
+            &gpu_ctx,
+            &make_ns_dl(NineSliceCenter::Tile),
+            &fonts,
+            1.0,
+            None,
+        )
+        .unwrap();
+    let (gpu_stretch, _) = gpu
+        .render_offscreen_readback(
+            &gpu_ctx,
+            &make_ns_dl(NineSliceCenter::Stretch),
+            &fonts,
+            1.0,
+            None,
+        )
+        .unwrap();
+    // In center (x=4..36, width=32 = 4 tiles of 8px each): tile repeats white(4..8), black(8..12), white(12..16)!
+    // Stretch has white across 4..20, so at x=10, tile is dark and stretch is bright!
+    for (label, tiled, stretched) in [
+        ("CPU", &cpu_tile, &cpu_stretch),
+        ("GPU", &gpu_tile, &gpu_stretch),
+    ] {
+        assert!(
+            tiled.pixel(10, 12)[0] < 40 && stretched.pixel(10, 12)[0] > 200,
+            "{label} NineSliceCenter::Tile must repeat (x=10 tiled={:?}, stretch={:?})",
+            tiled.pixel(10, 12),
+            stretched.pixel(10, 12)
+        );
+    }
+
+    // Material ABI validation: valid WGSL missing fs_main rejected!
+    let bad_abi_wgsl = r#"
+        @vertex fn vs_main(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+            return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        }
+    "#;
+    assert_eq!(
+        err_code(validate_wgsl_material(bad_abi_wgsl).unwrap_err()),
+        "material_abi_error"
+    );
+
+    // -------------------------------------------------------------------------
+    // P1.11: Bold weight + max_width wrapping + single-frame multi-page atlas rollover
+    // -------------------------------------------------------------------------
+    let shaped_reg =
+        fonts.shape_text_styled("Axiom UI Framework", "sans-serif", 18.0, 400, None, 1.0);
+    let shaped_bold =
+        fonts.shape_text_styled("Axiom UI Framework", "sans-serif", 18.0, 700, None, 1.0);
+    let shaped_wrap = fonts.shape_text_styled(
+        "Axiom UI Framework wraps onto multiple lines cleanly",
+        "sans-serif",
+        18.0,
+        400,
+        Some(90.0),
+        1.0,
+    );
+    assert!(shaped_bold.width > shaped_reg.width);
+    assert!(shaped_wrap.height > shaped_reg.height * 1.8);
+
+    // Force >1 atlas page within ONE single frame (1024x1024 page holds ~64 glyphs at 130px -> 95 distinct glyphs rolls to page 2!)
+    let mut big_glyph_dl = DisplayList::new(256.0, 256.0, ColorProfile::SrgbCompatibility);
+    let mut lots_of_chars = String::new();
+    for cp in 0x4E00u32..0x4E60u32 {
+        if let Some(c) = char::from_u32(cp) {
+            lots_of_chars.push(c);
+        }
+    }
+    for cp in b'!'..=b'~' {
+        lots_of_chars.push(cp as char);
+    }
+    big_glyph_dl.push(DisplayCmd::DrawGlyphRun {
+        font_family: "sans-serif".into(),
+        text: "A".into(),
+        x: 10.0,
+        y: 80.0,
+        size: 130.0,
+        weight: 400,
+        color: Color::WHITE,
+        align: TextAlign::Left,
+        max_width: None,
+        glyphs: vec![],
+    });
+    big_glyph_dl.push(DisplayCmd::DrawGlyphRun {
+        font_family: "sans-serif".into(),
+        text: lots_of_chars,
+        x: 10.0,
+        y: 220.0,
+        size: 130.0,
+        weight: 700,
+        color: Color::rgba(255, 220, 80, 255),
+        align: TextAlign::Left,
+        max_width: None,
+        glyphs: vec![],
+    });
+    let (atlas_img, atlas_stats) = gpu
+        .render_offscreen_readback(&gpu_ctx, &big_glyph_dl, &fonts, 1.0, Some(Color::BLACK))
+        .unwrap();
+    assert!(
+        atlas_stats.atlas_pages >= 2,
+        "130px batch must roll over onto a 2nd atlas page without overwriting page 0, got {} pages",
+        atlas_stats.atlas_pages
+    );
+    // Early glyph 'A' from page 0 must STILL be visible and uncorrupted!
+    assert!(
+        count_bright_pixels(&atlas_img, 0, 0, 140, 140) > 200,
+        "early page-0 glyph must survive single-frame multi-page rollover"
+    );
+
+    // -------------------------------------------------------------------------
+    // P2.8: External surface sync fence + device recreation stale-handle rejection & recovery
+    // -------------------------------------------------------------------------
+    let ext_tex = gpu_ctx.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("ext_test_tex"),
+        size: wgpu::Extent3d {
+            width: 16,
+            height: 16,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let mut green_rgba = vec![0u8; 16 * 16 * 4];
+    for px in green_rgba.as_chunks_mut::<4>().0 {
+        *px = [20, 220, 40, 255];
+    }
+    gpu_ctx.queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &ext_tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &green_rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(16 * 4),
+            rows_per_image: Some(16),
+        },
+        wgpu::Extent3d {
+            width: 16,
+            height: 16,
+            depth_or_array_layers: 1,
+        },
+    );
+    let ext_h = ResourceHandle::new(77, 1);
+    gpu.bind_external_surface_ex(
+        &gpu_ctx.device,
+        ext_h,
+        &ext_tex.create_view(&Default::default()),
+        16,
+        16,
+        ColorProfile::SrgbCompatibility,
+        5,
+    );
+    let make_ext_dl = |fence: u64| {
+        let mut dl = DisplayList::new(32.0, 32.0, ColorProfile::SrgbCompatibility);
+        dl.push(DisplayCmd::DrawExternalSurface {
+            surface: ext_h,
+            src_rect: Rect::new(0.0, 0.0, 16.0, 16.0),
+            dst_rect: Rect::new(0.0, 0.0, 32.0, 32.0),
+            color_profile: ColorProfile::SrgbCompatibility,
+            sync_fence: fence,
+        });
+        dl
+    };
+    assert_eq!(
+        err_code(
+            gpu.render_offscreen_readback(&gpu_ctx, &make_ext_dl(4), &fonts, 1.0, None)
+                .unwrap_err()
+        ),
+        "stale_sync_fence"
+    );
+    let (ext_img, _) = gpu
+        .render_offscreen_readback(&gpu_ctx, &make_ext_dl(5), &fonts, 1.0, None)
+        .unwrap();
+    assert!(ext_img.pixel(16, 16)[1] > 200 && ext_img.pixel(16, 16)[0] < 40);
+
+    // Simulate device loss/recreation: old handle must fail preflight until rebound!
+    gpu.on_device_recreated();
+    assert_eq!(
+        err_code(
+            gpu.render_offscreen_readback(&gpu_ctx, &make_ext_dl(6), &fonts, 1.0, None)
+                .unwrap_err()
+        ),
+        "stale_device_resource"
+    );
+    gpu.bind_external_surface_ex(
+        &gpu_ctx.device,
+        ext_h,
+        &ext_tex.create_view(&Default::default()),
+        16,
+        16,
+        ColorProfile::SrgbCompatibility,
+        6,
+    );
+    let (ext_recovered, _) = gpu
+        .render_offscreen_readback(&gpu_ctx, &make_ext_dl(6), &fonts, 1.0, None)
+        .unwrap();
+    assert!(ext_recovered.pixel(16, 16)[1] > 200);
 }

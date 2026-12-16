@@ -60,6 +60,57 @@ impl CpuImage {
             .map_err(|e| UiError::code("png_error", format!("png write: {e}")))?;
         Ok(())
     }
+
+    /// Load a PNG image from disk as straight RGBA8 pixels (`P2.10` real asset loading).
+    pub fn load_png(path: &Path) -> Result<Self, UiError> {
+        let file = std::fs::File::open(path)
+            .map_err(|e| UiError::code("io_error", format!("open {}: {e}", path.display())))?;
+        let mut dec = png::Decoder::new(file);
+        dec.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
+        let mut reader = dec
+            .read_info()
+            .map_err(|e| UiError::code("png_error", format!("png info {}: {e}", path.display())))?;
+        let mut buf = vec![0u8; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut buf).map_err(|e| {
+            UiError::code("png_error", format!("png decode {}: {e}", path.display()))
+        })?;
+        let bytes = &buf[..info.buffer_size()];
+        let rgba = match info.color_type {
+            png::ColorType::Rgba => bytes.to_vec(),
+            png::ColorType::Rgb => {
+                let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+                for px in bytes.as_chunks::<3>().0 {
+                    out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+                }
+                out
+            }
+            png::ColorType::GrayscaleAlpha => {
+                let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+                for px in bytes.as_chunks::<2>().0 {
+                    out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+                }
+                out
+            }
+            png::ColorType::Grayscale => {
+                let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+                for &g in bytes {
+                    out.extend_from_slice(&[g, g, g, 255]);
+                }
+                out
+            }
+            other => {
+                return Err(UiError::code(
+                    "png_error",
+                    format!("unsupported PNG color type {other:?}"),
+                ))
+            }
+        };
+        Ok(Self {
+            width: info.width,
+            height: info.height,
+            rgba,
+        })
+    }
 }
 
 /// Internal premultiplied floating-point buffer in either sRGB or Linear working space.
@@ -252,17 +303,18 @@ impl<'a> CpuReferenceRenderer<'a> {
                     }
                 }
                 DisplayCmd::Layer {
+                    bounds,
                     opacity,
                     blend,
                     mask,
                     filters,
                     children,
-                    ..
                 } => {
                     let mut off = FloatCanvas::new(canvas.width, canvas.height, canvas.profile);
                     // Isolated children render with current transform & clip stack
                     self.visit(&mut off, children, world, clips);
-                    // Content filters (blur / brightness)
+                    // Content filters (blur / brightness) & bounded BackdropBlur (`P1.10`)
+                    let mut backdrop_blur_px = 0usize;
                     for f in filters {
                         match *f {
                             FilterOp::Blur { radius } if radius > 0.5 => {
@@ -279,9 +331,49 @@ impl<'a> CpuReferenceRenderer<'a> {
                                 }
                             }
                             FilterOp::BackdropBlur { radius } if radius > 0.5 => {
-                                apply_box_blur(canvas, (radius * self.dpi_scale).round() as usize);
+                                backdrop_blur_px = backdrop_blur_px
+                                    .max((radius * self.dpi_scale).round() as usize);
                             }
                             _ => {}
+                        }
+                    }
+                    // Apply BackdropBlur strictly inside the layer's bounds/mask without mutating outside!
+                    if backdrop_blur_px > 0 {
+                        let mut blurred_bg = canvas.clone();
+                        apply_box_blur(&mut blurred_bg, backdrop_blur_px);
+                        let inv_opt = world.inverse();
+                        let layer_box = bounds.map(|b| world.transform_rect_bounds(b));
+                        for y in 0..canvas.height {
+                            for x in 0..canvas.width {
+                                let in_bounds = layer_box.is_none_or(|r| {
+                                    (x as f32) >= r.x
+                                        && (x as f32) < r.right()
+                                        && (y as f32) >= r.y
+                                        && (y as f32) < r.bottom()
+                                });
+                                if !in_bounds {
+                                    continue;
+                                }
+                                let mask_cov = match (mask, inv_opt) {
+                                    (Some(ms), Some(inv)) => shape_coverage(
+                                        ms,
+                                        FillRule::EvenOdd,
+                                        inv,
+                                        x as f32,
+                                        y as f32,
+                                    ),
+                                    _ => 1.0,
+                                };
+                                if mask_cov > 0.0 {
+                                    let idx = (y * canvas.width + x) as usize;
+                                    let bpx = blurred_bg.data[idx];
+                                    let orig = canvas.data[idx];
+                                    for c in 0..4 {
+                                        canvas.data[idx][c] =
+                                            orig[c] * (1.0 - mask_cov) + bpx[c] * mask_cov;
+                                    }
+                                }
+                            }
                         }
                     }
                     // Destination-in alpha mask (clears outside mask, preserves inside)
@@ -407,9 +499,11 @@ impl<'a> CpuReferenceRenderer<'a> {
                     x,
                     y,
                     size,
+                    weight,
                     color,
                     align,
-                    ..
+                    max_width,
+                    glyphs,
                 } => {
                     self.raster_text(
                         canvas,
@@ -418,8 +512,11 @@ impl<'a> CpuReferenceRenderer<'a> {
                         *x,
                         *y,
                         *size,
+                        *weight,
                         *color,
                         *align,
+                        *max_width,
+                        glyphs,
                         world,
                         clips,
                     );
@@ -525,10 +622,12 @@ impl<'a> CpuReferenceRenderer<'a> {
                     PaintFill::Solid(c) => *c,
                     PaintFill::LinearGradient { rect, gradient } => {
                         let lp = inv.transform_point([px, py]);
-                        let dx = rect.w.max(1e-4);
-                        let dy = rect.h.max(1e-4);
-                        let t =
-                            ((lp[0] - rect.x) * dx + (lp[1] - rect.y) * dy) / (dx * dx + dy * dy);
+                        let t = crate::tessellate::project_gradient_t(
+                            lp[0],
+                            lp[1],
+                            *rect,
+                            gradient.angle_deg,
+                        );
                         gradient.sample(t)
                     }
                 };
@@ -651,13 +750,18 @@ impl<'a> CpuReferenceRenderer<'a> {
         x: f32,
         y: f32,
         size: f32,
+        weight: u16,
         color: Color,
         align: TextAlign,
+        max_width: Option<f32>,
+        glyphs: &[axiom_ui_core::GlyphItem],
         world: Affine2D,
         clips: &[ClipEntry],
     ) {
         let scale_est = world.determinant().abs().sqrt().max(0.5);
-        let shaped = self.fonts.shape_line(text, font_family, size, scale_est);
+        let shaped =
+            self.fonts
+                .shape_text_styled(text, font_family, size, weight, max_width, scale_est);
         let anchor = world.transform_point([x, y]);
         let start_x = match align {
             TextAlign::Left => anchor[0],
@@ -667,9 +771,13 @@ impl<'a> CpuReferenceRenderer<'a> {
         // Middle baseline matches Canvas `textBaseline = 'middle'` (v0.5 skins)
         let baseline_y = anchor[1] + shaped.ascent * 0.35;
 
-        for g in &shaped.glyphs {
-            let gx0 = (start_x + g.x + g.raster.offset_x).round() as i32;
-            let gy0 = (baseline_y + g.y + g.raster.offset_y).round() as i32;
+        for (idx, g) in shaped.glyphs.iter().enumerate() {
+            let (ox, oy) = glyphs
+                .get(idx)
+                .map(|gi| (gi.x * scale_est, gi.y * scale_est))
+                .unwrap_or((g.x, g.y));
+            let gx0 = (start_x + ox + g.raster.offset_x).round() as i32;
+            let gy0 = (baseline_y + oy + g.raster.offset_y).round() as i32;
             for ry in 0..g.raster.height {
                 let py = gy0 + ry as i32;
                 if py < 0 || py >= canvas.height as i32 {
@@ -806,7 +914,29 @@ impl<'a> CpuReferenceRenderer<'a> {
                     (dy[row + 1] - dy[row]).max(0.0),
                 );
                 if sr.is_positive() && dr.is_positive() {
-                    self.raster_image_blit(canvas, img, sr, dr, tint, world, clips);
+                    if row == 1 && col == 1 && ns.center == NineSliceCenter::Tile {
+                        let mut ty = dr.y;
+                        while ty < dr.bottom() - 0.01 {
+                            let th = (dr.bottom() - ty).min(sr.h);
+                            let mut tx = dr.x;
+                            while tx < dr.right() - 0.01 {
+                                let tw = (dr.right() - tx).min(sr.w);
+                                self.raster_image_blit(
+                                    canvas,
+                                    img,
+                                    Rect::new(sr.x, sr.y, tw, th),
+                                    Rect::new(tx, ty, tw, th),
+                                    tint,
+                                    world,
+                                    clips,
+                                );
+                                tx += sr.w;
+                            }
+                            ty += sr.h;
+                        }
+                    } else {
+                        self.raster_image_blit(canvas, img, sr, dr, tint, world, clips);
+                    }
                 }
             }
         }
@@ -823,7 +953,7 @@ fn in_clips(clips: &[ClipEntry], px: f32, py: f32) -> bool {
     true
 }
 
-fn shape_coverage(shape: &Shape, rule: FillRule, inv: Affine2D, x: f32, y: f32) -> f32 {
+pub(crate) fn shape_coverage(shape: &Shape, rule: FillRule, inv: Affine2D, x: f32, y: f32) -> f32 {
     // 2x2 subpixel supersampling for clean AA edges while keeping interiors exact (1.0)
     const OFFSETS: [(f32, f32); 4] = [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)];
     let mut hits = 0u32;

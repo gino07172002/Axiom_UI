@@ -470,20 +470,18 @@ impl Length {
 }
 
 pub fn format_compact_f32(v: f32) -> String {
-    if (v - v.round()).abs() < 1e-6 {
-        format!("{}", v.round() as i64)
+    if v.is_finite() && v.fract() == 0.0 && v.abs() < 1e7 {
+        format!("{}", v as i64)
     } else {
-        let s = format!("{v:.4}");
-        s.trim_end_matches('0').trim_end_matches('.').to_string()
+        v.to_string()
     }
 }
 
 pub fn format_compact_f64(v: f64) -> String {
-    if (v - v.round()).abs() < 1e-9 && v.abs() < 1e15 {
-        format!("{}", v.round() as i64)
+    if v.is_finite() && v.fract() == 0.0 && v.abs() < 1e15 {
+        format!("{}", v as i64)
     } else {
-        let s = format!("{v:.6}");
-        s.trim_end_matches('0').trim_end_matches('.').to_string()
+        v.to_string()
     }
 }
 

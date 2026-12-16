@@ -1,13 +1,14 @@
-//! M6 Native Release Performance & Token Benchmark Harness (`PERF-02`, `AI-02`).
+//! M6 Native Release Performance & Byte-Heuristic Proxy Benchmark Harness (`PERF-02`, `AI-02`).
 //!
 //! Run in RELEASE mode:
 //!   `cargo run --release -p axiom-ui-widgets --example m6_benchmarks --offline`
 //!
-//! Measures 600+ release frames after warm-up on real hardware GPU + CPU, writing
-//! reproducible JSON reports to `docs/evidence/m6/perf_release_report.json` and
-//! `docs/evidence/m6/token_report.json`.
+//! Measures 600+ release frames after warm-up on real hardware GPU + CPU, keeping all 1,000
+//! animations genuinely active across all 600 frames, measuring real retained `mounted_rows`,
+//! recording Windows peak working-set memory, enforcing explicit budgets, and applying real
+//! local patches through `DocumentStore::apply_patch_aul`.
 
-use axiom_ui_authoring::compile_aul;
+use axiom_ui_authoring::{compile_aul, DocumentStore};
 use axiom_ui_core::{
     AnimComposeMode, AnimationEngine, Catalog, ClockDomain, Color, Easing, HeuristicTextMeasurer,
     IncrementalScene, LayoutNode, LayoutRegistry, Length, Rect, TypedValue, Vec3,
@@ -42,8 +43,10 @@ fn stats_ms(samples: &mut [f64]) -> serde_json::Value {
     })
 }
 
-fn regex_cl100k_style_tokens(s: &str) -> usize {
-    let mut tokens = 0usize;
+/// Local byte/identifier heuristic proxy counter (`P2.12`).
+/// Explicitly NOT a BPE LLM model tokenizer (no merge table / vocabulary).
+fn byte_heuristic_proxy_units(s: &str) -> usize {
+    let mut units = 0usize;
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -59,19 +62,69 @@ fn regex_cl100k_style_tokens(s: &str) -> usize {
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
-            tokens += (i - start).div_ceil(6);
+            units += (i - start).div_ceil(6);
         } else if b.is_ascii_digit() {
             let start = i;
             while i < bytes.len() && bytes[i].is_ascii_digit() {
                 i += 1;
             }
-            tokens += (i - start).div_ceil(3);
+            units += (i - start).div_ceil(3);
         } else {
-            tokens += 1;
+            units += 1;
             i += 1;
         }
     }
-    tokens
+    units
+}
+
+#[cfg(windows)]
+fn process_peak_working_set_mib() -> Option<f64> {
+    #[repr(C)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn K32GetProcessMemoryInfo(
+            process: *mut std::ffi::c_void,
+            ppsmem_counters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+    }
+    let mut counters = ProcessMemoryCounters {
+        cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+        page_fault_count: 0,
+        peak_working_set_size: 0,
+        working_set_size: 0,
+        quota_peak_paged_pool_usage: 0,
+        quota_paged_pool_usage: 0,
+        quota_peak_non_paged_pool_usage: 0,
+        quota_non_paged_pool_usage: 0,
+        pagefile_usage: 0,
+        peak_pagefile_usage: 0,
+    };
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+    if ok != 0 {
+        let mib = counters.peak_working_set_size as f64 / (1024.0 * 1024.0);
+        Some((mib * 100.0).round() / 100.0)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+fn process_peak_working_set_mib() -> Option<f64> {
+    None
 }
 
 fn main() {
@@ -160,6 +213,7 @@ fn main() {
     gpu_ctx.device.poll(wgpu::Maintain::Wait);
 
     let mut gpu_cpu_ms = Vec::with_capacity(600);
+    let mut gpu_wall_sync_ms = Vec::with_capacity(600);
     let mut last_draw_calls = 0u32;
     let mut last_tris = 0u32;
     let mut last_offscreen_bytes = 0u64;
@@ -176,12 +230,15 @@ fn main() {
                 Some(Color::rgb(30, 32, 36)),
             )
             .unwrap();
-        gpu_cpu_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        let cpu_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        gpu_ctx.device.poll(wgpu::Maintain::Wait);
+        let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        gpu_cpu_ms.push(cpu_ms);
+        gpu_wall_sync_ms.push(wall_ms);
         last_draw_calls = st.draw_calls;
         last_tris = st.triangles;
         last_offscreen_bytes = st.offscreen_bytes;
     }
-    gpu_ctx.device.poll(wgpu::Maintain::Wait);
 
     // -------------------------------------------------------------------------
     // Workload B: 10,000 mounted nodes incremental 120Hz telemetry update (600 ticks)
@@ -223,7 +280,8 @@ fn main() {
     }
 
     // -------------------------------------------------------------------------
-    // Workload C: 1,000 concurrent animations stepped for 600 frames
+    // Workload C: 1,000 concurrent animations SUSTAINED ACTIVE across all 600 frames (`P1.15`)
+    // Retargeting every 30 frames prevents springs from settling early on frame 50!
     // -------------------------------------------------------------------------
     let mut anim = AnimationEngine::new();
     for i in 0..1000 {
@@ -245,14 +303,25 @@ fn main() {
         );
     }
     let mut anim_ms = Vec::with_capacity(600);
-    for _ in 0..600 {
+    for frame in 0..600usize {
+        if frame > 0 && frame % 30 == 0 {
+            let next_target = if (frame / 30) % 2 == 0 { 1.0 } else { 0.0 };
+            for i in 0..1000 {
+                anim.retarget(&format!("a{i}"), next_target, 10_000.0);
+            }
+        }
         let t0 = Instant::now();
         anim.step(16.666, 16.666);
         anim_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
     }
+    let anim_active_end = anim.active_count();
+    assert_eq!(
+        anim_active_end, 1000,
+        "all 1,000 animations must remain genuinely active at frame 600, got {anim_active_end}"
+    );
 
     // -------------------------------------------------------------------------
-    // Workload D: 100,000-row virtual list scrolling (600 frames)
+    // Workload D: 100,000-row virtual list scrolling (600 frames, real retained `mounted_rows`)
     // -------------------------------------------------------------------------
     let keys: Vec<String> = (0..100_000).map(|i| format!("row_{i:06}")).collect();
     let mut vlist = VirtualListController::new(keys, 24.0, 480.0, 3);
@@ -261,10 +330,34 @@ fn main() {
     for f in 0..600 {
         let t0 = Instant::now();
         vlist.set_scroll((f * 371) as f32);
-        let vis = vlist.visible_indices();
+        let mounted_now = vlist.mounted_rows.len();
         virt_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
-        max_mounted = max_mounted.max(vis.len());
+        max_mounted = max_mounted.max(mounted_now);
     }
+    assert!(
+        max_mounted <= 27 && max_mounted > 0,
+        "virtual list retained mounted_rows must stay <= 27, got {max_mounted}"
+    );
+
+    let peak_rss_mib = process_peak_working_set_mib();
+    let cpu_encode_stats = stats_ms(&mut gpu_cpu_ms);
+    let gpu_wall_stats = stats_ms(&mut gpu_wall_sync_ms);
+    let inc_stats = stats_ms(&mut inc_ms);
+    let anim_stats = stats_ms(&mut anim_ms);
+    let virt_stats = stats_ms(&mut virt_ms);
+
+    // Enforce explicit release budgets (`P1.15`)
+    assert_eq!(total_layout_recomputes, 0);
+    let inc_p95 = inc_stats["p95_ms"].as_f64().unwrap();
+    let anim_p95 = anim_stats["p95_ms"].as_f64().unwrap();
+    assert!(
+        inc_p95 < 4.0,
+        "10k incremental p95 exceeded 4.0ms: {inc_p95}"
+    );
+    assert!(
+        anim_p95 < 2.0,
+        "1k sustained animations p95 exceeded 2.0ms: {anim_p95}"
+    );
 
     let perf_report = json!({
         "build_profile": build_profile,
@@ -273,19 +366,32 @@ fn main() {
         "gpu_backend": gpu_ctx.backend,
         "gpu_timestamps_supported_by_adapter": gpu_ctx.supports_timestamps,
         "gpu_timestamp_readback": "not_enabled_in_offscreen_loop",
-        "studio_editor_1080p_cpu_encode": stats_ms(&mut gpu_cpu_ms),
+        "process_peak_working_set_mib": peak_rss_mib,
+        "studio_editor_1080p_cpu_encode": cpu_encode_stats,
+        "studio_editor_1080p_cpu_plus_gpu_sync_wait": gpu_wall_stats,
         "studio_editor_draw_calls": last_draw_calls,
         "studio_editor_triangles": last_tris,
         "studio_editor_offscreen_bytes": last_offscreen_bytes,
         "incremental_10k_nodes_120hz": {
-            "timing": stats_ms(&mut inc_ms),
+            "timing": inc_stats,
             "total_layout_recomputes": total_layout_recomputes,
             "mounted_nodes": 10_000,
         },
-        "animations_1k_concurrent": stats_ms(&mut anim_ms),
+        "animations_1k_concurrent_sustained_600f": {
+            "timing": anim_stats,
+            "active_at_frame_600": anim_active_end,
+            "retarget_cadence_frames": 30,
+        },
         "virtual_list_100k_rows": {
-            "timing": stats_ms(&mut virt_ms),
+            "timing": virt_stats,
             "max_mounted_rows": max_mounted,
+        },
+        "budgets_checked": {
+            "virtual_list_max_mounted_le_27": max_mounted <= 27,
+            "animations_1k_active_at_frame_600": anim_active_end == 1000,
+            "incremental_zero_unrelated_relayout": total_layout_recomputes == 0,
+            "incremental_p95_lt_4ms": inc_p95 < 4.0,
+            "animations_p95_lt_2ms": anim_p95 < 2.0,
         },
     });
     std::fs::write(
@@ -299,7 +405,8 @@ fn main() {
     );
 
     // -------------------------------------------------------------------------
-    // Token Report (AI-02): Deterministic cl100k-style local tokenizer on identical IR
+    // Byte-Heuristic Proxy Report (`AI-02`, `P2.12`): honestly labeled proxy units +
+    // real applied local patches via `DocumentStore::apply_patch_aul`.
     // -------------------------------------------------------------------------
     let v02_dir =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/research/axiom-ui/fixtures/v02");
@@ -308,16 +415,16 @@ fn main() {
         let aul = std::fs::read_to_string(v02_dir.join(format!("{stem}.aul"))).unwrap();
         let (_, compiled) = compile_aul(stem, &aul, &catalog).unwrap();
         let compact_json = serde_json::to_string(&compiled.root).unwrap();
-        let aul_tok = regex_cl100k_style_tokens(&aul);
-        let json_tok = regex_cl100k_style_tokens(&compact_json);
-        let pct_saved = (1.0 - aul_tok as f64 / json_tok as f64) * 100.0;
+        let aul_units = byte_heuristic_proxy_units(&aul);
+        let json_units = byte_heuristic_proxy_units(&compact_json);
+        let pct_saved = (1.0 - aul_units as f64 / json_units as f64) * 100.0;
         fixture_rows.push(json!({
             "fixture": stem,
             "aul_bytes": aul.len(),
             "compact_json_bytes": compact_json.len(),
-            "aul_tokens": aul_tok,
-            "compact_json_tokens": json_tok,
-            "token_reduction_pct": (pct_saved * 10.0).round() / 10.0,
+            "aul_proxy_units": aul_units,
+            "compact_json_proxy_units": json_units,
+            "proxy_unit_reduction_pct": (pct_saved * 10.0).round() / 10.0,
         }));
     }
 
@@ -327,17 +434,27 @@ fn main() {
         for i in 0..n {
             aul.push_str(&format!("  Text #n{i} \"Item {i}\" w=120\n"));
         }
-        let patch = format!("patch document rev=0:\n  set #n{} w=240\n", n / 2);
+        let target_id = format!("n{}", n / 2);
+        let patch = format!("patch document rev=0:\n  set #{target_id} w=240\n");
+        // Actually compile & apply the local patch via DocumentStore (`P2.12`)
+        let mut store =
+            DocumentStore::from_aul(format!("scale_{n}"), &aul, catalog.clone()).unwrap();
+        let receipt = store.apply_patch_aul(&patch).unwrap();
+        assert_eq!(receipt.to_rev, 1);
         scaling_rows.push(json!({
             "nodes": n,
-            "full_aul_tokens": regex_cl100k_style_tokens(&aul),
-            "local_patch_tokens": regex_cl100k_style_tokens(&patch),
+            "applied_revision": receipt.to_rev,
+            "full_aul_bytes": aul.len(),
+            "local_patch_bytes": patch.len(),
+            "full_aul_proxy_units": byte_heuristic_proxy_units(&aul),
+            "local_patch_proxy_units": byte_heuristic_proxy_units(&patch),
         }));
     }
 
     let token_report = json!({
-        "tokenizer": "deterministic_cl100k_style_local_v1",
-        "disclaimer": "Deterministic local subword pre-tokenizer over identical compiled IR; live LLM API multi-run task benchmarks (o200k_base / agent repair loops) require external model execution and are tracked separately.",
+        "metric": "byte_heuristic_proxy_v1",
+        "is_real_bpe_tokenizer": false,
+        "disclaimer": "Local byte/identifier heuristic proxy counts (NOT an LLM BPE tokenizer) plus verified DocumentStore::apply_patch_aul execution; AI-02 remains Partial-native until a pinned BPE tokenizer and matched cold/warm external LLM task trials are measured.",
         "fixtures": fixture_rows,
         "local_patch_scaling": scaling_rows,
     });

@@ -327,6 +327,7 @@ pub fn parse_aul(
     let mut styles: IndexMap<String, StyleDef> = IndexMap::new();
     let mut components: IndexMap<String, ComponentDef> = IndexMap::new();
     let mut behaviors: IndexMap<String, BehaviorDef> = IndexMap::new();
+    let mut skins: IndexMap<String, axiom_ui_core::SkinDef> = IndexMap::new();
     let mut roots: Vec<IrNode> = Vec::new();
 
     for item in top {
@@ -392,6 +393,45 @@ pub fn parse_aul(
             behaviors.insert(beh.name.clone(), beh);
             continue;
         }
+        if let Some(rest) = item.text.strip_prefix("skin ") {
+            if !item.children.is_empty() {
+                return Err(UiError::with_span(
+                    "syntax_error",
+                    "'skin <name> <json>' must be a single line",
+                    item.span,
+                ));
+            }
+            let Some((name, json_str)) = rest.trim().split_once(' ') else {
+                return Err(UiError::with_span(
+                    "syntax_error",
+                    "expected 'skin <name> <json>'",
+                    item.span,
+                ));
+            };
+            let skin: axiom_ui_core::SkinDef =
+                serde_json::from_str(json_str.trim()).map_err(|e| {
+                    UiError::with_span("invalid_skin", format!("invalid skin JSON: {e}"), item.span)
+                })?;
+            if skin.name != name {
+                return Err(UiError::with_span(
+                    "invalid_skin",
+                    format!(
+                        "skin name mismatch: header '{name}' vs payload '{}'",
+                        skin.name
+                    ),
+                    item.span,
+                ));
+            }
+            if skins.contains_key(&skin.name) {
+                return Err(UiError::with_span(
+                    "duplicate_definition",
+                    format!("duplicate skin '{}'", skin.name),
+                    item.span,
+                ));
+            }
+            skins.insert(skin.name.clone(), skin);
+            continue;
+        }
         roots.push(parse_ir_node(&item, catalog)?);
     }
 
@@ -412,6 +452,7 @@ pub fn parse_aul(
     doc.styles = styles;
     doc.components = components;
     doc.behaviors = behaviors;
+    doc.skins = skins;
     Ok(doc)
 }
 
@@ -826,11 +867,23 @@ fn parse_ir_node(item: &IndentedNode, catalog: &Catalog) -> Result<IrNode, UiErr
             // Component calls may accept arbitrary parameter names; defer strict catalog check to compiler
             let (prop_k, prop_v) = parse_kv_prop(tok, item.span, catalog, false)?;
             if prop_k == "skin" {
-                if let PropValue::Literal(TypedValue::String(s)) = &prop_v {
-                    node.skin = Some(s.clone());
+                if let PropValue::Literal(TypedValue::String(s)) = prop_v {
+                    if node.skin.is_some() {
+                        return Err(UiError::with_span(
+                            "duplicate_property",
+                            format!("duplicate property 'skin' on '{}'", node.kind),
+                            item.span,
+                        ));
+                    }
+                    node.skin = Some(s);
+                } else if node.props.insert(prop_k.clone(), prop_v).is_some() {
+                    return Err(UiError::with_span(
+                        "duplicate_property",
+                        format!("duplicate property '{prop_k}' on '{}'", node.kind),
+                        item.span,
+                    ));
                 }
-            }
-            if node.props.insert(prop_k.clone(), prop_v).is_some() {
+            } else if node.props.insert(prop_k.clone(), prop_v).is_some() {
                 return Err(UiError::with_span(
                     "duplicate_property",
                     format!("duplicate property '{prop_k}' on '{}'", node.kind),
@@ -876,7 +929,13 @@ fn parse_ir_node(item: &IndentedNode, catalog: &Catalog) -> Result<IrNode, UiErr
             let mut st_props = IndexMap::new();
             for tok in &child_tokens[1..] {
                 let (pk, pv) = parse_kv_prop(tok, child.span, catalog, true)?;
-                st_props.insert(pk, pv);
+                if st_props.insert(pk.clone(), pv).is_some() {
+                    return Err(UiError::with_span(
+                        "duplicate_property",
+                        format!("duplicate property '{pk}' in state '{}'", st.as_str()),
+                        child.span,
+                    ));
+                }
             }
             node.states.push(StateRule {
                 state: st,
@@ -1112,7 +1171,16 @@ pub fn parse_kv_prop(
             span,
         ));
     }
-    let val = if let Some(b) = raw_val.strip_prefix('@') {
+    let val = if let Some(b) = raw_val.strip_prefix("@!") {
+        if !valid_binding_path(b) {
+            return Err(UiError::with_span(
+                "invalid_binding",
+                format!("invalid writable binding '{raw_val}'"),
+                span,
+            ));
+        }
+        PropValue::WritableBinding(b.to_string())
+    } else if let Some(b) = raw_val.strip_prefix('@') {
         if !valid_binding_path(b) {
             return Err(UiError::with_span(
                 "invalid_binding",
@@ -1122,7 +1190,7 @@ pub fn parse_kv_prop(
         }
         PropValue::Binding(b.to_string())
     } else if let Some(tok_name) = raw_val.strip_prefix('$') {
-        if !valid_ident(tok_name) {
+        if !valid_binding_path(tok_name) {
             return Err(UiError::with_span(
                 "invalid_token",
                 format!("invalid theme token '{raw_val}'"),
@@ -1164,7 +1232,16 @@ pub fn parse_kv_prop(
 }
 
 pub fn parse_generic_prop_value(raw: &str, span: SourceSpan) -> Result<PropValue, UiError> {
-    if let Some(b) = raw.strip_prefix('@') {
+    if let Some(b) = raw.strip_prefix("@!") {
+        if !valid_binding_path(b) {
+            return Err(UiError::with_span(
+                "invalid_binding",
+                format!("invalid writable binding '{raw}'"),
+                span,
+            ));
+        }
+        Ok(PropValue::WritableBinding(b.to_string()))
+    } else if let Some(b) = raw.strip_prefix('@') {
         if !valid_binding_path(b) {
             return Err(UiError::with_span(
                 "invalid_binding",
@@ -1174,7 +1251,7 @@ pub fn parse_generic_prop_value(raw: &str, span: SourceSpan) -> Result<PropValue
         }
         Ok(PropValue::Binding(b.to_string()))
     } else if let Some(tok_name) = raw.strip_prefix('$') {
-        if !valid_ident(tok_name) {
+        if !valid_binding_path(tok_name) {
             return Err(UiError::with_span(
                 "invalid_token",
                 format!("invalid theme token '{raw}'"),

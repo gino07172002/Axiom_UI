@@ -464,12 +464,62 @@ impl CompiledTemplate {
         Some(cur)
     }
 
-    /// Structural semantic equivalence ignoring source spans & revision numbers (`GRAM-02`).
+    /// Structural executable semantic equivalence ignoring source spans, revision numbers,
+    /// and compile-time style tables already lowered into `root` (`GRAM-02`).
     pub fn semantically_equal(&self, other: &Self) -> bool {
         self.schema_version == other.schema_version
             && self.theme == other.theme
+            && behaviors_semantically_equal(&self.behaviors, &other.behaviors)
+            && self.skins == other.skins
             && nodes_semantically_equal(&self.root, &other.root)
     }
+}
+
+#[allow(dead_code)]
+fn styles_semantically_equal(
+    a: &IndexMap<String, StyleDef>,
+    b: &IndexMap<String, StyleDef>,
+) -> bool {
+    a.len() == b.len()
+        && a.iter().all(|(k, sa)| {
+            b.get(k).is_some_and(|sb| {
+                sa.name == sb.name
+                    && sa.props == sb.props
+                    && states_semantically_equal(&sa.states, &sb.states)
+                    && transitions_semantically_equal(&sa.transitions, &sb.transitions)
+            })
+        })
+}
+
+fn behaviors_semantically_equal(
+    a: &IndexMap<String, BehaviorDef>,
+    b: &IndexMap<String, BehaviorDef>,
+) -> bool {
+    a.len() == b.len()
+        && a.iter().all(|(k, ba)| {
+            b.get(k).is_some_and(|bb| {
+                ba.name == bb.name
+                    && ba.args == bb.args
+                    && ba.private_state == bb.private_state
+                    && ba.handlers == bb.handlers
+            })
+        })
+}
+
+fn states_semantically_equal(a: &[StateRule], b: &[StateRule]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(x, y)| x.state == y.state && x.props == y.props)
+}
+
+fn transitions_semantically_equal(a: &[TransitionRule], b: &[TransitionRule]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.property == y.property
+                && (x.duration_ms - y.duration_ms).abs() < 1e-9
+                && x.easing == y.easing
+        })
 }
 
 pub fn nodes_semantically_equal(a: &IrNode, b: &IrNode) -> bool {
@@ -481,19 +531,16 @@ pub fn nodes_semantically_equal(a: &IrNode, b: &IrNode) -> bool {
         && a.props == b.props
         && a.bind == b.bind
         && a.action == b.action
-        && a.states.len() == b.states.len()
-        && a.states
-            .iter()
-            .zip(&b.states)
-            .all(|(x, y)| x.state == y.state && x.props == y.props)
-        && a.transitions.len() == b.transitions.len()
-        && a.transitions.iter().zip(&b.transitions).all(|(x, y)| {
-            x.property == y.property
-                && (x.duration_ms - y.duration_ms).abs() < 1e-6
-                && x.easing == y.easing
-        })
+        && states_semantically_equal(&a.states, &b.states)
+        && transitions_semantically_equal(&a.transitions, &b.transitions)
         && a.repeat == b.repeat
         && a.condition == b.condition
+        && a.behaviors.len() == b.behaviors.len()
+        && a.behaviors
+            .iter()
+            .zip(&b.behaviors)
+            .all(|(x, y)| x.name == y.name && x.fields == y.fields)
+        && a.handlers == b.handlers
         && a.skin == b.skin
         && a.children.len() == b.children.len()
         && a.children

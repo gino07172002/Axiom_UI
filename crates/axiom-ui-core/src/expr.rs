@@ -511,6 +511,16 @@ pub fn eval_expr(ast: &ExprAst, env: &ExprEnv) -> Result<ExprVal, UiError> {
     eval_inner(ast, env, &mut budget)
 }
 
+/// Evaluate an `ExprAst` sharing a caller-managed aggregate step budget across nested repeats
+/// and multi-command dispatches (`P1.7`).
+pub fn eval_expr_budgeted(
+    ast: &ExprAst,
+    env: &ExprEnv,
+    remaining_ops: &mut usize,
+) -> Result<ExprVal, UiError> {
+    eval_inner(ast, env, remaining_ops)
+}
+
 fn eval_inner(ast: &ExprAst, env: &ExprEnv, budget: &mut usize) -> Result<ExprVal, UiError> {
     if *budget == 0 {
         return Err(UiError::code(

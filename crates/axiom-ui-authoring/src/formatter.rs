@@ -5,8 +5,8 @@
 
 use axiom_ui_core::{
     types::{format_compact_f32, format_compact_f64},
-    AuthorDocument, BehaviorCmd, CompiledTemplate, IrNode, PropValue, RepeatSpec, StateRule,
-    TransitionRule, TypedValue,
+    AuthorDocument, BehaviorCmd, CompiledTemplate, Easing, IrNode, PropValue, RepeatSpec,
+    StateRule, TransitionRule, TypedValue,
 };
 
 /// Format an `AuthorDocument` to deterministic canonical AUL.
@@ -77,6 +77,11 @@ pub fn format_document(doc: &AuthorDocument) -> String {
         }
     }
 
+    for skin in doc.skins.values() {
+        let json_skin = serde_json::to_string(skin).unwrap_or_else(|_| "{}".into());
+        out.push_str(&format!("skin {} {json_skin}\n", skin.name));
+    }
+
     format_node(&doc.root, 0, &mut out);
     out
 }
@@ -86,6 +91,7 @@ pub fn format_compiled(tpl: &CompiledTemplate) -> String {
     let mut doc = AuthorDocument::new(&tpl.document_id, &tpl.theme, tpl.root.clone());
     doc.styles = tpl.styles.clone();
     doc.behaviors = tpl.behaviors.clone();
+    doc.skins = tpl.skins.clone();
     format_document(&doc)
 }
 
@@ -145,6 +151,12 @@ fn format_node(node: &IrNode, depth: usize, out: &mut String) {
     for (k, v) in &node.props {
         parts.push(format!("{k}={}", format_prop_value(v)));
     }
+    if let Some(skin) = &node.skin {
+        if !node.props.contains_key("skin") {
+            let quoted = serde_json::to_string(skin).unwrap_or_else(|_| format!("\"{skin}\""));
+            parts.push(format!("skin={quoted}"));
+        }
+    }
     if let Some(bind) = &node.bind {
         parts.push(format!("<-> {bind}"));
     }
@@ -200,8 +212,14 @@ fn format_state_rule(sr: &StateRule) -> String {
 }
 
 fn format_transition_rule(tr: &TransitionRule) -> String {
+    let easing = match tr.easing {
+        Easing::Linear => "linear",
+        Easing::EaseOutCubic => "ease-out",
+        Easing::EaseInOutCubic => "ease-in-out",
+        Easing::Spring => "spring",
+    };
     format!(
-        "transition {} {}ms",
+        "transition {} {}ms {easing}",
         tr.property,
         format_compact_f64(tr.duration_ms)
     )
@@ -220,7 +238,7 @@ pub fn format_prop_value(v: &PropValue) -> String {
     match v {
         PropValue::Literal(tv) => format_typed_value(tv),
         PropValue::Binding(path) => format!("@{path}"),
-        PropValue::WritableBinding(path) => format!("@{path}"),
+        PropValue::WritableBinding(path) => format!("@!{path}"),
         PropValue::ThemeToken(t) => format!("${t}"),
         PropValue::Expr(e) => format!("={e}"),
     }
@@ -244,7 +262,17 @@ pub fn format_typed_value(v: &TypedValue) -> String {
             format!("[{}]", items.join(","))
         }
         TypedValue::Gradient(g) => {
-            let stops: Vec<String> = g.stops.iter().map(|s| s.color.to_hex()).collect();
+            let stops: Vec<String> = g
+                .stops
+                .iter()
+                .map(|s| {
+                    format!(
+                        "{}@{}%",
+                        s.color.to_hex(),
+                        format_compact_f32(s.offset * 100.0)
+                    )
+                })
+                .collect();
             format!(
                 "linear({}deg,{})",
                 format_compact_f32(g.angle_deg),

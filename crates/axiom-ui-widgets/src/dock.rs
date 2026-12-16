@@ -51,7 +51,8 @@ pub struct FloatingPane {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DockWorkspace {
     pub v: u32,
-    pub main: DockNode,
+    #[serde(default)]
+    pub main: Option<DockNode>,
     #[serde(default)]
     pub windows: Vec<FloatingPane>,
 }
@@ -92,7 +93,7 @@ impl DockController {
     pub fn studio_default() -> Self {
         let ws = DockWorkspace {
             v: 1,
-            main: DockNode::Split {
+            main: Some(DockNode::Split {
                 axis: SplitAxis::Horizontal,
                 ratio: 0.18,
                 first: Box::new(DockNode::TabGroup {
@@ -119,20 +120,48 @@ impl DockController {
                         panes: vec!["Inspector".into(), "World".into()],
                     }),
                 }),
-            },
+            }),
             windows: Vec::new(),
         };
         Self::new(ws).unwrap()
     }
 
+    /// Compute pane rects across main surface AND floating windows (`P2.9`).
     pub fn compute_pane_rects(&self, bounds: Rect) -> IndexMap<String, Rect> {
         let mut out = IndexMap::new();
-        layout_dock_node(&self.workspace.main, bounds, &mut out);
+        if let Some(ref main) = self.workspace.main {
+            layout_dock_node(main, bounds, &mut out);
+        }
+        for w in &self.workspace.windows {
+            layout_dock_node(&w.root, w.bounds, &mut out);
+        }
         out
     }
 
+    /// Compute per-surface pane rects (`surface_id == 1` for main, `w.surface_id` for floating windows).
+    pub fn compute_surface_pane_rects(
+        &self,
+        main_bounds: Rect,
+    ) -> IndexMap<u64, IndexMap<String, Rect>> {
+        let mut per_surface = IndexMap::new();
+        if let Some(ref main) = self.workspace.main {
+            let mut m = IndexMap::new();
+            layout_dock_node(main, main_bounds, &mut m);
+            per_surface.insert(1, m);
+        }
+        for w in &self.workspace.windows {
+            let mut fm = IndexMap::new();
+            layout_dock_node(&w.root, w.bounds, &mut fm);
+            per_surface.insert(w.surface_id, fm);
+        }
+        per_surface
+    }
+
     pub fn select_tab(&mut self, pane_id: &str) -> bool {
-        select_tab_in_node(&mut self.workspace.main, pane_id)
+        self.workspace
+            .main
+            .as_mut()
+            .is_some_and(|m| select_tab_in_node(m, pane_id))
             || self
                 .workspace
                 .windows
@@ -141,7 +170,7 @@ impl DockController {
     }
 
     pub fn set_root_split_ratio(&mut self, new_ratio: f32) {
-        if let DockNode::Split { ref mut ratio, .. } = self.workspace.main {
+        if let Some(DockNode::Split { ref mut ratio, .. }) = self.workspace.main {
             *ratio = new_ratio.clamp(0.1, 0.9);
         }
     }
@@ -207,7 +236,7 @@ impl DockController {
             return Ok(());
         }
         let mut draft = self.workspace.clone();
-        if !remove_pane_from_workspace(&mut draft, pane_id) {
+        if !remove_pane_from_workspace(&mut draft, pane_id, false) {
             return Err(UiError::code(
                 "unknown_pane",
                 format!("unknown pane '{pane_id}'"),
@@ -240,7 +269,7 @@ impl DockController {
             ));
         }
         let mut draft = self.workspace.clone();
-        if !remove_pane_from_workspace(&mut draft, pane_id) {
+        if !remove_pane_from_workspace(&mut draft, pane_id, true) {
             return Err(UiError::code(
                 "unknown_pane",
                 format!("unknown pane '{pane_id}'"),
@@ -281,8 +310,16 @@ impl DockWorkspace {
                 format!("dock v={} != 1", self.v),
             ));
         }
+        if self.main.is_none() && self.windows.is_empty() {
+            return Err(UiError::code(
+                "empty_workspace",
+                "dock workspace must have either a main node or at least one floating window",
+            ));
+        }
         let mut seen = IndexSet::new();
-        validate_node(&self.main, &mut seen, 0)?;
+        if let Some(ref main) = self.main {
+            validate_node(main, &mut seen, 0)?;
+        }
         let mut surfaces = IndexSet::new();
         for w in &self.windows {
             if !surfaces.insert(w.surface_id) {
@@ -304,7 +341,9 @@ impl DockWorkspace {
 
     pub fn contains_pane(&self, pane_id: &str) -> bool {
         let mut seen = IndexSet::new();
-        let _ = validate_node(&self.main, &mut seen, 0);
+        if let Some(ref main) = self.main {
+            let _ = validate_node(main, &mut seen, 0);
+        }
         for w in &self.windows {
             let _ = validate_node(&w.root, &mut seen, 0);
         }
@@ -313,7 +352,9 @@ impl DockWorkspace {
 
     pub fn pane_count(&self) -> usize {
         let mut seen = IndexSet::new();
-        let _ = validate_node(&self.main, &mut seen, 0);
+        if let Some(ref main) = self.main {
+            let _ = validate_node(main, &mut seen, 0);
+        }
         for w in &self.windows {
             let _ = validate_node(&w.root, &mut seen, 0);
         }
@@ -437,11 +478,21 @@ fn remove_pane_from_node(node: &mut DockNode, pane_id: &str) -> RemoveOutcome {
             let Some(pos) = panes.iter().position(|p| p == pane_id) else {
                 return RemoveOutcome::NotFound;
             };
+            // Preserve active tab by pane ID when removing a sibling before the active tab (`P2.9`)
+            let prev_active_id = panes.get(*selected).cloned();
             panes.remove(pos);
             if panes.is_empty() {
                 RemoveOutcome::RemovedNowEmpty
             } else {
-                *selected = (*selected).min(panes.len() - 1);
+                if let Some(active_id) = prev_active_id {
+                    if let Some(new_idx) = panes.iter().position(|p| p == &active_id) {
+                        *selected = new_idx;
+                    } else {
+                        *selected = (*selected).min(panes.len() - 1);
+                    }
+                } else {
+                    *selected = (*selected).min(panes.len() - 1);
+                }
                 RemoveOutcome::RemovedStillValid
             }
         }
@@ -468,11 +519,23 @@ fn remove_pane_from_node(node: &mut DockNode, pane_id: &str) -> RemoveOutcome {
     }
 }
 
-fn remove_pane_from_workspace(ws: &mut DockWorkspace, pane_id: &str) -> bool {
-    match remove_pane_from_node(&mut ws.main, pane_id) {
-        RemoveOutcome::RemovedStillValid => return true,
-        RemoveOutcome::RemovedNowEmpty => return false, // Cannot empty main workspace completely
-        RemoveOutcome::NotFound => {}
+fn remove_pane_from_workspace(
+    ws: &mut DockWorkspace,
+    pane_id: &str,
+    allow_empty_main: bool,
+) -> bool {
+    if let Some(ref mut main) = ws.main {
+        match remove_pane_from_node(main, pane_id) {
+            RemoveOutcome::RemovedStillValid => return true,
+            RemoveOutcome::RemovedNowEmpty => {
+                if allow_empty_main || !ws.windows.is_empty() {
+                    ws.main = None;
+                    return true;
+                }
+                return false;
+            }
+            RemoveOutcome::NotFound => {}
+        }
     }
     let mut empty_idx = None;
     for (idx, w) in ws.windows.iter_mut().enumerate() {
@@ -547,8 +610,10 @@ fn insert_pane_into_workspace(
     target_pane: &str,
     zone: DropZone,
 ) -> bool {
-    if insert_pane_into_node(&mut ws.main, pane_id, target_pane, zone) {
-        return true;
+    if let Some(ref mut main) = ws.main {
+        if insert_pane_into_node(main, pane_id, target_pane, zone) {
+            return true;
+        }
     }
     for w in &mut ws.windows {
         if insert_pane_into_node(&mut w.root, pane_id, target_pane, zone) {

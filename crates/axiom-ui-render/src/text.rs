@@ -4,7 +4,7 @@
 //! (never bundling unlicensed system fonts into the repository) with a crisp bitmap fallback
 //! when no OS font is installed.
 
-use ab_glyph::{Font, FontArc, GlyphId, ScaleFont};
+use ab_glyph::{Font, FontArc, FontVec, GlyphId, ScaleFont};
 use axiom_ui_core::layout::TextMeasurer;
 use std::collections::HashMap;
 use std::path::Path;
@@ -45,6 +45,7 @@ struct GlyphCacheKey {
     font_index: usize,
     ch: char,
     px_size_tenths: u32,
+    bold: bool,
 }
 
 /// Native font stack supporting primary Latin/UI font, monospace font, and CJK fallback chain.
@@ -70,14 +71,16 @@ impl FontSystem {
     /// Load standard OS fonts (Latin UI + Monospace + CJK fallback) without redistributing them.
     pub fn with_system_defaults() -> Self {
         let mut sys = Self::empty();
-        // Priority order: clean UI sans-serif -> bold/alt -> CJK (Traditional/Simplified/Japanese/Korean) -> monospace
+        // Priority order: clean UI sans-serif -> CJK with verified TrueType glyf outlines -> monospace
         let candidates: &[(&str, &str)] = &[
             ("sans-serif", r"C:\Windows\Fonts\segoeui.ttf"),
             ("sans-serif", r"C:\Windows\Fonts\arial.ttf"),
-            ("cjk", r"C:\Windows\Fonts\NotoSansTC-VF.ttf"),
-            ("cjk", r"C:\Windows\Fonts\NotoSansJP-VF.ttf"),
             ("cjk", r"C:\Windows\Fonts\msjh.ttc"),
             ("cjk", r"C:\Windows\Fonts\meiryo.ttc"),
+            ("cjk", r"C:\Windows\Fonts\YuGothR.ttc"),
+            ("cjk", r"C:\Windows\Fonts\simhei.ttf"),
+            ("cjk", r"C:\Windows\Fonts\NotoSansTC-VF.ttf"),
+            ("cjk", r"C:\Windows\Fonts\NotoSansJP-VF.ttf"),
             ("monospace", r"C:\Windows\Fonts\consola.ttf"),
             ("monospace", r"C:\Windows\Fonts\CascadiaMono.ttf"),
             // Linux / macOS fallback paths for portable CI
@@ -118,8 +121,16 @@ impl FontSystem {
     pub fn load_font_bytes(&mut self, family: &str, bytes: Vec<u8>) -> Result<usize, String> {
         // Validate with `ttf-parser` first (index 0 covers both TTF/OTF and TTC collections)
         ttf_parser::Face::parse(&bytes, 0).map_err(|e| format!("invalid font bytes: {e}"))?;
-        let font =
-            FontArc::try_from_vec(bytes).map_err(|e| format!("ab_glyph load failed: {e}"))?;
+        let font_vec = FontVec::try_from_vec_and_index(bytes, 0)
+            .map_err(|e| format!("ab_glyph load failed: {e}"))?;
+        let font = FontArc::new(font_vec);
+        // Reject CJK candidate fonts whose glyphs cannot be outlined by ab_glyph (e.g. CFF2 VF)
+        if family == "cjk" {
+            let test_gid = font.glyph_id('原');
+            if test_gid.0 == 0 || font.outline_glyph(test_gid.with_scale(16.0)).is_none() {
+                return Err("CJK font does not provide outlineable TrueType glyphs".into());
+            }
+        }
         let idx = self.fonts.len();
         self.fonts.push((family.to_string(), font));
         Ok(idx)
@@ -146,25 +157,35 @@ impl FontSystem {
         out
     }
 
-    /// Visual bidi reordering: reverses contiguous RTL (Arabic/Hebrew) runs while keeping LTR runs intact (`REND-07`).
+    /// Cluster-preserving visual bidi reordering (`REND-07`, `P1.11`): reverses contiguous RTL
+    /// grapheme runs while keeping embedded LTR numeric sub-runs readable left-to-right.
     pub fn reorder_bidi_visual(text: &str) -> String {
         let mut out = String::with_capacity(text.len());
-        let mut rtl_buf: Vec<char> = Vec::new();
-        for ch in text.chars() {
-            if is_rtl_char(ch) {
-                rtl_buf.push(ch);
-            } else {
-                if !rtl_buf.is_empty() {
-                    for rc in rtl_buf.drain(..).rev() {
-                        out.push(rc);
-                    }
+        let mut rtl_runs: Vec<String> = Vec::new();
+        let mut cur_digits = String::new();
+        let flush_rtl = |runs: &mut Vec<String>, digits: &mut String, out: &mut String| {
+            if !digits.is_empty() {
+                runs.push(std::mem::take(digits));
+            }
+            for seg in runs.drain(..).rev() {
+                out.push_str(&seg);
+            }
+        };
+        for g in text.graphemes(true) {
+            let first = g.chars().next().unwrap_or(' ');
+            if is_rtl_char(first) {
+                if !cur_digits.is_empty() {
+                    rtl_runs.push(std::mem::take(&mut cur_digits));
                 }
-                out.push(ch);
+                rtl_runs.push(g.to_string());
+            } else if !rtl_runs.is_empty() && first.is_ascii_digit() {
+                cur_digits.push_str(g);
+            } else {
+                flush_rtl(&mut rtl_runs, &mut cur_digits, &mut out);
+                out.push_str(g);
             }
         }
-        for rc in rtl_buf.into_iter().rev() {
-            out.push(rc);
-        }
+        flush_rtl(&mut rtl_runs, &mut cur_digits, &mut out);
         out
     }
 
@@ -188,18 +209,43 @@ impl FontSystem {
         None
     }
 
-    fn rasterize_cached(&self, font_index: usize, ch: char, px_size: f32) -> RasterizedGlyph {
+    fn rasterize_cached(
+        &self,
+        font_index: usize,
+        ch: char,
+        px_size: f32,
+        bold: bool,
+    ) -> RasterizedGlyph {
         let key = GlyphCacheKey {
             font_index,
             ch,
             px_size_tenths: (px_size * 10.0).round().max(10.0) as u32,
+            bold,
         };
         if let Ok(guard) = self.cache.lock() {
             if let Some(hit) = guard.get(&key) {
                 return hit.clone();
             }
         }
-        let raster = self.rasterize_uncached(font_index, ch, px_size);
+        let mut raster = self.rasterize_uncached(font_index, ch, px_size);
+        if bold && raster.width > 0 && raster.height > 0 {
+            // Synthetic bold emboldening: widen by 1 px and max-blend horizontally
+            let nw = raster.width + 1;
+            let nh = raster.height;
+            let mut bold_alpha = vec![0u8; (nw * nh) as usize];
+            for y in 0..nh {
+                for x in 0..raster.width {
+                    let a = raster.alpha[(y * raster.width + x) as usize];
+                    let i0 = (y * nw + x) as usize;
+                    let i1 = (y * nw + x + 1) as usize;
+                    bold_alpha[i0] = bold_alpha[i0].max(a);
+                    bold_alpha[i1] = bold_alpha[i1].max(((a as u16 * 220) / 255) as u8);
+                }
+            }
+            raster.width = nw;
+            raster.alpha = bold_alpha;
+            raster.advance += 0.6;
+        }
         if let Ok(mut guard) = self.cache.lock() {
             if guard.len() > 8192 {
                 guard.clear();
@@ -285,7 +331,22 @@ impl FontSystem {
         logical_size: f32,
         dpi_scale: f32,
     ) -> ShapedLine {
+        self.shape_text_styled(text, font_family, logical_size, 400, None, dpi_scale)
+    }
+
+    /// Shape text with weight (bold >= 650) and optional `max_width` wrapping (`REND-07`, `P1.11`).
+    pub fn shape_text_styled(
+        &self,
+        text: &str,
+        font_family: &str,
+        logical_size: f32,
+        weight: u16,
+        max_width_logical: Option<f32>,
+        dpi_scale: f32,
+    ) -> ShapedLine {
         let px_size = (logical_size * dpi_scale).max(1.0);
+        let max_w_px = max_width_logical.map(|w| (w * dpi_scale).max(px_size));
+        let bold = weight >= 650;
         let visual = Self::reorder_bidi_visual(text);
 
         let ascent = self
@@ -304,50 +365,62 @@ impl FontSystem {
 
         let mut glyphs = Vec::new();
         let mut pen_x = 0.0f32;
+        let mut pen_y = 0.0f32;
+        let mut max_line_w = 0.0f32;
         let mut prev_pair: Option<(usize, GlyphId)> = None;
 
         for ch in visual.chars() {
-            if let Some((fidx, gid)) = self.resolve_font_for_char(font_family, ch) {
-                if let Some((prev_fidx, prev_gid)) = prev_pair {
-                    if prev_fidx == fidx {
-                        let kern = self.fonts[fidx].1.as_scaled(px_size).kern(prev_gid, gid);
-                        pen_x += kern;
-                    }
-                }
-                let raster = self.rasterize_cached(fidx, ch, px_size);
-                let adv = raster.advance;
-                glyphs.push(PositionedGlyph {
-                    font_index: fidx,
-                    ch,
-                    glyph_id: gid.0,
-                    x: pen_x,
-                    y: 0.0,
-                    advance: adv,
-                    raster,
-                });
-                pen_x += adv;
-                prev_pair = Some((fidx, gid));
-            } else {
-                let raster = self.rasterize_cached(usize::MAX, ch, px_size);
-                let adv = raster.advance;
-                glyphs.push(PositionedGlyph {
-                    font_index: usize::MAX,
-                    ch,
-                    glyph_id: 0,
-                    x: pen_x,
-                    y: 0.0,
-                    advance: adv,
-                    raster,
-                });
-                pen_x += adv;
+            if ch == '\n' {
+                max_line_w = max_line_w.max(pen_x);
+                pen_x = 0.0;
+                pen_y += line_height;
                 prev_pair = None;
+                continue;
             }
+            let (fidx, gid, raster) =
+                if let Some((fi, g)) = self.resolve_font_for_char(font_family, ch) {
+                    if let Some((prev_fidx, prev_gid)) = prev_pair {
+                        if prev_fidx == fi {
+                            let kern = self.fonts[fi].1.as_scaled(px_size).kern(prev_gid, g);
+                            pen_x += kern;
+                        }
+                    }
+                    let r = self.rasterize_cached(fi, ch, px_size, bold);
+                    (fi, g.0, r)
+                } else {
+                    let r = self.rasterize_cached(usize::MAX, ch, px_size, bold);
+                    (usize::MAX, 0, r)
+                };
+            let adv = raster.advance;
+            if let Some(limit) = max_w_px {
+                if pen_x > 0.0 && pen_x + adv > limit {
+                    max_line_w = max_line_w.max(pen_x);
+                    pen_x = 0.0;
+                    pen_y += line_height;
+                }
+            }
+            glyphs.push(PositionedGlyph {
+                font_index: fidx,
+                ch,
+                glyph_id: gid,
+                x: pen_x,
+                y: pen_y,
+                advance: adv,
+                raster,
+            });
+            pen_x += adv;
+            prev_pair = if fidx != usize::MAX {
+                Some((fidx, GlyphId(gid)))
+            } else {
+                None
+            };
         }
 
+        max_line_w = max_line_w.max(pen_x);
         ShapedLine {
             glyphs,
-            width: pen_x,
-            height: line_height,
+            width: max_line_w,
+            height: pen_y + line_height,
             ascent,
         }
     }

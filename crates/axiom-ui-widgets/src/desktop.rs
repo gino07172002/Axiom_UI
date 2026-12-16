@@ -494,15 +494,38 @@ impl PropertyGridModel {
 // 4. Studio Editor & Standalone Qt-like File Explorer GPU DisplayList Builders
 // ============================================================================
 
-/// Build a crisp Studio-density Unity/Qt-style Editor shell DisplayList (`DESK-01`, `SPECIFICATION.md` §10).
-/// Uses logical font 12–13px, 28px toolbar, 22px tree rows, 24px inspector rows, 1px borders,
-/// radius 0–2, and emits a transparent `ViewportHole` for the 3D Scene tab.
+/// Build a crisp Studio-density Unity/Qt-style Editor shell DisplayList (`DESK-01`, `SPECIFICATION.md` §10)
+/// with a simulated 3D perspective preview grid for standalone screenshots (no backing 3D swapchain).
 pub fn build_studio_editor_display_list(
     dock: &DockController,
     tree: &TreeViewModel,
     inspector: &PropertyGridModel,
     w: f32,
     h: f32,
+) -> DisplayList {
+    build_studio_editor_inner(dock, tree, inspector, w, h, false)
+}
+
+/// Production swapchain overlay builder (`P2.9`, `ADR-0014`): leaves every `ViewportHole`
+/// (`Scene`/`Game`) 100% transparent with zero opaque fill so the underlying 3D scene
+/// renders unoccluded when composited with `LoadOp::Load`.
+pub fn build_studio_editor_overlay_display_list(
+    dock: &DockController,
+    tree: &TreeViewModel,
+    inspector: &PropertyGridModel,
+    w: f32,
+    h: f32,
+) -> DisplayList {
+    build_studio_editor_inner(dock, tree, inspector, w, h, true)
+}
+
+fn build_studio_editor_inner(
+    dock: &DockController,
+    tree: &TreeViewModel,
+    inspector: &PropertyGridModel,
+    w: f32,
+    h: f32,
+    transparent_viewport_hole: bool,
 ) -> DisplayList {
     let mut dl = DisplayList::new(w, h, ColorProfile::SrgbCompatibility);
 
@@ -516,14 +539,16 @@ pub fn build_studio_editor_display_list(
     let c_text = Color::parse("#e2e4e9").unwrap();
     let c_muted = Color::parse("#8f95a1").unwrap();
 
-    // Backdrop
-    dl.push(DisplayCmd::DrawGeometry {
-        shape: Shape::rect(0.0, 0.0, w, h),
-        fill: Some(PaintFill::Solid(c_bg)),
-        stroke: None,
-        shadow: None,
-        antialias: false,
-    });
+    // Backdrop only for standalone preview; production overlay leaves 3D viewport holes transparent!
+    if !transparent_viewport_hole {
+        dl.push(DisplayCmd::DrawGeometry {
+            shape: Shape::rect(0.0, 0.0, w, h),
+            fill: Some(PaintFill::Solid(c_bg)),
+            stroke: None,
+            shadow: None,
+            antialias: false,
+        });
+    }
 
     // 1. MenuBar (24px)
     let menubar_h = 24.0;
@@ -668,7 +693,9 @@ pub fn build_studio_editor_display_list(
 
     // Draw each docked TabGroup container
     let mut drawn_groups = Vec::new();
-    collect_tab_groups(&dock.workspace.main, dock_bounds, &mut drawn_groups);
+    if let Some(ref main) = dock.workspace.main {
+        collect_tab_groups(main, dock_bounds, &mut drawn_groups);
+    }
     for (rect, selected, panes) in drawn_groups {
         let active_pane = &panes[selected.min(panes.len() - 1)];
         let is_scene_hole = dock.transparent_panes.contains(active_pane);
@@ -720,94 +747,108 @@ pub fn build_studio_editor_display_list(
 
         let body = Rect::new(rect.x, rect.y + 24.0, rect.w, (rect.h - 24.0).max(1.0));
         if is_scene_hole {
-            // Emit explicit ViewportHole + simulated dark 3D perspective grid overlay for screenshot clarity
             dl.push(DisplayCmd::ViewportHole {
                 id: active_pane.clone(),
                 rect: body,
             });
-            dl.push(DisplayCmd::DrawGeometry {
-                shape: Shape::rect(body.x, body.y, body.w, body.h),
-                fill: Some(PaintFill::Solid(Color::parse("#171c24").unwrap())),
-                stroke: Some(StrokeStyle {
-                    color: c_border,
-                    width: 1.0,
-                }),
-                shadow: None,
-                antialias: false,
-            });
-            // Subtle perspective grid lines
-            let grid_c = Color::parse("#283242").unwrap();
-            for i in 1..10 {
-                let gx = body.x + body.w * (i as f32 / 10.0);
-                dl.push(DisplayCmd::DrawLine {
-                    x1: gx,
-                    y1: body.y,
-                    x2: gx,
-                    y2: body.bottom(),
-                    stroke: StrokeStyle {
-                        color: grid_c,
+            if transparent_viewport_hole {
+                // Production overlay: border stroke ONLY, interior remains 100% transparent!
+                dl.push(DisplayCmd::DrawGeometry {
+                    shape: Shape::rect(body.x, body.y, body.w, body.h),
+                    fill: None,
+                    stroke: Some(StrokeStyle {
+                        color: c_border,
                         width: 1.0,
+                    }),
+                    shadow: None,
+                    antialias: false,
+                });
+            } else {
+                // Standalone preview: simulated dark 3D perspective grid
+                dl.push(DisplayCmd::DrawGeometry {
+                    shape: Shape::rect(body.x, body.y, body.w, body.h),
+                    fill: Some(PaintFill::Solid(Color::parse("#171c24").unwrap())),
+                    stroke: Some(StrokeStyle {
+                        color: c_border,
+                        width: 1.0,
+                    }),
+                    shadow: None,
+                    antialias: false,
+                });
+                // Subtle perspective grid lines
+                let grid_c = Color::parse("#283242").unwrap();
+                for i in 1..10 {
+                    let gx = body.x + body.w * (i as f32 / 10.0);
+                    dl.push(DisplayCmd::DrawLine {
+                        x1: gx,
+                        y1: body.y,
+                        x2: gx,
+                        y2: body.bottom(),
+                        stroke: StrokeStyle {
+                            color: grid_c,
+                            width: 1.0,
+                        },
+                    });
+                }
+                for j in 1..6 {
+                    let gy = body.y + body.h * (j as f32 / 6.0);
+                    dl.push(DisplayCmd::DrawLine {
+                        x1: body.x,
+                        y1: gy,
+                        x2: body.right(),
+                        y2: gy,
+                        stroke: StrokeStyle {
+                            color: grid_c,
+                            width: 1.0,
+                        },
+                    });
+                }
+                // 3D Axis gizmo preview in center
+                let cx = body.x + body.w * 0.5;
+                let cy = body.y + body.h * 0.52;
+                dl.push(DisplayCmd::DrawLine {
+                    x1: cx,
+                    y1: cy,
+                    x2: cx + 56.0,
+                    y2: cy + 10.0,
+                    stroke: StrokeStyle {
+                        color: Color::parse("#e05252").unwrap(),
+                        width: 2.0,
                     },
                 });
-            }
-            for j in 1..6 {
-                let gy = body.y + body.h * (j as f32 / 6.0);
                 dl.push(DisplayCmd::DrawLine {
-                    x1: body.x,
-                    y1: gy,
-                    x2: body.right(),
-                    y2: gy,
+                    x1: cx,
+                    y1: cy,
+                    x2: cx,
+                    y2: cy - 58.0,
                     stroke: StrokeStyle {
-                        color: grid_c,
-                        width: 1.0,
+                        color: Color::parse("#59b86c").unwrap(),
+                        width: 2.0,
                     },
                 });
+                dl.push(DisplayCmd::DrawLine {
+                    x1: cx,
+                    y1: cy,
+                    x2: cx - 44.0,
+                    y2: cy + 24.0,
+                    stroke: StrokeStyle {
+                        color: Color::parse("#4d8ee0").unwrap(),
+                        width: 2.0,
+                    },
+                });
+                dl.push(DisplayCmd::DrawGlyphRun {
+                    font_family: "monospace".into(),
+                    text: "Scene Viewport · Perspective · 3D Hole Ready".into(),
+                    x: body.x + 10.0,
+                    y: body.y + 14.0,
+                    size: 11.0,
+                    weight: 400,
+                    color: c_muted,
+                    align: TextAlign::Left,
+                    max_width: None,
+                    glyphs: vec![],
+                });
             }
-            // 3D Axis gizmo preview in center
-            let cx = body.x + body.w * 0.5;
-            let cy = body.y + body.h * 0.52;
-            dl.push(DisplayCmd::DrawLine {
-                x1: cx,
-                y1: cy,
-                x2: cx + 56.0,
-                y2: cy + 10.0,
-                stroke: StrokeStyle {
-                    color: Color::parse("#e05252").unwrap(),
-                    width: 2.0,
-                },
-            });
-            dl.push(DisplayCmd::DrawLine {
-                x1: cx,
-                y1: cy,
-                x2: cx,
-                y2: cy - 58.0,
-                stroke: StrokeStyle {
-                    color: Color::parse("#59b86c").unwrap(),
-                    width: 2.0,
-                },
-            });
-            dl.push(DisplayCmd::DrawLine {
-                x1: cx,
-                y1: cy,
-                x2: cx - 44.0,
-                y2: cy + 24.0,
-                stroke: StrokeStyle {
-                    color: Color::parse("#4d8ee0").unwrap(),
-                    width: 2.0,
-                },
-            });
-            dl.push(DisplayCmd::DrawGlyphRun {
-                font_family: "monospace".into(),
-                text: "Scene Viewport · Perspective · 3D Hole Ready".into(),
-                x: body.x + 10.0,
-                y: body.y + 14.0,
-                size: 11.0,
-                weight: 400,
-                color: c_muted,
-                align: TextAlign::Left,
-                max_width: None,
-                glyphs: vec![],
-            });
         } else {
             dl.push(DisplayCmd::DrawGeometry {
                 shape: Shape::rect(body.x, body.y, body.w, body.h),

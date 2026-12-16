@@ -7,9 +7,9 @@ pub mod slices;
 
 pub use axiom_ui_core::SCHEMA_VERSION;
 pub use desktop::{
-    build_file_explorer_display_list, build_studio_editor_display_list, FocusAndShortcutManager,
-    ModalScope, PropertyField, PropertyGridModel, ShortcutScope, TextInputModel, TreeRow,
-    TreeViewModel,
+    build_file_explorer_display_list, build_studio_editor_display_list,
+    build_studio_editor_overlay_display_list, FocusAndShortcutManager, ModalScope, PropertyField,
+    PropertyGridModel, ShortcutScope, TextInputModel, TreeRow, TreeViewModel,
 };
 pub use dock::{
     DockController, DockDragPreview, DockNode, DockWorkspace, DropZone, FloatingPane, SplitAxis,

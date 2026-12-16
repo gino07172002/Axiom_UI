@@ -808,6 +808,64 @@ impl UiDocument {
             ));
         }
 
+        // Exact Axiom `ui_template.rs` per-template validation (`P2.10`)
+        let is_valid_id = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        };
+        let is_valid_param_value = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/'))
+        };
+        for (id, t) in &self.templates {
+            let path = format!("/resources/ui.document/templates/{id}");
+            if !is_valid_id(id) {
+                return Err(AdapterError::validation(
+                    path,
+                    format!("invalid template id '{id}'"),
+                ));
+            }
+            if t.widgets.is_empty() || t.widgets.len() > MAX_TEMPLATE_WIDGETS {
+                return Err(AdapterError::validation(
+                    format!("{path}/widgets"),
+                    format!("a template has 1..={MAX_TEMPLATE_WIDGETS} widgets"),
+                ));
+            }
+            if t.params.len() > MAX_PARAMS {
+                return Err(AdapterError::validation(
+                    format!("{path}/params"),
+                    format!("at most {MAX_PARAMS} parameters"),
+                ));
+            }
+            for p in &t.params {
+                if !is_valid_id(p) {
+                    return Err(AdapterError::validation(
+                        format!("{path}/params"),
+                        format!("invalid parameter name '{p}'"),
+                    ));
+                }
+                if p == "i" {
+                    return Err(AdapterError::validation(
+                        format!("{path}/params"),
+                        "'i' is the instance index; pick another parameter name",
+                    ));
+                }
+            }
+            if t.panel
+                .as_ref()
+                .is_some_and(|p| p.get("children").is_some())
+            {
+                return Err(AdapterError::validation(
+                    format!("{path}/panel/children"),
+                    "a template panel's children are its widgets; leave children out",
+                ));
+            }
+        }
+
         let mut total = self.widgets.len();
         for u in &self.uses {
             if let Some(t) = self.templates.get(&u.template) {
@@ -827,6 +885,18 @@ impl UiDocument {
 
         for (n, u) in self.uses.iter().enumerate() {
             let path = format!("/resources/ui.document/uses/{n}");
+            if !is_valid_id(&u.id) {
+                return Err(AdapterError::validation(
+                    format!("{path}/id"),
+                    format!("invalid use id '{}'", u.id),
+                ));
+            }
+            if self.uses[..n].iter().any(|o| o.id == u.id) {
+                return Err(AdapterError::validation(
+                    format!("{path}/id"),
+                    format!("duplicate use id '{}'", u.id),
+                ));
+            }
             let Some(t) = self.templates.get(&u.template) else {
                 return Err(AdapterError::validation(
                     format!("{path}/template"),
@@ -848,12 +918,39 @@ impl UiDocument {
                     ),
                 ));
             }
+            if let Some(var) = &u.count {
+                if !is_valid_id(var) {
+                    return Err(AdapterError::validation(
+                        format!("{path}/count"),
+                        format!("invalid count variable '{var}'"),
+                    ));
+                }
+            }
             for (i, params) in u.instances.iter().enumerate() {
+                let at = format!("{path}/instances/{i}");
                 for p in &t.params {
                     if !params.contains_key(p) {
                         return Err(AdapterError::validation(
-                            format!("{path}/instances/{i}"),
+                            &at,
                             format!("missing parameter '{p}'"),
+                        ));
+                    }
+                }
+                for (k, v) in params {
+                    if !t.params.contains(k) {
+                        return Err(AdapterError::validation(
+                            &at,
+                            format!(
+                                "unknown parameter '{k}' (template '{}' takes {})",
+                                u.template,
+                                t.params.join(", ")
+                            ),
+                        ));
+                    }
+                    if !is_valid_param_value(v) {
+                        return Err(AdapterError::validation(
+                            format!("{at}/{k}"),
+                            "parameter values are 1..=64 of A-Z a-z 0-9 _ - . /",
                         ));
                     }
                 }

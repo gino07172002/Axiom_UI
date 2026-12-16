@@ -22,7 +22,7 @@ try {
     foreach ($n in $meta.resolve.nodes) { $resolveById[$n.id] = $n }
 
     $forbidden = @(
-        'axiom-runtime', 'axiom-fps', 'axiom-rts', 'axiom-action',
+        'axiom-core', 'axiom-runtime', 'axiom-fps', 'axiom-rts', 'axiom-action',
         'axiom-combat', 'axiom-cli', 'axiom-player',
         'egui', 'egui-wgpu', 'egui-winit', 'egui_dock', 'epaint', 'emath',
         'bevy', 'bevy_ecs'
@@ -43,14 +43,42 @@ try {
             $violations += "Missing expected workspace crate: $crateName"
             continue
         }
-        # BFS over transitive normal dependencies
-        $visited = @{}
-        $queue = New-Object System.Collections.Queue
-        $queue.Enqueue($rootPkg.id)
-        $visited[$rootPkg.id] = $true
-        $closureNames = @()
-        while ($queue.Count -gt 0) {
-            $cur = $queue.Dequeue()
+        # BFS over ALL dependency kinds (normal + dev + build) for forbidden engine/egui/bevy check (`P3.2`)
+        $visitedAll = @{}
+        $queueAll = New-Object System.Collections.Queue
+        $queueAll.Enqueue($rootPkg.id)
+        $visitedAll[$rootPkg.id] = $true
+        $allClosureNames = @()
+        $crateViolations = @()
+        while ($queueAll.Count -gt 0) {
+            $cur = $queueAll.Dequeue()
+            $node = $resolveById[$cur]
+            if (-not $node) { continue }
+            foreach ($dep in $node.deps) {
+                $depPkg = $pkgById[$dep.pkg]
+                if ($depPkg) {
+                    $allClosureNames += $depPkg.name
+                    if ($forbidden -contains $depPkg.name) {
+                        $msg = "ARCH-01 violation: $crateName depends (normal/dev/build) on forbidden crate $($depPkg.name)"
+                        $crateViolations += $msg
+                        $violations += $msg
+                    }
+                }
+                if (-not $visitedAll.ContainsKey($dep.pkg)) {
+                    $visitedAll[$dep.pkg] = $true
+                    $queueAll.Enqueue($dep.pkg)
+                }
+            }
+        }
+
+        # Also track normal-only closure for backend-free constraints on core/render
+        $visitedNormal = @{}
+        $queueNormal = New-Object System.Collections.Queue
+        $queueNormal.Enqueue($rootPkg.id)
+        $visitedNormal[$rootPkg.id] = $true
+        $normalClosureNames = @()
+        while ($queueNormal.Count -gt 0) {
+            $cur = $queueNormal.Dequeue()
             $node = $resolveById[$cur]
             if (-not $node) { continue }
             foreach ($dep in $node.deps) {
@@ -61,32 +89,40 @@ try {
                 if (-not $isNormal) { continue }
                 $depPkg = $pkgById[$dep.pkg]
                 if ($depPkg) {
-                    $closureNames += $depPkg.name
-                    if ($forbidden -contains $depPkg.name) {
-                        $violations += "ARCH-01 violation: $crateName transitively depends on forbidden crate $($depPkg.name)"
-                    }
+                    $normalClosureNames += $depPkg.name
                 }
-                if (-not $visited.ContainsKey($dep.pkg)) {
-                    $visited[$dep.pkg] = $true
-                    $queue.Enqueue($dep.pkg)
+                if (-not $visitedNormal.ContainsKey($dep.pkg)) {
+                    $visitedNormal[$dep.pkg] = $true
+                    $queueNormal.Enqueue($dep.pkg)
                 }
             }
         }
+
         # Core-specific extra constraint: axiom-ui-core must not depend on wgpu/winit/naga
         if ($crateName -eq 'axiom-ui-core') {
             foreach ($gpuCrate in @('wgpu', 'winit', 'naga', 'arboard', 'accesskit')) {
-                if ($closureNames -contains $gpuCrate) {
-                    $violations += "ARCH-01 violation: axiom-ui-core must stay backend/platform-free, found $gpuCrate"
+                if ($normalClosureNames -contains $gpuCrate) {
+                    $msg = "ARCH-01 violation: axiom-ui-core must stay backend/platform-free, found $gpuCrate"
+                    $crateViolations += $msg
+                    $violations += $msg
                 }
             }
         }
         # Render-specific extra constraint: axiom-ui-render must not depend on winit
         if ($crateName -eq 'axiom-ui-render') {
-            if ($closureNames -contains 'winit') {
-                $violations += "ARCH-01 violation: axiom-ui-render must stay windowing-free, found winit"
+            if ($normalClosureNames -contains 'winit') {
+                $msg = "ARCH-01 violation: axiom-ui-render must stay windowing-free, found winit"
+                $crateViolations += $msg
+                $violations += $msg
             }
         }
-        Write-Output ("OK  {0,-24} ({1} transitive normal deps, 0 forbidden)" -f $crateName, ($closureNames | Select-Object -Unique).Count)
+        $status = if ($crateViolations.Count -eq 0) { "OK " } else { "ERR" }
+        Write-Output ("{0} {1,-24} ({2} normal / {3} all-kinds deps, {4} forbidden)" -f `
+            $status, `
+            $crateName, `
+            ($normalClosureNames | Select-Object -Unique).Count, `
+            ($allClosureNames | Select-Object -Unique).Count, `
+            $crateViolations.Count)
     }
 
     if ($violations.Count -gt 0) {
