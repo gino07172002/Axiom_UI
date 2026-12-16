@@ -3,6 +3,7 @@
 
 pub mod desktop;
 pub mod dock;
+pub mod slices;
 
 pub use axiom_ui_core::SCHEMA_VERSION;
 pub use desktop::{
@@ -11,3 +12,7 @@ pub use desktop::{
     TreeViewModel,
 };
 pub use dock::{DockController, DockDragPreview, DockNode, DockWorkspace, DropZone, FloatingPane, SplitAxis};
+pub use slices::{
+    build_aaa_game_ui_display_list, build_responsive_dashboard, DashboardData, PathLayout,
+    RadialLayout,
+};

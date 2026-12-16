@@ -1,6 +1,7 @@
 //! `axiom-ui-core`: Backend-neutral Typed UI IR, Retained Runtime, Layout, Hit-Testing,
 //! Expression/Behavior VM, Skin/Control Contract, Virtualization, and Display List IR.
 
+pub mod animation;
 pub mod behavior;
 pub mod catalog;
 pub mod display_list;
@@ -13,6 +14,7 @@ pub mod skin;
 pub mod types;
 pub mod virtual_list;
 
+pub use animation::{ActiveAnimation, AnimationEngine, ClockDomain, WorldSurfacePlane};
 pub use behavior::{ComposableProgram, ComposableRuntime, ResolvedPrimitive};
 pub use catalog::{AnimationSupport, Catalog, NodeKindSpec, PropertySpec, PropertyValidator};
 pub use display_list::{

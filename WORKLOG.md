@@ -89,3 +89,21 @@ Toolchain: `rustc 1.99.1` / `cargo 1.99.1` (Windows GNU / MinGW64, caches pinned
   - `cargo clippy --workspace --all-targets --offline -- -D warnings` -> **PASS** (0 warnings).
   - `CONFORMANCE.csv`: `EVENT-03`, `VIRT-01`, `VIRT-02`, `DESK-01`, `DESK-02`, `DESK-03` -> **Native-pass** (**35/48 total IDs**, **31/36 P0 IDs passing**).
 - **Open items entering M5:** Implement animation lifecycle engine (`ANIM-01`), domain/custom layouts (`LAY-02`), GPU materials/9-slice/filters/ExternalSurface + world-space ray mapping (`REND-08`, `REND-09`), and render Web Responsive Dashboard (320/768/1440px), 5-Skin Visual Gallery, and AAA Game UI showcase (`VIS-01`, `VIS-02`, `VIS-03`).
+
+---
+
+## M5 — Animation Lifecycle, Custom/Domain Layouts, GPU Materials & ExternalSurface, Responsive Dashboard & AAA Game UI
+
+- **Date:** 2026-12-16
+- **Architecture & Modules Implemented:**
+  - `axiom-ui-core`: `animation.rs` (`AnimationEngine` with `ClockDomain::{UiUnscaled, GameSimulation}`, linear/cubic/velocity-preserving `Spring`, mid-flight retarget & reverse, `Replace`/`Add`/`Multiply` overlay ordering, pause/unmount/hot-reload transfer; `WorldSurfacePlane` 3D ray->UV projection without camera assumptions).
+  - `axiom-ui-widgets`: `slices.rs` (pluggable `RadialLayout` & `PathLayout` via `LayoutRegistry`, Responsive Modern Dashboard across 320/768/1440px with programmatic zero-overflow checking, AAA Game UI "Astral Armory" combining `DrawExternalSurface`, `naga`-validated WGSL `DrawMaterial`, circular alpha mask, slanted non-rectangular glowing polygon button, 6-sector radial wheel & gamepad navigation).
+- **Rendered GPU Visual Evidence (inspected):**
+  - [m5_visual_gallery_gpu.png](docs/evidence/m5/m5_visual_gallery_gpu.png): 5-Skin Gallery (`Classic`/`Studio`/`Modern`/`Arcane`/`Graphic`) verified bit-identical across consecutive deterministic GPU runs.
+  - [m5_dashboard_responsive_gpu.png](docs/evidence/m5/m5_dashboard_responsive_gpu.png): Responsive Dashboard side-by-side at 320px, 768px, and 1440px (plus 200% DPI verified) — zero horizontal overflow.
+  - [m5_aaa_game_ui_gpu.png](docs/evidence/m5/m5_aaa_game_ui_gpu.png): AAA Game UI with 16:9 3D-lit RenderTexture ExternalSurface, custom WGSL holographic sheen shader, masked badge, slanted Equip button, glow shadow (zero hit expansion), and radial skill wheel.
+- **Verification:**
+  - `cargo test -p axiom-ui-widgets --test m5_conformance --offline` -> **PASS** (4/4 test groups, 2.46s).
+  - `cargo clippy --workspace --all-targets --offline -- -D warnings` -> **PASS** (0 warnings).
+  - `CONFORMANCE.csv`: `LAY-02`, `REND-08`, `REND-09`, `ANIM-01`, `VIS-01`, `VIS-02`, `VIS-03` -> **Native-pass** (**42/48 total IDs**, **33/36 P0 IDs passing**).
+- **Open items entering M6:** Implement incremental dirty graph + full-recompute oracle (`PERF-01`), release-mode 600-frame native CPU/GPU benchmark suite (`PERF-02`), bounded read-only AI inspection API (`AI-01`), tokenizer benchmark report (`AI-02`), and 2 unseen extension widgets without core grammar/IR edits (`INT-02`).
