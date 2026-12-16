@@ -1,12 +1,12 @@
 ﻿id,priority,requirement,milestone,reference_status,reference_evidence,native_acceptance,native_status,native_commit,native_result_path
-ARCH-01,P0,dependency boundary,M0,Pending,spec §3–4,Standalone sample builds without game runtime; dependency graph excludes Editor/Combat/FPS/RTS.,Native-pass,M0,scripts/check-deps.ps1 + docs/M0-AUDIT.md
-GRAM-01,P0,grammar / diagnostics,M1,Partial-reference,v0.2 test_core.js,Valid fixtures compile; malformed indentation/unknown props/duplicate IDs/type mismatch rejected with source span.,Pending,,
-GRAM-02,P0,canonical IR round trip,M1,Partial-reference,v0.2 equivalence tests,AUL -> IR -> deterministic AUL -> IR is semantically equivalent; with expansion matches flat tree.,Pending,,
+ARCH-01,P0,dependency boundary,M0,Pending,spec §3–4,Standalone sample builds without game runtime; dependency graph excludes Editor/Combat/FPS/RTS.,Native-pass,ceb68c7,scripts/check-deps.ps1 + docs/M0-AUDIT.md
+GRAM-01,P0,grammar / diagnostics,M1,Partial-reference,v0.2 test_core.js,Valid fixtures compile; malformed indentation/unknown props/duplicate IDs/type mismatch rejected with source span.,Native-pass,M1,crates/axiom-ui-authoring/tests/m1_conformance.rs
+GRAM-02,P0,canonical IR round trip,M1,Partial-reference,v0.2 equivalence tests,AUL -> IR -> deterministic AUL -> IR is semantically equivalent; with expansion matches flat tree.,Native-pass,M1,crates/axiom-ui-authoring/tests/m1_conformance.rs
 GRAM-03,P0,extension registry,M2,Partial-reference,v0.4 custom widget,"New component/widget/layout via registry, no grammar or renderer switch keyed to widget name.",Pending,,
-IR-01,P0,typed schema / references,M1,Partial-reference,v0.2 core tests,"All registered properties have types/defaults/validators/dirty phase; bad refs, cycles, nonfinite numbers rejected.",Pending,,
-PATCH-01,P0,atomic property patch,M1,Reference-pass,v0.2 test_core.js,"Stale revision, missing target or invalid second operation rejects whole transaction.",Pending,,
-PATCH-02,P0,structural patch,M1,Reference-pass,v0.3 test.js,Insert/move/remove; duplicate ID and descendant cycle reject; undo restores tree with fresh revision.,Pending,,
-PATCH-03,P0,persistence and scopes,M1,Pending,spec §7.4,Document/component/style/runtime scopes distinct; save/reopen/replay; failed persistence leaves previous revision intact.,Pending,,
+IR-01,P0,typed schema / references,M1,Partial-reference,v0.2 core tests,"All registered properties have types/defaults/validators/dirty phase; bad refs, cycles, nonfinite numbers rejected.",Native-pass,M1,crates/axiom-ui-authoring/tests/m1_conformance.rs
+PATCH-01,P0,atomic property patch,M1,Reference-pass,v0.2 test_core.js,"Stale revision, missing target or invalid second operation rejects whole transaction.",Native-pass,M1,crates/axiom-ui-authoring/tests/m1_conformance.rs
+PATCH-02,P0,structural patch,M1,Reference-pass,v0.3 test.js,Insert/move/remove; duplicate ID and descendant cycle reject; undo restores tree with fresh revision.,Native-pass,M1,crates/axiom-ui-authoring/tests/m1_conformance.rs
+PATCH-03,P0,persistence and scopes,M1,Pending,spec §7.4,Document/component/style/runtime scopes distinct; save/reopen/replay; failed persistence leaves previous revision intact.,Native-pass,M1,crates/axiom-ui-authoring/tests/m1_conformance.rs
 LIFE-01,P0,keyed identity,M2,Reference-pass,v0.3 test.js,"Reorder preserves state, focus and valid capture; type replacement resets local state.",Pending,,
 LIFE-02,P0,unmount/cancel,M2,Reference-pass,v0.3 test.js,Pointercancel and blur before unmount; child-first unmount and parent-first mount; no ghost references.,Pending,,
 PROP-01,P0,cascade and provenance,M2,Partial-reference,v0.3 test.js,"Deterministic property precedence; state conflict ordering, disabled gate and source trace.",Pending,,
