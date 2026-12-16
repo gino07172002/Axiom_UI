@@ -132,3 +132,21 @@ Toolchain: `rustc 1.99.1` / `cargo 1.99.1` (Windows GNU / MinGW64, caches pinned
   - `docs/evidence/m6/m6_unseen_extensions_gpu.png` — `CurveEditor` + `RadialColorPicker` rendered cleanly on `wgpu 24`.
 - **Conformance progressed:** `PERF-01`, `PERF-02`, `AI-01`, `INT-02` -> `Native-pass`; `AI-02` -> `Partial-native` (honestly noting external live LLM API task trials require API keys/external runs).
 - **Open items entering M7:** Implement `axiom-ui-axiom-adapter` (`INT-01`: `ui.document` v1/v2 lowering, `RuntimeCommand` bus, `observe.ui_layout`, `egui` coexistence/fallback contract, real `D:\rust_learn\content\*` verification, GPU render screenshot, and `docs/MIGRATION-GUIDE.md`); GPU hardware timestamp query readback in render passes and external live LLM API `AI-02` benchmark remain explicitly tracked future gates.
+
+
+### M7 — Axiom Game Engine `ui.document` v1/v2 Adapter, `egui` Coexistence & Migration Guide (2026-12-16)
+- **Implemented:**
+  - `axiom-ui-axiom-adapter::uidoc`: Exact serde mirror of Axiom Game Engine's `ui.document` v1 & v2 (`theme`, `frames`, `panels`, `classes`, `templates`/`uses` expansion with `{PARAM}`/`{i}`/`count` & `MAX_EXPANDED_WIDGETS = 96`, `pages`, `effects`, `fade`, `RuntimeCommand`), plus `UiDocument::from_world_json` and budget/depth/cycle validation.
+  - `axiom-ui-axiom-adapter::lowering`: Lowers expanded `ui.document` into canonical `AuthorDocument` (validating directly against `Catalog::standard()` so `AiInspector` queries Axiom game UIs by original IDs), validated native `DisplayList` (9-slice frames, `UiScale`, nested `Column`/`Row`/`Grid`/`Stack`, modal page scrims, `ScreenFade`, horizontal/vertical progress bars with marks, sliders, choices), and headless `LayoutObservation` (`observe.ui_layout` window-pixel rects + up to 32 `ui_overlap`/`ui_offscreen` diagnostics).
+  - `axiom-ui-axiom-adapter::coexistence`: Feature-flag `UiBackendMode` (`EguiLegacy` default, `AxiomHybrid`, `AxiomFull` programmatically gated on explicit `human_visual_parity_approved`), atomic `RuntimeCommandBus` (validates full `Batch` before applying), and lossless Axiom Editor `layout.rs` Spec v1 JSON <-> native `DockController` bridge preserving all 21 built-in Axiom Editor dock tabs.
+  - `docs/MIGRATION-GUIDE.md`: Phased Stage 0–3 coexistence, `wgpu 24` `LoadOp::Load` pass order, rollback, and human visual sign-off checklist.
+- **Reproducible tests & verification:**
+  - `cargo test -p axiom-ui-axiom-adapter --test m7_conformance --offline -- --nocapture`: 4/4 test groups PASS (`1.78s`).
+  - Verified read-only against **all 10 real `D:\rust_learn\content\*` packs** (`adv`, `animation`, `animator-lab`, `axiom-town`, `character-lab`, `duet-lab`, `rts`, `rts-bench`, `street`, `style-lab`) without modifying `D:\rust_learn`.
+- **Actual GPU screenshot evidence (visually inspected):**
+  - `docs/evidence/m7/m7_axiom_uidoc_gpu.png` — Real `axiom-town` v2 `ui.document` (`1280×720`, Traditional Chinese, teal 9-slice tracker, top prompt bar, 3×2 template-expanded emote grid, gilded 96×96 9-slice dialogue frame with choices, 28 draw calls / 1,844 triangles on `wgpu 24`).
+- **Conformance progressed:** `INT-01` -> `Partial-native` (adapter, 10 real content packs, `RuntimeCommandBus`, `observe.ui_layout`, Editor Spec v1 dock bridge, `egui` fallback, and GPU render all verified; explicit human visual parity sign-off & `D:\rust_learn` feature-flag wire-up intentionally remain open before removing `egui` per `ADR-0014`).
+- **Honest open items (post-M7):**
+  1. `INT-01` human visual parity acceptance + wiring `axiom-ui-axiom-adapter` behind a feature flag inside `D:\rust_learn` (preserving `egui` intact until signed off).
+  2. `AI-02` external live LLM API multi-run task benchmarks (measuring cold/warm costs and first-pass success rate with real external model APIs beyond our deterministic local tokenizer + O(1) patch verification).
+  3. Hardware GPU pass timestamp query readback inside `AxiomWgpuRenderer` (CPU encode+submit p95/p99 and draw/triangle/offscreen counters are measured in release mode; adapter supports GPU timestamps and hookup is tracked as a follow-up).

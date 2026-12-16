@@ -59,15 +59,44 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
+## Visual Evidence (Hardware `wgpu 24` GPU Renders)
+
+All screenshots below were rendered directly by `axiom-ui-render`'s native `wgpu 24` backend (`NVIDIA GeForce MX150` Vulkan) from the single unified Display List IR:
+
+| Milestone & Slice | Rendered Output |
+|---|---|
+| **M3 · Render Primitives & 5 Skins (`REND-02..07`)** | ![M3 Render Fixtures](docs/evidence/m3/m3_render_fixtures_gpu.png) |
+| **M4 · Studio Editor & 100k Virtual File Explorer (`DESK-01..02`, `VIRT-01`)** | ![M4 Studio Editor](docs/evidence/m4/m4_studio_editor_gpu.png) |
+| **M5 · 5-Theme Visual Gallery (`VIS-01`)** | ![M5 Visual Gallery](docs/evidence/m5/m5_visual_gallery_gpu.png) |
+| **M5 · Responsive Dashboard 320 / 768 / 1440 (`VIS-02`)** | ![M5 Dashboard Responsive](docs/evidence/m5/m5_dashboard_responsive_gpu.png) |
+| **M5 · AAA Game UI — 3D RenderTexture, WGSL Material, Mask & Radial Wheel (`VIS-03`, `REND-08..09`)** | ![M5 AAA Game UI](docs/evidence/m5/m5_aaa_game_ui_gpu.png) |
+| **M6 · Unseen Extensions (`CurveEditor` + `RadialColorPicker`, zero core IR changes, `INT-02`)** | ![M6 Unseen Extensions](docs/evidence/m6/m6_unseen_extensions_gpu.png) |
+| **M7 · Lowered Axiom Game Engine `axiom-town` v2 `ui.document` HUD (`INT-01`)** | ![M7 Axiom ui.document](docs/evidence/m7/m7_axiom_uidoc_gpu.png) |
+
+## Measured Release Performance & Token Efficiency (M6)
+
+Measured in `release` profile (`rustc 1.99.1`, `NVIDIA GeForce MX150` Vulkan, 600 frames per scenario; raw JSON in [perf_release_report.json](docs/evidence/m6/perf_release_report.json) & [token_report.json](docs/evidence/m6/token_report.json)):
+
+| Benchmark Scenario | Median | p95 | p99 | Key Counters |
+|---|---:|---:|---:|---|
+| Studio Editor `1920×1080` GPU encode+submit | `3.001 ms` | `4.230 ms` | `4.984 ms` | `46` draw calls, `2,716` tris, `0 B` offscreen |
+| `10,000` mounted nodes @ 120 Hz telemetry | `0.059 ms` | `0.078 ms` | `0.098 ms` | `0` unrelated sibling relayouts (`PERF-01`) |
+| `1,000` concurrent animations | `0.004 ms` | `0.024 ms` | `0.039 ms` | Velocity-preserving spring & clock isolation |
+| `100,000`-row virtual list scroll | `0.001 ms` | `0.002 ms` | `0.004 ms` | `27` max mounted instances (`VIRT-01`) |
+| Local tokenizer (`deterministic_cl100k_style_local_v1`) | — | — | — | AUL vs compact JSON IR: `-90.9%` to `-92.7%` tokens; local patch constant `13` tokens (`O(1)`) from `10` to `10,000` nodes |
+
+> **Transparency note:** GPU hardware timestamp pass readback and live external LLM API agent-loop trials (`AI-02`) are explicitly tracked as remaining external gates rather than extrapolated.
+
 ## Documentation & Conformance
 
 - **Specification**: [docs/research/axiom-ui/SPECIFICATION.md](docs/research/axiom-ui/SPECIFICATION.md)
-- **Conformance Matrix**: [docs/research/axiom-ui/CONFORMANCE.csv](docs/research/axiom-ui/CONFORMANCE.csv)
+- **Conformance Matrix**: [docs/research/axiom-ui/CONFORMANCE.csv](docs/research/axiom-ui/CONFORMANCE.csv) (**46 / 48 `Native-pass`**, **2 / 48 `Partial-native`** for external LLM API `AI-02` and human visual sign-off `INT-01`)
 - **M0 Repository Audit & Integration Plan**: [docs/M0-AUDIT.md](docs/M0-AUDIT.md)
+- **Axiom Engine Migration & `egui` Coexistence Guide**: [docs/MIGRATION-GUIDE.md](docs/MIGRATION-GUIDE.md)
 - **Architecture Decision Records**: [docs/adr/](docs/adr/)
 - **Engineering Worklog**: [WORKLOG.md](WORKLOG.md)
 - **Visual & Benchmark Evidence**: [docs/evidence/](docs/evidence/)
 
 ## Status
 
-Active engineering development following Milestones **M0–M7** against `CONFORMANCE.csv`. Existing `egui` backend in `axiom-game-engine` remains intact until all compatibility, interaction, and human visual parity gates pass.
+Milestones **M0–M7** are implemented, tested, and verified on real hardware `wgpu 24`. Existing `egui` backend in `axiom-game-engine` remains intact behind `UiBackendMode::EguiLegacy` until human visual parity acceptance is granted.
