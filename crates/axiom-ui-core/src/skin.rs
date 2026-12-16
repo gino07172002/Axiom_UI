@@ -131,6 +131,15 @@ pub fn validate_skin(skin: &SkinDef, required_slots: &[(&str, &str)]) -> Result<
 }
 
 pub fn validate_skin_for_spec(skin: &SkinDef, spec: &SemanticControlSpec) -> Result<(), UiError> {
+    if !spec.control_kind.is_empty() && skin.target_control != spec.control_kind {
+        return Err(UiError::code(
+            "control_mismatch",
+            format!(
+                "skin '{}' targets '{}', expected '{}'",
+                skin.name, skin.target_control, spec.control_kind
+            ),
+        ));
+    }
     let allowed_names: std::collections::HashSet<&str> = spec
         .required_slots
         .iter()

@@ -43,6 +43,20 @@ fn compute_payload_sha256(
     Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// Backward-compatible legacy `666a0c3` payload checksum over `(document, journal)` when
+/// `instance_overrides` was absent from persisted envelopes.
+fn compute_legacy_payload_sha256(
+    doc: &AuthorDocument,
+    journal: &[JournalEvent],
+) -> Result<String, UiError> {
+    let bytes = serde_json::to_vec(&(doc, journal))
+        .map_err(|e| UiError::code("serialize_error", format!("failed to serialize: {e}")))?;
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    let digest = hasher.finalize();
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 /// Fault-injection hook used by persistence crash/failure tests to fail strictly BEFORE
 /// or AT replacement of an existing canonical destination without deleting the existing file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,13 +254,18 @@ pub fn load_store_verified(path: &Path, catalog: Catalog) -> Result<DocumentStor
     let raw_env: PersistedEnvelope = serde_json::from_slice(&bytes)
         .map_err(|e| UiError::code("corrupt_file", format!("invalid persisted JSON: {e}")))?;
 
-    // Integrity check runs against the exact stored payload before migration
+    // Integrity check runs against the exact stored payload before migration.
+    // Supports both current `(document, journal, instance_overrides)` AND legacy `666a0c3`
+    // `(document, journal)` envelopes when `instance_overrides` is empty.
     let actual_sha = compute_payload_sha256(
         &raw_env.document,
         &raw_env.journal,
         &raw_env.instance_overrides,
     )?;
-    if actual_sha != raw_env.payload_sha256 {
+    let matches_legacy = raw_env.instance_overrides.is_empty()
+        && compute_legacy_payload_sha256(&raw_env.document, &raw_env.journal)?
+            == raw_env.payload_sha256;
+    if actual_sha != raw_env.payload_sha256 && !matches_legacy {
         return Err(UiError::code(
             "checksum_mismatch",
             "persisted document failed SHA-256 integrity check",

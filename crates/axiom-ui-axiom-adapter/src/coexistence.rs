@@ -340,7 +340,11 @@ impl RuntimeCommandBus {
             }
             RuntimeCommand::Slide { widget, value } => {
                 let Some(Widget::Slider {
-                    min, max, command, ..
+                    min,
+                    max,
+                    variable,
+                    command,
+                    ..
                 }) = doc.widgets.iter().find(|w| w.id() == widget)
                 else {
                     return Err(AdapterError::validation(
@@ -352,6 +356,15 @@ impl RuntimeCommandBus {
                     return Err(AdapterError::validation(
                         "/command/slide",
                         "invalid slider range or non-finite value",
+                    ));
+                }
+                let is_int_declared = variable
+                    .as_ref()
+                    .is_some_and(|var| host.is_some_and(|h| h.integer_variables.contains(var)));
+                if is_int_declared && min.ceil() > max.floor() {
+                    return Err(AdapterError::validation(
+                        "/command/slide",
+                        format!("integer slider range [{min}, {max}] contains no integer value"),
                     ));
                 }
                 if let Some(sub_cmd) = command {
@@ -417,7 +430,17 @@ impl RuntimeCommandBus {
                         }
                     }
                     if is_integer {
-                        v = v.round().clamp(min.ceil(), max.floor());
+                        let lo = min.ceil();
+                        let hi = max.floor();
+                        if lo > hi {
+                            return Err(AdapterError::validation(
+                                "/command/slide",
+                                format!(
+                                    "integer slider range [{min}, {max}] contains no integer value"
+                                ),
+                            ));
+                        }
+                        v = v.round().clamp(lo, hi);
                     }
                     snapshot.slider_values.insert(widget.clone(), v);
                     if let Some(var) = variable {

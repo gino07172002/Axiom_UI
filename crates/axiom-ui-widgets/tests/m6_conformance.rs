@@ -572,7 +572,7 @@ fn codex_batch3_unified_canonical_pipeline_unseen_extensions_and_padding_oracle(
     wreg.register("RadialColorPicker", Arc::new(RadialPickerPaint));
 
     let canonical_aul = r##"use Studio
-Window #root w=640 h=260 bg=#14171d pad=16:
+Window #root w=780 h=260 bg=#14171d pad=16:
   Row #toolbar gap=16 h=220:
     CurveEditor #curve w=290 h=220 <-> curve.p1x:
       on press:
@@ -582,6 +582,10 @@ Window #root w=640 h=260 bg=#14171d pad=16:
       on press:
         set hue = mod(angle(e.rx - 145, e.ry - 110), 360)
         emit hue_changed
+    Box #wheel layout=radial w=120 h=120:
+      Box #spoke_a w=24 h=24 bg=#4f9df7
+      Box #spoke_b w=24 h=24 bg=#e5a93c
+      Box #spoke_c w=24 h=24 bg=#3ec97c
 "##;
 
     let (_, compiled) = compile_aul("unified_unseen", canonical_aul, &catalog).unwrap();
@@ -600,11 +604,17 @@ Window #root w=640 h=260 bg=#14171d pad=16:
     perms.allowed_emit_actions.insert("hue_changed".into());
     engine.permissions = perms;
 
-    let vp = Rect::new(0.0, 0.0, 640.0, 260.0);
+    let vp = Rect::new(0.0, 0.0, 780.0, 260.0);
     let dl0 = engine
         .resolve_frame(vp, 0.0, 0.0, ColorProfile::SrgbCompatibility, &measurer)
         .unwrap();
     assert!(!dl0.commands.is_empty());
+    // Prove custom registered `radial` layout actually placed `#spoke_a`, `#spoke_b`, `#spoke_c` on a ring!
+    let ra = engine.layout.rects["spoke_a"];
+    let rb = engine.layout.rects["spoke_b"];
+    let rc = engine.layout.rects["spoke_c"];
+    assert_ne!(ra.x, rb.x);
+    assert_ne!(rb.y, rc.y);
 
     // Coordinate-only click inside `#curve` (rect x=16..306, y=16..236 -> click at x=161, y=100)
     let curve_rect = engine.layout.rects["curve"];
@@ -681,5 +691,5 @@ Window #root w=640 h=260 bg=#14171d pad=16:
     let (img, stats) = gpu
         .render_offscreen_readback(&gpu_ctx, &dl1, &fonts, 1.0, None)
         .expect("wgpu render unified pipeline");
-    assert!(stats.draw_calls > 0 && img.width == 640 && img.height == 260);
+    assert!(stats.draw_calls > 0 && img.width == 780 && img.height == 260);
 }

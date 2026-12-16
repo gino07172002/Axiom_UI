@@ -26,8 +26,8 @@ use crate::layout::{
     LayoutStyle, TextMeasurer,
 };
 use crate::runtime::{
-    dispatch_event, resolve_property, CascadeInput, EventPhase, HostWriteCommand, InstanceId,
-    InstanceSpec, InstanceTree, LifecycleEvent, ReactiveGraph,
+    dispatch_event_on_surface, resolve_property, CascadeInput, EventPhase, HostWriteCommand,
+    InstanceId, InstanceSpec, InstanceTree, LifecycleEvent, ReactiveGraph,
 };
 use crate::types::{
     ActionRef, Color, ColorProfile, Insets, Length, Rect, Shape, TypedValue, UiError,
@@ -269,10 +269,11 @@ impl UnifiedUiEngine {
             _ => {}
         }
 
-        // 2. Dispatch across snapshotted Capture -> Target -> Bubble path
+        // 2. Dispatch across snapshotted Capture -> Target -> Bubble path on THIS surface
         let mut visited_targets = Vec::new();
-        let res = dispatch_event(
+        let res = dispatch_event_on_surface(
             &self.instances,
+            surface_id,
             kind,
             &target,
             Some(pointer_id),
@@ -305,6 +306,12 @@ impl UnifiedUiEngine {
             event_map.insert("h".into(), ExprVal::Num(r.h as f64));
         }
 
+        // Snapshot instances + reactive proposals before running ALL handlers in this event
+        // so any rejection in a later handler rolls back earlier handler effects atomically (`P1.7`).
+        let snapshot_instances = self.instances.clone();
+        let mut staged_actions = Vec::new();
+        let mut staged_writes: Vec<(String, TypedValue)> = Vec::new();
+
         for inst_id in visited_targets {
             let Some(path) = self.id_to_node_index.get(&inst_id).cloned() else {
                 continue;
@@ -312,14 +319,12 @@ impl UnifiedUiEngine {
             let Some(ir_node) = node_at_path(&self.template.root, &path).cloned() else {
                 continue;
             };
-            // On pointerup / click over a node with `-> action`, emit its action
             if kind == "pointerup" {
                 if let Some(act) = &ir_node.action {
-                    outcome.emitted_actions.push(act.clone());
+                    staged_actions.push(act.clone());
                 }
             }
 
-            // Collect commands from both inline `on <event>:` handlers and `use Behavior` blocks
             let mut cmds = Vec::new();
             for (evt_list, cvec) in &ir_node.handlers {
                 if evt_list
@@ -355,25 +360,29 @@ impl UnifiedUiEngine {
                 let mut env = ExprEnv::new();
                 env.insert("e", ExprVal::Map(event_map.clone()));
 
-                let beh_out = execute_authoring_commands(
+                let beh_out = match execute_authoring_commands(
                     &cmds,
                     &mut expr_state,
                     &mut cap_held,
                     &env,
                     &self.permissions,
                     &mut budget,
-                )?;
-                outcome.emitted_actions.extend(beh_out.emitted_actions);
+                ) {
+                    Ok(out) => out,
+                    Err(e) => {
+                        self.instances = snapshot_instances;
+                        return Err(e);
+                    }
+                };
+                staged_actions.extend(beh_out.emitted_actions);
 
-                // Write back updated scalar state into live `InstanceTree` node
                 if let Some(live) = self.instances.nodes.get_mut(&inst_id) {
                     for (k, ev) in &expr_state {
                         let tv = expr_val_to_typed(ev);
                         live.state.insert(k.clone(), tv.clone());
-                        // If node has `<->` writable binding, propose write to host (NEVER mutating host directly!)
                         if let Some(bind_path) = &ir_node.bind {
                             if k == "value" || k == bind_path {
-                                let _ = self.reactive.request_write(bind_path, tv);
+                                staged_writes.push((bind_path.clone(), tv));
                             }
                         }
                     }
@@ -391,6 +400,12 @@ impl UnifiedUiEngine {
                     }
                 }
             }
+        }
+
+        // All handlers succeeded -> publish actions & validated host write proposals atomically
+        outcome.emitted_actions.extend(staged_actions);
+        for (path, tv) in staged_writes {
+            let _ = self.reactive.request_write(&path, tv);
         }
 
         if kind == "pointerup" {

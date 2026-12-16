@@ -1176,5 +1176,35 @@ widget Bomb 100 100:
     // Opt-in Hold keeps overlay active
     anim.set_fill_policy("fade", FillPolicy::Hold);
     assert_eq!(anim.overlays_for("btn", "opacity").len(), 1);
+
+    // 8. Regression checks from Codex re-review:
+    // (a) Nonfinite or wrong-type host normalization in `commit_with_host` MUST NOT leave writes locked!
+    let mut g_rec = ReactiveGraph::new();
+    g_rec.set_input("x", TypedValue::Float(1.0)).unwrap();
+    g_rec.authorize_writable_typed("x", ValueType::Float);
+    g_rec.request_write("x", TypedValue::Float(2.0)).unwrap();
+    assert!(g_rec
+        .commit_with_host(|_, _| Ok(Some(TypedValue::Float(f64::NAN))))
+        .is_err());
+    // Subsequent write must succeed (in_write_commit was cleanly cleared!)
+    g_rec.request_write("x", TypedValue::Float(3.0)).unwrap();
+    let ok_writes = g_rec
+        .commit_with_host(|cmd, _| Ok(Some(cmd.value.clone())))
+        .unwrap();
+    assert_eq!(ok_writes.len(), 1);
+
+    // (b) Accepted LongPress blocks subsequent Pinch on the same target!
+    let mut arb_lp = GestureArbiter::new(GestureConfig::default());
+    let target_lp = InstanceId::simple("canvas");
+    arb_lp.pointer_down(1, target_lp.clone(), 100.0, 100.0, 0, false, false, true);
+    let lp_events = arb_lp.tick(600);
+    assert!(lp_events.iter().any(|g| g.kind == GestureKind::LongPress));
+    // Landing a 2nd finger after LongPress was accepted must NOT start a Pinch!
+    arb_lp.pointer_down(2, target_lp, 160.0, 100.0, 610, false, false, false);
+    let after_move = arb_lp.pointer_move(2, 260.0, 100.0);
+    assert!(
+        !after_move.iter().any(|g| g.kind == GestureKind::Pinch),
+        "accepted LongPress must block subsequent Pinch"
+    );
     let _ = Length::Auto;
 }

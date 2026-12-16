@@ -265,13 +265,7 @@ pub fn format_typed_value(v: &TypedValue) -> String {
             let stops: Vec<String> = g
                 .stops
                 .iter()
-                .map(|s| {
-                    format!(
-                        "{}@{}%",
-                        s.color.to_hex(),
-                        format_compact_f32(s.offset * 100.0)
-                    )
-                })
+                .map(|s| format!("{}@{}", s.color.to_hex(), format_compact_f32(s.offset)))
                 .collect();
             format!(
                 "linear({}deg,{})",

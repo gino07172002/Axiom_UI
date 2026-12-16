@@ -349,7 +349,8 @@ impl VirtualListController {
         indices
     }
 
-    /// Reconcile real retained `mounted_rows` instances to match the active virtual window (`P2.5`).
+    /// Reconcile real retained `mounted_rows` instances to match the active virtual window,
+    /// preserving surviving row records in-place (`P2.5`).
     pub fn reconcile_mounted_rows(&mut self) {
         let indices = self.visible_indices();
         let pinned_key = if self.editor_policy == OffscreenEditorPolicy::Pin {
@@ -357,6 +358,7 @@ impl VirtualListController {
         } else {
             None
         };
+        let mut prev = std::mem::take(&mut self.mounted_rows);
         let mut next = IndexMap::with_capacity(indices.len());
         for idx in indices {
             if let Some(key) = self.keys.get(idx) {
@@ -365,16 +367,22 @@ impl VirtualListController {
                 let pinned = pinned_key == Some(key.as_str())
                     && (top + height <= self.scroll_y
                         || top >= self.scroll_y + self.viewport_height);
-                next.insert(
-                    key.clone(),
+                let row = if let Some(mut existing) = prev.shift_remove(key) {
+                    existing.index = idx;
+                    existing.top = top;
+                    existing.height = height;
+                    existing.pinned = pinned;
+                    existing
+                } else {
                     MountedRowInstance {
                         key: key.clone(),
                         index: idx,
                         top,
                         height,
                         pinned,
-                    },
-                );
+                    }
+                };
+                next.insert(key.clone(), row);
             }
         }
         self.mounted_rows = next;
@@ -497,12 +505,16 @@ impl VirtualListController {
         }
         self.keys = new_keys;
 
+        let max_scroll = (self.total_height() - self.viewport_height).max(0.0);
         if let Some(ref anchor) = self.anchor_key {
             if let Some(&pos) = self.key_to_index.get(anchor) {
                 let top = self.row_top(pos);
-                let max_scroll = (self.total_height() - self.viewport_height).max(0.0);
                 self.scroll_y = (top + self.anchor_offset).clamp(0.0, max_scroll);
+            } else {
+                self.scroll_y = self.scroll_y.clamp(0.0, max_scroll);
             }
+        } else {
+            self.scroll_y = self.scroll_y.clamp(0.0, max_scroll);
         }
 
         self.selected_keys

@@ -216,7 +216,11 @@ impl<'a> AiInspector<'a> {
     /// Never builds a full tree projection before filtering; stops immediately at `limit` or `max_work`.
     pub fn find(&self, q: &NodeQuery) -> Vec<TreeSummaryNode> {
         let cap = if q.limit == 0 { 64 } else { q.limit };
-        let budget = q.max_work.unwrap_or(self.max_work).max(1);
+        let budget = q
+            .max_work
+            .map(|w| w.min(self.max_work))
+            .unwrap_or(self.max_work)
+            .max(1);
         let mut results = Vec::with_capacity(cap.min(64));
         let mut visited = 0usize;
 

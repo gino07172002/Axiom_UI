@@ -866,12 +866,28 @@ impl ReactiveGraph {
         let cmds = self.commit_writes();
         self.in_write_commit = true;
         let mut accepted = Vec::new();
+        let mut result: Result<(), UiError> = Ok(());
         for cmd in cmds {
             match host_handler(&cmd, self) {
                 Ok(Some(normalized)) => {
-                    normalized
-                        .validate_finite()
-                        .map_err(|e| UiError::code("invalid_value", e))?;
+                    if let Err(e) = normalized.validate_finite() {
+                        self.in_flight_writes.shift_remove(&cmd.path);
+                        result = Err(UiError::code("invalid_value", e));
+                        break;
+                    }
+                    if let Some(Some(expected_ty)) = self.authorized_writable.get(&cmd.path) {
+                        if !expected_ty.matches(&normalized) {
+                            self.in_flight_writes.shift_remove(&cmd.path);
+                            result = Err(UiError::code(
+                                "binding_type_mismatch",
+                                format!(
+                                    "host-normalized value for '{}' does not match declared {:?}",
+                                    cmd.path, expected_ty
+                                ),
+                            ));
+                            break;
+                        }
+                    }
                     self.in_flight_writes.shift_remove(&cmd.path);
                     self.inputs.insert(cmd.path.clone(), normalized.clone());
                     accepted.push(HostWriteCommand {
@@ -884,12 +900,13 @@ impl ReactiveGraph {
                 }
                 Err(e) => {
                     self.in_flight_writes.shift_remove(&cmd.path);
-                    self.in_write_commit = false;
-                    return Err(e);
+                    result = Err(e);
+                    break;
                 }
             }
         }
         self.in_write_commit = false;
+        result?;
         Ok(accepted)
     }
 
@@ -981,6 +998,26 @@ pub fn dispatch_event<F>(
     x: f32,
     y: f32,
     key: Option<String>,
+    handler: F,
+) -> Result<DispatchResult, UiError>
+where
+    F: FnMut(&mut UiEvent),
+{
+    dispatch_event_on_surface(tree, 0, kind, hit_target, pointer_id, x, y, key, handler)
+}
+
+/// Surface-aware event dispatcher (`P1.5`): honors capture scoped to `(surface_id, pointer_id)`
+/// so identical pointer IDs across separate windows/surfaces never cross-route.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_event_on_surface<F>(
+    tree: &InstanceTree,
+    surface_id: u64,
+    kind: &str,
+    hit_target: &InstanceId,
+    pointer_id: Option<u32>,
+    x: f32,
+    y: f32,
+    key: Option<String>,
     mut handler: F,
 ) -> Result<DispatchResult, UiError>
 where
@@ -988,8 +1025,7 @@ where
 {
     let effective_target = if kind.starts_with("pointer") {
         if let Some(pid) = pointer_id {
-            tree.capture
-                .get(&pid)
+            tree.capture_owner(surface_id, pid)
                 .cloned()
                 .unwrap_or_else(|| hit_target.clone())
         } else {
@@ -1246,13 +1282,16 @@ impl GestureArbiter {
         }
         self.pointers.insert(pointer_id, ptr);
 
-        // Multi-touch pinch activates when 2 pointers land on the SAME target
-        // and no single-pointer drag/scroll has already been accepted.
+        // Multi-touch pinch activates only when 2 pointers land on the SAME target
+        // and no single-pointer drag, scroll, or long-press has already been accepted (`P1.6`).
         if self.pointers.len() == 2 {
             let pts: Vec<&ActivePointer> = self.pointers.values().collect();
             let same_target = pts[0].target == pts[1].target;
-            let locked_single = pts[0].drag_state == RecognizerState::Accepted
-                || pts[0].scroll_state == RecognizerState::Accepted;
+            let locked_single = pts.iter().any(|p| {
+                p.drag_state == RecognizerState::Accepted
+                    || p.scroll_state == RecognizerState::Accepted
+                    || p.long_press_state == RecognizerState::Accepted
+            });
             if same_target && !locked_single {
                 let d = (pts[0].last_x - pts[1].last_x).hypot(pts[0].last_y - pts[1].last_y);
                 if d > 1.0 {

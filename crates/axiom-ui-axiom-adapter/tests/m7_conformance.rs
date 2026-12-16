@@ -878,6 +878,35 @@ fn codex_batch5_host_commands_observe_wire_format_template_strictness_and_null_m
     bad_extra_param.uses[0].instances[0].insert("undeclared".into(), "x".into());
     assert!(bad_extra_param.expand_templates().is_err());
 
+    // Regression: integer slider with no integer in [min, max] (e.g. [0.2, 0.8]) must fail
+    // validation cleanly instead of panicking inside clamp(min.ceil(), max.floor())!
+    let mut bad_int_doc = expanded.clone();
+    bad_int_doc
+        .widgets
+        .push(axiom_ui_axiom_adapter::Widget::Slider {
+            id: "empty_int_range".into(),
+            text: "coins_label".into(),
+            min: 0.2,
+            max: 0.8,
+            step: None,
+            variable: Some("difficulty".into()),
+            value: Some(0.5),
+            command: None,
+            arg: None,
+            when: Default::default(),
+        });
+    assert!(bus
+        .execute_with_host(
+            &bad_int_doc,
+            &mut snap,
+            &host,
+            RuntimeCommand::Slide {
+                widget: "empty_int_range".into(),
+                value: 0.5,
+            }
+        )
+        .is_err());
+
     let mut bad_val_chars: UiDocument = serde_json::from_str(sample_axiom_town_v2_json()).unwrap();
     bad_val_chars.uses[0].instances[0].insert("name".into(), "bad space!".into());
     assert!(bad_val_chars.expand_templates().is_err());

@@ -100,4 +100,4 @@ Measured in `release` profile (`rustc 1.99.1`, `NVIDIA GeForce MX150` Vulkan, 60
 
 ## Status
 
-Milestones **M0–M7** plus the full post-M7 adversarial review remediation (30 findings across P0–P3) are implemented and verified on real hardware `wgpu 24`. Existing `egui` backend in `D:\rust_learn` remains untouched behind `UiBackendMode::EguiLegacy` until engine wire-up and human visual parity acceptance are completed (`INT-01`, `ADR-0014`).
+Milestones **M0–M7** and post-M7 adversarial Codex (`gpt-6.2-sol`, `high`) review hardening are implemented and verified on real hardware `wgpu 24`. Eight conformance gates (`DESK-02`, `DESK-03`, `VIS-01`, `VIS-03`, `PERF-02`, `AI-02`, `INT-01`, `INT-02`) remain explicitly `Partial-native` pending OS/hardware/LLM/human sign-off and engine integration. Existing `egui` backend in `D:\rust_learn` remains untouched behind `UiBackendMode::EguiLegacy` until engine wire-up and human visual parity acceptance are completed (`INT-01`, `ADR-0014`).
