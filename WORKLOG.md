@@ -53,3 +53,22 @@ Toolchain: `rustc 1.99.1` / `cargo 1.99.1` (Windows GNU / MinGW64, caches pinned
   - `cargo clippy --workspace --all-targets --offline -- -D warnings` -> **PASS** (0 warnings).
   - `CONFORMANCE.csv`: `GRAM-03`, `LIFE-01`, `LIFE-02`, `PROP-01`, `PROP-02`, `BIND-01`, `EVENT-01`, `EVENT-02`, `SKIN-01`, `SKIN-02`, `SKIN-03`, `BEH-01`, `BEH-02` -> **Native-pass** (13 new P0 IDs, 20 total P0 passing).
 - **Open items entering M3:** Implement layout protocol (`LAY-01`), 2D affine/clip/polygon hit-testing (`HIT-01`), CPU Reference Renderer (sRGB & linear profiles), native `wgpu 24` GPU Renderer (`REND-01`..`REND-07`), native font shaping/atlas (Latin + CJK + DPI 100–200%), standalone `winit 0.30` window shell, and capture real native GPU screenshots.
+
+---
+
+## M3 — Pluggable Layout, 2D Affine Hit-Test, CPU Reference Renderer, Native `wgpu 24` GPU Renderer & Standalone Window
+
+- **Date:** 2026-12-16
+- **Architecture & Modules Implemented:**
+  - `axiom-ui-core`: `hit.rs` (2D affine inverse hit, singular rejection, nested clip stack, reverse paint order, polygon cutout fallthrough), `layout.rs` (pluggable `LayoutRegistry` with Flex Row/Column, CSS Grid with `fr`/fixed tracks, Stack + 9-point Anchor, intrinsic text measurement via `TextMeasurer`, directed constraint cycle detection, `DomainProjection`).
+  - `axiom-ui-render`: `text.rs` (`FontSystem` via `ab_glyph` + `ttf-parser` + `unicode-segmentation`: Latin/Mono/CJK fallback chain, UAX #29 grapheme clusters, visual RTL bidi reordering, shared `TextMeasurer` & glyph raster cache), `tessellate.rs` (ear-clipping concave/convex polygon + rounded-rect + arc + gradient + stroke GPU triangulator), `cpu_ref.rs` (mathematical sRGB & linear-premultiplied reference renderer), `wgpu_renderer.rs` (native `wgpu 24` GPU renderer with solid/gradient/polygon, `R8Unorm` glyph atlas, image/9-slice, offscreen layers with `composite.wgsl` exact W3C `SourceOver`/`Multiply`/`Screen`/`Lighter` + alpha mask + blur/brightness filters, `naga 24`-validated custom WGSL materials, ExternalSurface binding, `UiViewport`, headless offscreen PNG readback).
+  - `axiom-ui-platform`: `winit 0.30` standalone window runner (`ScaleFactorChanged`, `Ime`, `arboard` clipboard, `accesskit` semantic tree builder, `MultiSurfaceManager`, typed `UiNavEvent`), plus `standalone_window` example.
+- **Rendered GPU Visual Evidence (inspected):**
+  - [m3_render_fixtures_gpu.png](docs/evidence/m3/m3_render_fixtures_gpu.png): Native `wgpu 24` captures of `groupAlpha`, `nestedClip`, `mask`, `multiply`, and `gradient` — all within `<= 1` channel of CPU reference & v0.5 mathematical oracles (both `SrgbCompatibility` and `LinearPremultiplied` verified!).
+  - [m3_five_skins_gpu.png](docs/evidence/m3/m3_five_skins_gpu.png): Native `wgpu 24` 200%-DPI captures of all 5 declarative skins (`Classic`, `Studio`, `Modern`, `Arcane`, `Graphic`) from one shared semantic `ControlPair`.
+  - [m3_text_dpi200_cjk_gpu.png](docs/evidence/m3/m3_text_dpi200_cjk_gpu.png): Native `wgpu 24` 200%-DPI Latin + Traditional Chinese + Japanese + Monospace glyph atlas + Button/Input/Slider vertical slice.
+- **Verification:**
+  - `cargo test -p axiom-ui-render --test m3_conformance --offline` -> **PASS** (5/5 test groups, 2.96s on real hardware GPU).
+  - `cargo run -p axiom-ui-platform --example standalone_window --offline -- --smoke 3` -> real OS window + `wgpu::Surface` smoke check.
+  - `CONFORMANCE.csv`: `HIT-01`, `LAY-01`, `REND-01`..`REND-07` -> **Native-pass** (9 new P0 IDs, **29/36 P0 IDs passing**).
+- **Open items entering M4:** Implement real Docking/Tab/Split workspace engine & serialization (`DESK-01`), core desktop controls + grapheme-aware text editing + modal focus trap + shortcut scopes + IME/clipboard (`DESK-02`), multi-window floating drag + AccessKit (`DESK-03`), advanced gestures (`EVENT-03`), fixed & variable/async virtualization (`VIRT-01`, `VIRT-02`), and capture native GPU screenshots of the Desktop File Explorer + Studio Editor slices.

@@ -1,0 +1,777 @@
+//! Pluggable Layout Protocol (`LAY-01`, `LAY-02`, `ADR-006`).
+//!
+//! Pure `measure(constraints) -> Size` and `arrange(rect) -> Placements` algorithms
+//! registered in `LayoutRegistry`:
+//! - Flex Row / Flex Column (`fill` grow, `gap`, `padding`, `align`, `justify`, min/max/percent/auto)
+//! - CSS Grid (integer columns or explicit `[2fr, 1fr, 120px]` tracks + `gap`)
+//! - Stack / Block / Absolute + 9-point Anchor
+//! - Domain / Canvas projection (pan/zoom, timeline) preserving raw domain values
+//! - Custom pluggable algorithms (e.g. Radial, Path) registered WITHOUT altering grammar!
+//! - Directed constraint cycle detection returning explicit `UiError` diagnostics.
+
+use crate::types::{Insets, Length, Rect, UiError};
+use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Constraints {
+    pub min_w: f32,
+    pub max_w: f32,
+    pub min_h: f32,
+    pub max_h: f32,
+}
+
+impl Constraints {
+    pub fn tight(w: f32, h: f32) -> Self {
+        Self {
+            min_w: w,
+            max_w: w,
+            min_h: h,
+            max_h: h,
+        }
+    }
+
+    pub fn loose(max_w: f32, max_h: f32) -> Self {
+        Self {
+            min_w: 0.0,
+            max_w,
+            min_h: 0.0,
+            max_h,
+        }
+    }
+
+    pub fn clamp(self, w: f32, h: f32) -> (f32, f32) {
+        (w.clamp(self.min_w, self.max_w), h.clamp(self.min_h, self.max_h))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum AlignItems {
+    #[default]
+    Start,
+    Center,
+    End,
+    Stretch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum JustifyContent {
+    #[default]
+    Start,
+    Center,
+    End,
+    SpaceBetween,
+    SpaceAround,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum Anchor {
+    #[default]
+    TopLeft,
+    Top,
+    TopRight,
+    Left,
+    Center,
+    Right,
+    BottomLeft,
+    Bottom,
+    BottomRight,
+}
+
+impl Anchor {
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "top" => Self::Top,
+            "top-right" => Self::TopRight,
+            "left" => Self::Left,
+            "center" => Self::Center,
+            "right" => Self::Right,
+            "bottom-left" => Self::BottomLeft,
+            "bottom" => Self::Bottom,
+            "bottom-right" => Self::BottomRight,
+            _ => Self::TopLeft,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LayoutStyle {
+    pub algorithm: String,
+    pub width: Length,
+    pub height: Length,
+    pub min_width: f32,
+    pub max_width: f32,
+    pub min_height: f32,
+    pub max_height: f32,
+    pub padding: Insets,
+    pub margin: Insets,
+    pub gap: f32,
+    pub flex_grow: f32,
+    pub align: AlignItems,
+    pub justify: JustifyContent,
+    pub grid_cols: Vec<Length>,
+    pub anchor: Option<Anchor>,
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub visible: bool,
+    /// Optional explicit directed constraint dependencies (checked for cycles in `LAY-01`).
+    pub constraint_deps: Vec<String>,
+}
+
+impl Default for LayoutStyle {
+    fn default() -> Self {
+        Self {
+            algorithm: "flex_column".into(),
+            width: Length::Auto,
+            height: Length::Auto,
+            min_width: 0.0,
+            max_width: f32::INFINITY,
+            min_height: 0.0,
+            max_height: f32::INFINITY,
+            padding: Insets::default(),
+            margin: Insets::default(),
+            gap: 0.0,
+            flex_grow: 0.0,
+            align: AlignItems::Stretch,
+            justify: JustifyContent::Start,
+            grid_cols: Vec::new(),
+            anchor: None,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            visible: true,
+            constraint_deps: Vec::new(),
+        }
+    }
+}
+
+/// Optional text intrinsic measurement hook so Layout uses identical font metrics to Rendering (`REND-07`).
+pub trait TextMeasurer: Send + Sync {
+    fn measure_text(&self, text: &str, font_family: &str, font_size: f32, max_width: Option<f32>) -> (f32, f32);
+}
+
+/// Deterministic heuristic fallback text measurer when no native font is injected.
+#[derive(Debug, Default)]
+pub struct HeuristicTextMeasurer;
+
+impl TextMeasurer for HeuristicTextMeasurer {
+    fn measure_text(&self, text: &str, _font_family: &str, font_size: f32, max_width: Option<f32>) -> (f32, f32) {
+        let mut line_w = 0.0f32;
+        let mut max_line_w = 0.0f32;
+        let mut lines = 1usize;
+        for ch in text.chars() {
+            if ch == '\n' {
+                max_line_w = max_line_w.max(line_w);
+                line_w = 0.0;
+                lines += 1;
+                continue;
+            }
+            let adv = if ch as u32 > 0x2E7F {
+                font_size * 1.0
+            } else {
+                font_size * 0.56
+            };
+            if let Some(mw) = max_width {
+                if line_w + adv > mw && line_w > 0.0 {
+                    max_line_w = max_line_w.max(line_w);
+                    line_w = adv;
+                    lines += 1;
+                    continue;
+                }
+            }
+            line_w += adv;
+        }
+        max_line_w = max_line_w.max(line_w);
+        (max_line_w.ceil(), (lines as f32 * font_size * 1.35).ceil())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LayoutNode {
+    pub id: String,
+    pub style: LayoutStyle,
+    pub intrinsic_size: Option<(f32, f32)>,
+    pub text: Option<(String, String, f32)>, // (text, font_family, font_size)
+    pub children: Vec<LayoutNode>,
+}
+
+impl LayoutNode {
+    pub fn new(id: impl Into<String>, algorithm: impl Into<String>) -> Self {
+        let style = LayoutStyle {
+            algorithm: algorithm.into(),
+            ..Default::default()
+        };
+        Self {
+            id: id.into(),
+            style,
+            intrinsic_size: None,
+            text: None,
+            children: Vec::new(),
+        }
+    }
+
+    pub fn leaf(id: impl Into<String>, w: f32, h: f32) -> Self {
+        let mut n = Self::new(id, "block");
+        n.style.width = Length::Px(w);
+        n.style.height = Length::Px(h);
+        n
+    }
+}
+
+/// Pluggable custom layout algorithm trait (`LAY-01`, `LAY-02`, `GRAM-03`).
+pub trait CustomLayoutAlgorithm: Send + Sync {
+    fn measure(
+        &self,
+        node: &LayoutNode,
+        constraints: Constraints,
+        child_sizes: &[(f32, f32)],
+    ) -> (f32, f32);
+
+    fn arrange(
+        &self,
+        node: &LayoutNode,
+        rect: Rect,
+        child_sizes: &[(f32, f32)],
+    ) -> Vec<Rect>;
+}
+
+/// Registry holding pluggable layout algorithms without modifying parser/core (`LAY-02`).
+#[derive(Default, Clone)]
+pub struct LayoutRegistry {
+    custom: IndexMap<String, Arc<dyn CustomLayoutAlgorithm>>,
+}
+
+impl LayoutRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(
+        &mut self,
+        name: impl Into<String>,
+        algo: Arc<dyn CustomLayoutAlgorithm>,
+    ) {
+        self.custom.insert(name.into(), algo);
+    }
+
+    pub fn get(&self, name: &str) -> Option<&Arc<dyn CustomLayoutAlgorithm>> {
+        self.custom.get(name)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LayoutOutput {
+    pub rects: IndexMap<String, Rect>,
+    pub measured: IndexMap<String, (f32, f32)>,
+}
+
+/// Compute layout for a `LayoutNode` tree inside `viewport`, validating directed constraints for cycles (`LAY-01`).
+pub fn compute_layout(
+    root: &LayoutNode,
+    viewport: Rect,
+    registry: &LayoutRegistry,
+    measurer: &dyn TextMeasurer,
+) -> Result<LayoutOutput, UiError> {
+    validate_constraint_cycles(root)?;
+    let mut out = LayoutOutput::default();
+    let root_constraints = Constraints::tight(viewport.w, viewport.h);
+    measure_node(root, root_constraints, registry, measurer, &mut out.measured)?;
+    arrange_node(root, viewport, registry, &out.measured, &mut out.rects)?;
+    Ok(out)
+}
+
+fn validate_constraint_cycles(root: &LayoutNode) -> Result<(), UiError> {
+    let mut deps_map: IndexMap<String, Vec<String>> = IndexMap::new();
+    fn collect(n: &LayoutNode, map: &mut IndexMap<String, Vec<String>>) {
+        map.insert(n.id.clone(), n.style.constraint_deps.clone());
+        for c in &n.children {
+            collect(c, map);
+        }
+    }
+    collect(root, &mut deps_map);
+
+    let mut visiting = HashSet::new();
+    let mut visited = HashSet::new();
+
+    fn dfs(
+        id: &str,
+        map: &IndexMap<String, Vec<String>>,
+        visiting: &mut HashSet<String>,
+        visited: &mut HashSet<String>,
+    ) -> Result<(), UiError> {
+        if visited.contains(id) {
+            return Ok(());
+        }
+        if !visiting.insert(id.to_string()) {
+            return Err(UiError::code(
+                "layout_cycle",
+                format!("cyclic layout constraint detected at '{id}'"),
+            ));
+        }
+        if let Some(deps) = map.get(id) {
+            for d in deps {
+                if !map.contains_key(d) {
+                    return Err(UiError::code(
+                        "unknown_layout_dep",
+                        format!("unknown layout constraint target '{d}' from '{id}'"),
+                    ));
+                }
+                dfs(d, map, visiting, visited)?;
+            }
+        }
+        visiting.remove(id);
+        visited.insert(id.to_string());
+        Ok(())
+    }
+
+    let ids: Vec<String> = deps_map.keys().cloned().collect();
+    for id in ids {
+        dfs(&id, &deps_map, &mut visiting, &mut visited)?;
+    }
+    Ok(())
+}
+
+fn resolve_dim(len: Length, avail: f32, min_v: f32, max_v: f32) -> Option<f32> {
+    let resolved = match len {
+        Length::Px(px) => Some(px),
+        Length::Percent(p) if avail.is_finite() => Some(avail * p / 100.0),
+        Length::Rem(r) => Some(r * 16.0),
+        _ => None,
+    }?;
+    Some(resolved.clamp(min_v, max_v))
+}
+
+fn measure_node(
+    node: &LayoutNode,
+    constraints: Constraints,
+    registry: &LayoutRegistry,
+    measurer: &dyn TextMeasurer,
+    measured: &mut IndexMap<String, (f32, f32)>,
+) -> Result<(f32, f32), UiError> {
+    if !node.style.visible {
+        measured.insert(node.id.clone(), (0.0, 0.0));
+        return Ok((0.0, 0.0));
+    }
+
+    let s = &node.style;
+    let explicit_w = resolve_dim(s.width, constraints.max_w, s.min_width, s.max_width);
+    let explicit_h = resolve_dim(s.height, constraints.max_h, s.min_height, s.max_height);
+
+    let pad_h = s.padding.horizontal();
+    let pad_v = s.padding.vertical();
+    let inner_max_w = (explicit_w.unwrap_or(constraints.max_w) - pad_h).max(0.0);
+    let inner_max_h = (explicit_h.unwrap_or(constraints.max_h) - pad_v).max(0.0);
+
+    // Measure leaf intrinsic / text
+    if node.children.is_empty() {
+        let (intr_w, intr_h) = if let Some((iw, ih)) = node.intrinsic_size {
+            (iw, ih)
+        } else if let Some((ref txt, ref fam, sz)) = node.text {
+            let wrap_w = if inner_max_w.is_finite() {
+                Some(inner_max_w)
+            } else {
+                None
+            };
+            measurer.measure_text(txt, fam, sz, wrap_w)
+        } else {
+            (0.0, 0.0)
+        };
+        let w = explicit_w
+            .unwrap_or(intr_w + pad_h)
+            .clamp(s.min_width, s.max_width);
+        let h = explicit_h
+            .unwrap_or(intr_h + pad_v)
+            .clamp(s.min_height, s.max_height);
+        let clamped = constraints.clamp(w, h);
+        measured.insert(node.id.clone(), clamped);
+        return Ok(clamped);
+    }
+
+    // Measure children
+    let child_constraints = Constraints::loose(inner_max_w, inner_max_h);
+    let mut child_sizes = Vec::with_capacity(node.children.len());
+    for c in &node.children {
+        child_sizes.push(measure_node(c, child_constraints, registry, measurer, measured)?);
+    }
+
+    let (content_w, content_h) = if let Some(custom) = registry.get(&s.algorithm) {
+        custom.measure(node, child_constraints, &child_sizes)
+    } else {
+        match s.algorithm.as_str() {
+            "flex_row" => {
+                let vis_cnt = node.children.iter().filter(|c| c.style.visible).count();
+                let gaps = if vis_cnt > 1 {
+                    s.gap * (vis_cnt - 1) as f32
+                } else {
+                    0.0
+                };
+                let sum_w: f32 = child_sizes.iter().map(|(w, _)| *w).sum::<f32>() + gaps;
+                let max_h: f32 = child_sizes.iter().map(|(_, h)| *h).fold(0.0, f32::max);
+                (sum_w, max_h)
+            }
+            "flex_column" | "scroll" | "dock" => {
+                let vis_cnt = node.children.iter().filter(|c| c.style.visible).count();
+                let gaps = if vis_cnt > 1 {
+                    s.gap * (vis_cnt - 1) as f32
+                } else {
+                    0.0
+                };
+                let max_w: f32 = child_sizes.iter().map(|(w, _)| *w).fold(0.0, f32::max);
+                let sum_h: f32 = child_sizes.iter().map(|(_, h)| *h).sum::<f32>() + gaps;
+                (max_w, sum_h)
+            }
+            "grid" => {
+                let cols = s.grid_cols.len().max(1);
+                let rows = node.children.len().div_ceil(cols);
+                let mut total_h = 0.0f32;
+                for r in 0..rows {
+                    let mut row_h = 0.0f32;
+                    for c in 0..cols {
+                        if let Some((_, ch)) = child_sizes.get(r * cols + c) {
+                            row_h = row_h.max(*ch);
+                        }
+                    }
+                    total_h += row_h;
+                }
+                if rows > 1 {
+                    total_h += s.gap * (rows - 1) as f32;
+                }
+                let w = if inner_max_w.is_finite() {
+                    inner_max_w
+                } else {
+                    child_sizes.iter().map(|(w, _)| *w).sum()
+                };
+                (w, total_h)
+            }
+            // stack / block / absolute / domain
+            _ => {
+                let max_w = child_sizes.iter().map(|(w, _)| *w).fold(0.0, f32::max);
+                let max_h = child_sizes.iter().map(|(_, h)| *h).fold(0.0, f32::max);
+                (max_w, max_h)
+            }
+        }
+    };
+
+    let w = explicit_w
+        .unwrap_or(content_w + pad_h)
+        .clamp(s.min_width, s.max_width);
+    let h = explicit_h
+        .unwrap_or(content_h + pad_v)
+        .clamp(s.min_height, s.max_height);
+    let final_size = constraints.clamp(w, h);
+    measured.insert(node.id.clone(), final_size);
+    Ok(final_size)
+}
+
+fn arrange_node(
+    node: &LayoutNode,
+    rect: Rect,
+    registry: &LayoutRegistry,
+    measured: &IndexMap<String, (f32, f32)>,
+    rects: &mut IndexMap<String, Rect>,
+) -> Result<(), UiError> {
+    rects.insert(node.id.clone(), rect);
+    if !node.style.visible || node.children.is_empty() {
+        return Ok(());
+    }
+
+    let s = &node.style;
+    let inner = Rect::new(
+        rect.x + s.padding.left,
+        rect.y + s.padding.top,
+        (rect.w - s.padding.horizontal()).max(0.0),
+        (rect.h - s.padding.vertical()).max(0.0),
+    );
+    let child_sizes: Vec<(f32, f32)> = node
+        .children
+        .iter()
+        .map(|c| measured.get(&c.id).copied().unwrap_or((0.0, 0.0)))
+        .collect();
+
+    if let Some(custom) = registry.get(&s.algorithm) {
+        let placements = custom.arrange(node, inner, &child_sizes);
+        for (c, cr) in node.children.iter().zip(placements) {
+            arrange_node(c, cr, registry, measured, rects)?;
+        }
+        return Ok(());
+    }
+
+    match s.algorithm.as_str() {
+        "flex_row" => {
+            arrange_flex(node, inner, true, &child_sizes, registry, measured, rects)?;
+        }
+        "flex_column" | "scroll" | "dock" => {
+            arrange_flex(node, inner, false, &child_sizes, registry, measured, rects)?;
+        }
+        "grid" => {
+            arrange_grid(node, inner, &child_sizes, registry, measured, rects)?;
+        }
+        // stack / absolute / block / domain
+        _ => {
+            for (c, &(mw, mh)) in node.children.iter().zip(&child_sizes) {
+                let cw = resolve_dim(c.style.width, inner.w, c.style.min_width, c.style.max_width)
+                    .unwrap_or(if c.style.flex_grow > 0.0 { inner.w } else { mw });
+                let ch = resolve_dim(c.style.height, inner.h, c.style.min_height, c.style.max_height)
+                    .unwrap_or(if c.style.flex_grow > 0.0 { inner.h } else { mh });
+                let anchor = c.style.anchor.unwrap_or(Anchor::TopLeft);
+                let (ax, ay) = match anchor {
+                    Anchor::TopLeft => (inner.x, inner.y),
+                    Anchor::Top => (inner.x + (inner.w - cw) * 0.5, inner.y),
+                    Anchor::TopRight => (inner.right() - cw, inner.y),
+                    Anchor::Left => (inner.x, inner.y + (inner.h - ch) * 0.5),
+                    Anchor::Center => (
+                        inner.x + (inner.w - cw) * 0.5,
+                        inner.y + (inner.h - ch) * 0.5,
+                    ),
+                    Anchor::Right => (inner.right() - cw, inner.y + (inner.h - ch) * 0.5),
+                    Anchor::BottomLeft => (inner.x, inner.bottom() - ch),
+                    Anchor::Bottom => (inner.x + (inner.w - cw) * 0.5, inner.bottom() - ch),
+                    Anchor::BottomRight => (inner.right() - cw, inner.bottom() - ch),
+                };
+                let cr = Rect::new(ax + c.style.offset_x, ay + c.style.offset_y, cw, ch);
+                arrange_node(c, cr, registry, measured, rects)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn arrange_flex(
+    node: &LayoutNode,
+    inner: Rect,
+    is_row: bool,
+    child_sizes: &[(f32, f32)],
+    registry: &LayoutRegistry,
+    measured: &IndexMap<String, (f32, f32)>,
+    rects: &mut IndexMap<String, Rect>,
+) -> Result<(), UiError> {
+    let s = &node.style;
+    let vis_indices: Vec<usize> = node
+        .children
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.style.visible)
+        .map(|(i, _)| i)
+        .collect();
+    if vis_indices.is_empty() {
+        return Ok(());
+    }
+    let main_avail = if is_row { inner.w } else { inner.h };
+    let cross_avail = if is_row { inner.h } else { inner.w };
+    let total_gap = s.gap * (vis_indices.len().saturating_sub(1)) as f32;
+
+    let mut base_main = Vec::with_capacity(vis_indices.len());
+    let mut total_fixed = 0.0f32;
+    let mut total_grow = 0.0f32;
+    for &i in &vis_indices {
+        let c = &node.children[i];
+        let m = if is_row {
+            resolve_dim(c.style.width, inner.w, c.style.min_width, c.style.max_width)
+                .unwrap_or(if c.style.flex_grow > 0.0 { 0.0 } else { child_sizes[i].0 })
+        } else {
+            resolve_dim(c.style.height, inner.h, c.style.min_height, c.style.max_height)
+                .unwrap_or(if c.style.flex_grow > 0.0 { 0.0 } else { child_sizes[i].1 })
+        };
+        base_main.push(m);
+        total_fixed += m;
+        total_grow += c.style.flex_grow.max(0.0);
+    }
+
+    let free = (main_avail - total_fixed - total_gap).max(0.0);
+    let mut main_sizes = Vec::with_capacity(vis_indices.len());
+    for (k, &i) in vis_indices.iter().enumerate() {
+        let c = &node.children[i];
+        let extra = if total_grow > 0.0 && c.style.flex_grow > 0.0 {
+            free * (c.style.flex_grow / total_grow)
+        } else {
+            0.0
+        };
+        let (min_m, max_m) = if is_row {
+            (c.style.min_width, c.style.max_width)
+        } else {
+            (c.style.min_height, c.style.max_height)
+        };
+        main_sizes.push((base_main[k] + extra).clamp(min_m, max_m));
+    }
+
+    let used_main: f32 = main_sizes.iter().sum::<f32>() + total_gap;
+    let leftover = (main_avail - used_main).max(0.0);
+    let (mut cursor, step_gap) = match s.justify {
+        JustifyContent::Start => (0.0, s.gap),
+        JustifyContent::Center => (leftover * 0.5, s.gap),
+        JustifyContent::End => (leftover, s.gap),
+        JustifyContent::SpaceBetween => {
+            if vis_indices.len() > 1 {
+                (0.0, s.gap + leftover / (vis_indices.len() - 1) as f32)
+            } else {
+                (0.0, s.gap)
+            }
+        }
+        JustifyContent::SpaceAround => {
+            let pad = leftover / (vis_indices.len() as f32 * 2.0);
+            (pad, s.gap + pad * 2.0)
+        }
+    };
+
+    for (k, &i) in vis_indices.iter().enumerate() {
+        let c = &node.children[i];
+        let main_sz = main_sizes[k];
+        let cross_explicit = if is_row {
+            resolve_dim(c.style.height, inner.h, c.style.min_height, c.style.max_height)
+        } else {
+            resolve_dim(c.style.width, inner.w, c.style.min_width, c.style.max_width)
+        };
+        let cross_sz = match (cross_explicit, s.align) {
+            (Some(v), _) => v,
+            (None, AlignItems::Stretch) => cross_avail,
+            (None, _) => {
+                if is_row {
+                    child_sizes[i].1.min(cross_avail)
+                } else {
+                    child_sizes[i].0.min(cross_avail)
+                }
+            }
+        };
+        let cross_off = match s.align {
+            AlignItems::Start | AlignItems::Stretch => 0.0,
+            AlignItems::Center => ((cross_avail - cross_sz) * 0.5).max(0.0),
+            AlignItems::End => (cross_avail - cross_sz).max(0.0),
+        };
+
+        let cr = if is_row {
+            Rect::new(inner.x + cursor, inner.y + cross_off, main_sz, cross_sz)
+        } else {
+            Rect::new(inner.x + cross_off, inner.y + cursor, cross_sz, main_sz)
+        };
+        arrange_node(c, cr, registry, measured, rects)?;
+        cursor += main_sz + step_gap;
+    }
+    Ok(())
+}
+
+fn arrange_grid(
+    node: &LayoutNode,
+    inner: Rect,
+    child_sizes: &[(f32, f32)],
+    registry: &LayoutRegistry,
+    measured: &IndexMap<String, (f32, f32)>,
+    rects: &mut IndexMap<String, Rect>,
+) -> Result<(), UiError> {
+    let s = &node.style;
+    let tracks = if s.grid_cols.is_empty() {
+        vec![Length::Fr(1.0)]
+    } else {
+        s.grid_cols.clone()
+    };
+    let cols = tracks.len();
+    let total_gap_x = s.gap * cols.saturating_sub(1) as f32;
+    let mut fixed_w = 0.0f32;
+    let mut total_fr = 0.0f32;
+    for t in &tracks {
+        match *t {
+            Length::Px(px) => fixed_w += px,
+            Length::Percent(p) => fixed_w += inner.w * p / 100.0,
+            Length::Rem(r) => fixed_w += r * 16.0,
+            Length::Fr(fr) => total_fr += fr.max(0.0),
+            Length::Auto => total_fr += 1.0,
+        }
+    }
+    let rem_w = (inner.w - fixed_w - total_gap_x).max(0.0);
+    let col_widths: Vec<f32> = tracks
+        .iter()
+        .map(|t| match *t {
+            Length::Px(px) => px,
+            Length::Percent(p) => inner.w * p / 100.0,
+            Length::Rem(r) => r * 16.0,
+            Length::Fr(fr) => {
+                if total_fr > 0.0 {
+                    rem_w * (fr / total_fr)
+                } else {
+                    0.0
+                }
+            }
+            Length::Auto => {
+                if total_fr > 0.0 {
+                    rem_w / total_fr
+                } else {
+                    0.0
+                }
+            }
+        })
+        .collect();
+
+    let rows = node.children.len().div_ceil(cols);
+    let mut y = inner.y;
+    for r in 0..rows {
+        let mut row_h = 0.0f32;
+        for c in 0..cols {
+            let idx = r * cols + c;
+            if let Some((_, ch)) = child_sizes.get(idx) {
+                row_h = row_h.max(*ch);
+            }
+        }
+        let mut x = inner.x;
+        for (c, &cw) in col_widths.iter().enumerate() {
+            let idx = r * cols + c;
+            if let Some(child) = node.children.get(idx) {
+                let cr = Rect::new(x, y, cw, row_h);
+                arrange_node(child, cr, registry, measured, rects)?;
+            }
+            x += cw + s.gap;
+        }
+        y += row_h + s.gap;
+    }
+    Ok(())
+}
+
+/// Domain-space linear projection helper (Graph pan/zoom, Timeline scrubbing — `LAY-02`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DomainProjection {
+    pub origin_x: f32,
+    pub origin_y: f32,
+    pub pan_x: f32,
+    pub pan_y: f32,
+    pub zoom: f32,
+}
+
+impl Default for DomainProjection {
+    fn default() -> Self {
+        Self {
+            origin_x: 0.0,
+            origin_y: 0.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
+            zoom: 1.0,
+        }
+    }
+}
+
+impl DomainProjection {
+    pub fn domain_to_layout(&self, dx: f32, dy: f32) -> [f32; 2] {
+        [
+            self.origin_x + (dx + self.pan_x) * self.zoom,
+            self.origin_y + (dy + self.pan_y) * self.zoom,
+        ]
+    }
+
+    pub fn layout_to_domain(&self, lx: f32, ly: f32) -> [f32; 2] {
+        let z = self.zoom.max(1e-5);
+        [
+            (lx - self.origin_x) / z - self.pan_x,
+            (ly - self.origin_y) / z - self.pan_y,
+        ]
+    }
+
+    /// Pointer-centric zoom keeping the domain point under `(px, py)` stationary (`SPECIFICATION.md` §12.1).
+    pub fn zoom_at(&mut self, px: f32, py: f32, factor: f32) {
+        let before = self.layout_to_domain(px, py);
+        self.zoom = (self.zoom * factor).clamp(0.1, 20.0);
+        let after = self.layout_to_domain(px, py);
+        self.pan_x += after[0] - before[0];
+        self.pan_y += after[1] - before[1];
+    }
+}

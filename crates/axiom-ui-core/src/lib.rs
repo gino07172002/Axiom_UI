@@ -5,7 +5,9 @@ pub mod behavior;
 pub mod catalog;
 pub mod display_list;
 pub mod expr;
+pub mod hit;
 pub mod ir;
+pub mod layout;
 pub mod runtime;
 pub mod skin;
 pub mod types;
@@ -18,11 +20,17 @@ pub use display_list::{
     StrokeStyle, TextAlign, DISPLAY_LIST_VERSION,
 };
 pub use expr::{eval_expr, parse_expr, ExprAst, ExprEnv, ExprVal};
+pub use hit::{hit_test, HitNode};
 pub use ir::{
     AuthorDocument, AxisMapping, BehaviorCmd, BehaviorDef, BehaviorUse, CompiledTemplate,
     ComponentDef, ComponentParam, Easing, InteractionState, IrNode, ParamType, PropValue,
     RepeatSpec, ShadowSpec, SkinDef, SkinSlotDef, StateRule, StyleDef, TransitionRule,
     SCHEMA_VERSION,
+};
+pub use layout::{
+    compute_layout, AlignItems, Anchor, Constraints, CustomLayoutAlgorithm, DomainProjection,
+    HeuristicTextMeasurer, JustifyContent, LayoutNode, LayoutOutput, LayoutRegistry, LayoutStyle,
+    TextMeasurer,
 };
 pub use runtime::{
     dispatch_event, resolve_property, state_map, AnimComposeMode, AnimOverlay, CascadeInput,
