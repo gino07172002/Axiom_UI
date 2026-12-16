@@ -36,3 +36,20 @@ Toolchain: `rustc 1.99.1` / `cargo 1.99.1` (Windows GNU / MinGW64, caches pinned
   - `cargo clippy --workspace --all-targets --offline -- -D warnings` -> **PASS** (0 warnings).
   - `CONFORMANCE.csv`: `GRAM-01`, `GRAM-02`, `IR-01`, `PATCH-01`, `PATCH-02`, `PATCH-03` -> **Native-pass**.
 - **Open items entering M2:** Implement retained Control/Visual reconciler (`LIFE-01`/`02`), property cascade & animation overlay (`PROP-01`/`02`), reactive binding DAG (`BIND-01`), event routing & gesture arbitration (`EVENT-01`/`02`), bounded expression/behavior VM (`BEH-01`/`02`, `GRAM-03`), and 5-skin Control/Visual runtime (`SKIN-01`/`02`/`03`).
+
+---
+
+## M2 — Retained Runtime, Keyed Lifecycle, Reactive Graph, Gestures, Bounded Behaviors & 5-Skin Contract
+
+- **Date:** 2026-12-16
+- **Architecture & Modules Implemented (`axiom-ui-core`):**
+  - `expr.rs`: pure bounded expression parser & evaluator (zero `eval`, max AST depth 64, op budget 4096, strict finite numeric checks, 16 whitelisted functions).
+  - `display_list.rs`: backend-neutral tree-structured `DisplayList` IR (`Group`, `Clip`, `Layer`, `DrawGeometry`, `DrawArc`, `DrawLine`, `DrawGlyphRun`, `DrawImage`, `DrawMaterial`, `DrawExternalSurface`, `ViewportHole`) + strict validator (`MAX_DISPLAY_DEPTH = 64`).
+  - `runtime.rs`: collision-free `InstanceId` + `InstanceTree` reconciler (parent-first mount, child-first unmount, `PointerCancel`/`Blur` before `Unmount`, kind-replacement state reset, duplicate-ID atomic rejection), `resolve_property` cascade with provenance trace & disabled gate, `AnimOverlay` (`Replace`/`Add`/`Multiply`), topological `ReactiveGraph` with cycle detection & `WritableRef` authorization, snapshotted `dispatch_event` (`Capture`/`Target`/`Bubble`), and deterministic `GestureArbiter` (`Click`/`Drag`/`Scroll`/`DoubleClick`/`LongPress`/`Pinch`).
+  - `behavior.rs`: unified composable widget & behavior runtime with per-behavior private state, explicit write allowlist, atomic draft/validate/derived-geometry-check rollback, and backend-neutral `DisplayList` emission.
+  - `skin.rs`: `SkinnedControlPair` declarative skin engine validating slot roles/hit shapes/mappings/expressions, live skin swap preserving Control identity/state/focus while canceling active gestures, and zero-side-effect rollback on invalid skin.
+- **Verification:**
+  - `cargo test --workspace --offline` -> **PASS** (14/14 M1+M2 test groups; includes all 7 v0.4 widgets + 8th custom widget, **516/516** shared-vs-inline equivalence cases, all **5 skins × 21 samples = 105** normalized inputs, live skin swap, non-rectangular polygon hit, and rollback tests).
+  - `cargo clippy --workspace --all-targets --offline -- -D warnings` -> **PASS** (0 warnings).
+  - `CONFORMANCE.csv`: `GRAM-03`, `LIFE-01`, `LIFE-02`, `PROP-01`, `PROP-02`, `BIND-01`, `EVENT-01`, `EVENT-02`, `SKIN-01`, `SKIN-02`, `SKIN-03`, `BEH-01`, `BEH-02` -> **Native-pass** (13 new P0 IDs, 20 total P0 passing).
+- **Open items entering M3:** Implement layout protocol (`LAY-01`), 2D affine/clip/polygon hit-testing (`HIT-01`), CPU Reference Renderer (sRGB & linear profiles), native `wgpu 24` GPU Renderer (`REND-01`..`REND-07`), native font shaping/atlas (Latin + CJK + DPI 100–200%), standalone `winit 0.30` window shell, and capture real native GPU screenshots.
