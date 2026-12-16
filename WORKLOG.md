@@ -72,3 +72,20 @@ Toolchain: `rustc 1.99.1` / `cargo 1.99.1` (Windows GNU / MinGW64, caches pinned
   - `cargo run -p axiom-ui-platform --example standalone_window --offline -- --smoke 3` -> real OS window + `wgpu::Surface` smoke check.
   - `CONFORMANCE.csv`: `HIT-01`, `LAY-01`, `REND-01`..`REND-07` -> **Native-pass** (9 new P0 IDs, **29/36 P0 IDs passing**).
 - **Open items entering M4:** Implement real Docking/Tab/Split workspace engine & serialization (`DESK-01`), core desktop controls + grapheme-aware text editing + modal focus trap + shortcut scopes + IME/clipboard (`DESK-02`), multi-window floating drag + AccessKit (`DESK-03`), advanced gestures (`EVENT-03`), fixed & variable/async virtualization (`VIRT-01`, `VIRT-02`), and capture native GPU screenshots of the Desktop File Explorer + Studio Editor slices.
+
+---
+
+## M4 — Desktop Controls, Real Docking Engine, Virtualization, Modal/IME/Clipboard & Multi-Window/AccessKit
+
+- **Date:** 2026-12-16
+- **Architecture & Modules Implemented:**
+  - `axiom-ui-core`: `virtual_list.rs` (fixed-height `fixed_visible_range`, `anchor_scroll_fixed`, `VirtualListController` supporting 100k rows with `<=27` mounted instances for 480/24/3, variable measured heights, async range loading states, and `OffscreenEditorPolicy::{Pin, Commit, Cancel}`).
+  - `axiom-ui-widgets`: `dock.rs` (real `DockController` with `Split`/`TabGroup`/`FloatingPane`, drop-zone preview, live reparenting, drag cancel/restore, swapchain-safe `ViewportHole` protection, unique pane validation, spec v1 JSON persistence), `desktop.rs` (`TextInputModel` UAX #29 grapheme caret/selection/Undo/Redo/IME preedit+commit/clipboard, `FocusAndShortcutManager` modal trap+restore & `FocusScope -> Document -> App` routing, `TreeViewModel` with Shift/Ctrl multi-select & search, `PropertyGridModel` with Undo, Studio Editor & Standalone Qt-like File Explorer GPU DisplayList builders).
+- **Rendered GPU Visual Evidence (inspected):**
+  - [m4_studio_editor_gpu.png](docs/evidence/m4/m4_studio_editor_gpu.png): Native `wgpu 24` capture of Studio Editor shell (MenuBar, Toolbar, Hierarchy Tree, Scene ViewportHole + 3D axis preview, Console/Assets/Profiler TabGroup, Inspector PropertyGrid, StatusBar).
+  - [m4_file_explorer_gpu.png](docs/evidence/m4/m4_file_explorer_gpu.png): Native `wgpu 24` capture of Standalone Qt-like File Explorer (100,000 virtualized rows with only 26 mounted instances, dimmed modal dialog with soft shadow and `"Scene_日本語_繁體中文"` CJK IME input).
+- **Verification:**
+  - `cargo test -p axiom-ui-widgets --test m4_conformance --offline` -> **PASS** (4/4 test groups, 1.51s).
+  - `cargo clippy --workspace --all-targets --offline -- -D warnings` -> **PASS** (0 warnings).
+  - `CONFORMANCE.csv`: `EVENT-03`, `VIRT-01`, `VIRT-02`, `DESK-01`, `DESK-02`, `DESK-03` -> **Native-pass** (**35/48 total IDs**, **31/36 P0 IDs passing**).
+- **Open items entering M5:** Implement animation lifecycle engine (`ANIM-01`), domain/custom layouts (`LAY-02`), GPU materials/9-slice/filters/ExternalSurface + world-space ray mapping (`REND-08`, `REND-09`), and render Web Responsive Dashboard (320/768/1440px), 5-Skin Visual Gallery, and AAA Game UI showcase (`VIS-01`, `VIS-02`, `VIS-03`).

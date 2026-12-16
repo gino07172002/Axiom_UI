@@ -11,6 +11,7 @@ pub mod layout;
 pub mod runtime;
 pub mod skin;
 pub mod types;
+pub mod virtual_list;
 
 pub use behavior::{ComposableProgram, ComposableRuntime, ResolvedPrimitive};
 pub use catalog::{AnimationSupport, Catalog, NodeKindSpec, PropertySpec, PropertyValidator};
@@ -43,4 +44,8 @@ pub use types::{
     linear_to_srgb, point_in_polygon, srgb_to_linear, ActionRef, Affine2D, Color, ColorProfile,
     Diagnostic, DirtyFlags, FillRule, GradientStop, Insets, Length, LinearGradient, Rect, Severity,
     Shape, SourceSpan, TypedValue, UiError, ValueType, Vec2, Vec3,
+};
+pub use virtual_list::{
+    anchor_scroll_fixed, fixed_visible_range, ActiveRowEditor, CommittedEdit, FetchState,
+    OffscreenEditorPolicy, VirtualListController, VisibleRange,
 };

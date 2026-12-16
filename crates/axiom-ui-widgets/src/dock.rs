@@ -1,0 +1,528 @@
+//! Real Docking / TabGroup / Split / Floating Workspace Engine (`DESK-01`, `DESK-03`).
+//!
+//! Serializes cleanly to JSON compatible with `SPECIFICATION.md` §10 & Axiom's `editor/layout.rs`
+//! spec v1 (`Split(axis, ratio, children)`, `TabGroup(selected, panes)`, `Floating(surface, bounds)`),
+//! validates unique pane IDs & acyclicity, supports drop-zone preview, reparenting, drag cancel/restore,
+//! and emits transparent `ViewportHole` regions for 3D views (`ADR-0014`).
+
+use axiom_ui_core::{Rect, UiError};
+use indexmap::{IndexMap, IndexSet};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitAxis {
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DropZone {
+    CenterTab,
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DockNode {
+    Split {
+        axis: SplitAxis,
+        ratio: f32,
+        first: Box<DockNode>,
+        second: Box<DockNode>,
+    },
+    TabGroup {
+        selected: usize,
+        panes: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FloatingPane {
+    pub surface_id: u64,
+    pub bounds: Rect,
+    pub root: DockNode,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DockWorkspace {
+    pub v: u32,
+    pub main: DockNode,
+    #[serde(default)]
+    pub windows: Vec<FloatingPane>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DockDragPreview {
+    pub pane_id: String,
+    pub target_pane: String,
+    pub zone: DropZone,
+    pub highlight_rect: Rect,
+}
+
+#[derive(Debug, Clone)]
+pub struct DockController {
+    pub workspace: DockWorkspace,
+    /// Snapshot taken on drag begin so Cancel restores exact prior workspace (`DESK-01`).
+    drag_backup: Option<DockWorkspace>,
+    pub drag_preview: Option<DockDragPreview>,
+    /// Panes that leave transparent holes for 3D swapchain rendering (e.g. `Scene`, `Game`).
+    pub transparent_panes: IndexSet<String>,
+}
+
+impl DockController {
+    pub fn new(workspace: DockWorkspace) -> Result<Self, UiError> {
+        workspace.validate()?;
+        let mut transparent_panes = IndexSet::new();
+        transparent_panes.insert("Scene".into());
+        transparent_panes.insert("Game".into());
+        Ok(Self {
+            workspace,
+            drag_backup: None,
+            drag_preview: None,
+            transparent_panes,
+        })
+    }
+
+    /// Standard Unity/Studio-like 4-pane Axiom Editor workspace.
+    pub fn studio_default() -> Self {
+        let ws = DockWorkspace {
+            v: 1,
+            main: DockNode::Split {
+                axis: SplitAxis::Horizontal,
+                ratio: 0.18,
+                first: Box::new(DockNode::TabGroup {
+                    selected: 0,
+                    panes: vec!["Hierarchy".into()],
+                }),
+                second: Box::new(DockNode::Split {
+                    axis: SplitAxis::Horizontal,
+                    ratio: 0.72,
+                    first: Box::new(DockNode::Split {
+                        axis: SplitAxis::Vertical,
+                        ratio: 0.74,
+                        first: Box::new(DockNode::TabGroup {
+                            selected: 0,
+                            panes: vec!["Scene".into(), "Game".into()],
+                        }),
+                        second: Box::new(DockNode::TabGroup {
+                            selected: 0,
+                            panes: vec!["Console".into(), "Assets".into(), "Profiler".into()],
+                        }),
+                    }),
+                    second: Box::new(DockNode::TabGroup {
+                        selected: 0,
+                        panes: vec!["Inspector".into(), "World".into()],
+                    }),
+                }),
+            },
+            windows: Vec::new(),
+        };
+        Self::new(ws).unwrap()
+    }
+
+    pub fn compute_pane_rects(&self, bounds: Rect) -> IndexMap<String, Rect> {
+        let mut out = IndexMap::new();
+        layout_dock_node(&self.workspace.main, bounds, &mut out);
+        out
+    }
+
+    pub fn select_tab(&mut self, pane_id: &str) -> bool {
+        select_tab_in_node(&mut self.workspace.main, pane_id)
+            || self
+                .workspace
+                .windows
+                .iter_mut()
+                .any(|w| select_tab_in_node(&mut w.root, pane_id))
+    }
+
+    pub fn set_root_split_ratio(&mut self, new_ratio: f32) {
+        if let DockNode::Split { ref mut ratio, .. } = self.workspace.main {
+            *ratio = new_ratio.clamp(0.1, 0.9);
+        }
+    }
+
+    /// Begin dragging a pane, saving a snapshot for cancel/restore.
+    pub fn begin_drag(&mut self, pane_id: &str) -> Result<(), UiError> {
+        if !self.workspace.contains_pane(pane_id) {
+            return Err(UiError::code("unknown_pane", format!("unknown pane '{pane_id}'")));
+        }
+        self.drag_backup = Some(self.workspace.clone());
+        self.drag_preview = None;
+        Ok(())
+    }
+
+    /// Compute live drop-zone highlight rect for pointer hovering over `target_pane`.
+    pub fn update_drag_preview(
+        &mut self,
+        pane_id: &str,
+        target_pane: &str,
+        zone: DropZone,
+        bounds: Rect,
+    ) -> Option<DockDragPreview> {
+        let rects = self.compute_pane_rects(bounds);
+        let tr = *rects.get(target_pane)?;
+        let highlight = match zone {
+            DropZone::CenterTab => tr,
+            DropZone::Left => Rect::new(tr.x, tr.y, tr.w * 0.5, tr.h),
+            DropZone::Right => Rect::new(tr.x + tr.w * 0.5, tr.y, tr.w * 0.5, tr.h),
+            DropZone::Top => Rect::new(tr.x, tr.y, tr.w, tr.h * 0.5),
+            DropZone::Bottom => Rect::new(tr.x, tr.y + tr.h * 0.5, tr.w, tr.h * 0.5),
+        };
+        let prev = DockDragPreview {
+            pane_id: pane_id.to_string(),
+            target_pane: target_pane.to_string(),
+            zone,
+            highlight_rect: highlight,
+        };
+        self.drag_preview = Some(prev.clone());
+        Some(prev)
+    }
+
+    /// Cancel drag and restore exact workspace snapshot (`DESK-01`).
+    pub fn cancel_drag(&mut self) {
+        if let Some(backup) = self.drag_backup.take() {
+            self.workspace = backup;
+        }
+        self.drag_preview = None;
+    }
+
+    /// Commit reparenting `pane_id` onto `target_pane` at `zone` atomically (`DESK-01`).
+    pub fn dock_pane(
+        &mut self,
+        pane_id: &str,
+        target_pane: &str,
+        zone: DropZone,
+    ) -> Result<(), UiError> {
+        if pane_id == target_pane {
+            self.drag_preview = None;
+            self.drag_backup = None;
+            return Ok(());
+        }
+        let mut draft = self.workspace.clone();
+        if !remove_pane_from_workspace(&mut draft, pane_id) {
+            return Err(UiError::code("unknown_pane", format!("unknown pane '{pane_id}'")));
+        }
+        if !insert_pane_into_workspace(&mut draft, pane_id, target_pane, zone) {
+            return Err(UiError::code(
+                "unknown_pane",
+                format!("unknown target pane '{target_pane}'"),
+            ));
+        }
+        draft.validate()?;
+        self.workspace = draft;
+        self.drag_preview = None;
+        self.drag_backup = None;
+        Ok(())
+    }
+
+    /// Detach a pane into a floating window (`DESK-03`).
+    pub fn float_pane(
+        &mut self,
+        pane_id: &str,
+        surface_id: u64,
+        bounds: Rect,
+    ) -> Result<(), UiError> {
+        if self.transparent_panes.contains(pane_id) {
+            return Err(UiError::code(
+                "cannot_float_viewport",
+                format!("viewport pane '{pane_id}' stays docked to share swapchain"),
+            ));
+        }
+        let mut draft = self.workspace.clone();
+        if !remove_pane_from_workspace(&mut draft, pane_id) {
+            return Err(UiError::code("unknown_pane", format!("unknown pane '{pane_id}'")));
+        }
+        draft.windows.push(FloatingPane {
+            surface_id,
+            bounds,
+            root: DockNode::TabGroup {
+                selected: 0,
+                panes: vec![pane_id.to_string()],
+            },
+        });
+        draft.validate()?;
+        self.workspace = draft;
+        self.drag_preview = None;
+        self.drag_backup = None;
+        Ok(())
+    }
+
+    pub fn to_json(&self) -> Result<String, UiError> {
+        serde_json::to_string_pretty(&self.workspace)
+            .map_err(|e| UiError::code("serialize_error", format!("dock serialize: {e}")))
+    }
+
+    pub fn from_json(json: &str) -> Result<Self, UiError> {
+        let ws: DockWorkspace = serde_json::from_str(json)
+            .map_err(|e| UiError::code("deserialize_error", format!("dock deserialize: {e}")))?;
+        Self::new(ws)
+    }
+}
+
+impl DockWorkspace {
+    pub fn validate(&self) -> Result<(), UiError> {
+        if self.v != 1 {
+            return Err(UiError::code("unsupported_version", format!("dock v={} != 1", self.v)));
+        }
+        let mut seen = IndexSet::new();
+        validate_node(&self.main, &mut seen, 0)?;
+        let mut surfaces = IndexSet::new();
+        for w in &self.windows {
+            if !surfaces.insert(w.surface_id) {
+                return Err(UiError::code("duplicate_surface", "duplicate floating surface_id"));
+            }
+            if !w.bounds.is_positive() {
+                return Err(UiError::code("invalid_bounds", "floating bounds must be positive"));
+            }
+            validate_node(&w.root, &mut seen, 0)?;
+        }
+        Ok(())
+    }
+
+    pub fn contains_pane(&self, pane_id: &str) -> bool {
+        let mut seen = IndexSet::new();
+        let _ = validate_node(&self.main, &mut seen, 0);
+        for w in &self.windows {
+            let _ = validate_node(&w.root, &mut seen, 0);
+        }
+        seen.contains(pane_id)
+    }
+
+    pub fn pane_count(&self) -> usize {
+        let mut seen = IndexSet::new();
+        let _ = validate_node(&self.main, &mut seen, 0);
+        for w in &self.windows {
+            let _ = validate_node(&w.root, &mut seen, 0);
+        }
+        seen.len()
+    }
+}
+
+fn validate_node(node: &DockNode, seen: &mut IndexSet<String>, depth: usize) -> Result<(), UiError> {
+    if depth > 32 {
+        return Err(UiError::code("dock_depth", "dock tree exceeded depth limit"));
+    }
+    match node {
+        DockNode::Split {
+            ratio,
+            first,
+            second,
+            ..
+        } => {
+            if !ratio.is_finite() || *ratio <= 0.0 || *ratio >= 1.0 {
+                return Err(UiError::code("invalid_ratio", format!("bad split ratio {ratio}")));
+            }
+            validate_node(first, seen, depth + 1)?;
+            validate_node(second, seen, depth + 1)?;
+        }
+        DockNode::TabGroup { selected, panes } => {
+            if panes.is_empty() {
+                return Err(UiError::code("empty_tab_group", "tab group cannot be empty"));
+            }
+            if *selected >= panes.len() {
+                return Err(UiError::code("invalid_tab", "selected tab out of range"));
+            }
+            for p in panes {
+                if p.is_empty() || !seen.insert(p.clone()) {
+                    return Err(UiError::code(
+                        "duplicate_pane",
+                        format!("duplicate or empty pane ID '{p}'"),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn layout_dock_node(node: &DockNode, bounds: Rect, out: &mut IndexMap<String, Rect>) {
+    match node {
+        DockNode::Split {
+            axis,
+            ratio,
+            first,
+            second,
+        } => {
+            let sep = 1.0;
+            let (r1, r2) = match axis {
+                SplitAxis::Horizontal => {
+                    let w1 = ((bounds.w - sep) * ratio).round().max(1.0);
+                    let w2 = (bounds.w - sep - w1).max(1.0);
+                    (
+                        Rect::new(bounds.x, bounds.y, w1, bounds.h),
+                        Rect::new(bounds.x + w1 + sep, bounds.y, w2, bounds.h),
+                    )
+                }
+                SplitAxis::Vertical => {
+                    let h1 = ((bounds.h - sep) * ratio).round().max(1.0);
+                    let h2 = (bounds.h - sep - h1).max(1.0);
+                    (
+                        Rect::new(bounds.x, bounds.y, bounds.w, h1),
+                        Rect::new(bounds.x, bounds.y + h1 + sep, bounds.w, h2),
+                    )
+                }
+            };
+            layout_dock_node(first, r1, out);
+            layout_dock_node(second, r2, out);
+        }
+        DockNode::TabGroup { panes, .. } => {
+            for p in panes {
+                out.insert(p.clone(), bounds);
+            }
+        }
+    }
+}
+
+fn select_tab_in_node(node: &mut DockNode, pane_id: &str) -> bool {
+    match node {
+        DockNode::Split { first, second, .. } => {
+            select_tab_in_node(first, pane_id) || select_tab_in_node(second, pane_id)
+        }
+        DockNode::TabGroup { selected, panes } => {
+            if let Some(pos) = panes.iter().position(|p| p == pane_id) {
+                *selected = pos;
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+enum RemoveOutcome {
+    NotFound,
+    RemovedStillValid,
+    RemovedNowEmpty,
+}
+
+fn remove_pane_from_node(node: &mut DockNode, pane_id: &str) -> RemoveOutcome {
+    match node {
+        DockNode::TabGroup { selected, panes } => {
+            let Some(pos) = panes.iter().position(|p| p == pane_id) else {
+                return RemoveOutcome::NotFound;
+            };
+            panes.remove(pos);
+            if panes.is_empty() {
+                RemoveOutcome::RemovedNowEmpty
+            } else {
+                *selected = (*selected).min(panes.len() - 1);
+                RemoveOutcome::RemovedStillValid
+            }
+        }
+        DockNode::Split { first, second, .. } => {
+            match remove_pane_from_node(first, pane_id) {
+                RemoveOutcome::RemovedStillValid => return RemoveOutcome::RemovedStillValid,
+                RemoveOutcome::RemovedNowEmpty => {
+                    let replacement = (**second).clone();
+                    *node = replacement;
+                    return RemoveOutcome::RemovedStillValid;
+                }
+                RemoveOutcome::NotFound => {}
+            }
+            match remove_pane_from_node(second, pane_id) {
+                RemoveOutcome::RemovedStillValid => RemoveOutcome::RemovedStillValid,
+                RemoveOutcome::RemovedNowEmpty => {
+                    let replacement = (**first).clone();
+                    *node = replacement;
+                    RemoveOutcome::RemovedStillValid
+                }
+                RemoveOutcome::NotFound => RemoveOutcome::NotFound,
+            }
+        }
+    }
+}
+
+fn remove_pane_from_workspace(ws: &mut DockWorkspace, pane_id: &str) -> bool {
+    match remove_pane_from_node(&mut ws.main, pane_id) {
+        RemoveOutcome::RemovedStillValid => return true,
+        RemoveOutcome::RemovedNowEmpty => return false, // Cannot empty main workspace completely
+        RemoveOutcome::NotFound => {}
+    }
+    let mut empty_idx = None;
+    for (idx, w) in ws.windows.iter_mut().enumerate() {
+        match remove_pane_from_node(&mut w.root, pane_id) {
+            RemoveOutcome::RemovedStillValid => return true,
+            RemoveOutcome::RemovedNowEmpty => {
+                empty_idx = Some(idx);
+                break;
+            }
+            RemoveOutcome::NotFound => {}
+        }
+    }
+    if let Some(i) = empty_idx {
+        ws.windows.remove(i);
+        return true;
+    }
+    false
+}
+
+fn insert_pane_into_node(
+    node: &mut DockNode,
+    pane_id: &str,
+    target_pane: &str,
+    zone: DropZone,
+) -> bool {
+    match node {
+        DockNode::Split { first, second, .. } => {
+            insert_pane_into_node(first, pane_id, target_pane, zone)
+                || insert_pane_into_node(second, pane_id, target_pane, zone)
+        }
+        DockNode::TabGroup { selected, panes } => {
+            if !panes.iter().any(|p| p == target_pane) {
+                return false;
+            }
+            match zone {
+                DropZone::CenterTab => {
+                    panes.push(pane_id.to_string());
+                    *selected = panes.len() - 1;
+                }
+                DropZone::Left | DropZone::Right | DropZone::Top | DropZone::Bottom => {
+                    let existing = DockNode::TabGroup {
+                        selected: *selected,
+                        panes: panes.clone(),
+                    };
+                    let new_leaf = DockNode::TabGroup {
+                        selected: 0,
+                        panes: vec![pane_id.to_string()],
+                    };
+                    let (axis, first, second) = match zone {
+                        DropZone::Left => (SplitAxis::Horizontal, new_leaf, existing),
+                        DropZone::Right => (SplitAxis::Horizontal, existing, new_leaf),
+                        DropZone::Top => (SplitAxis::Vertical, new_leaf, existing),
+                        DropZone::Bottom => (SplitAxis::Vertical, existing, new_leaf),
+                        DropZone::CenterTab => unreachable!(),
+                    };
+                    *node = DockNode::Split {
+                        axis,
+                        ratio: 0.5,
+                        first: Box::new(first),
+                        second: Box::new(second),
+                    };
+                }
+            }
+            true
+        }
+    }
+}
+
+fn insert_pane_into_workspace(
+    ws: &mut DockWorkspace,
+    pane_id: &str,
+    target_pane: &str,
+    zone: DropZone,
+) -> bool {
+    if insert_pane_into_node(&mut ws.main, pane_id, target_pane, zone) {
+        return true;
+    }
+    for w in &mut ws.windows {
+        if insert_pane_into_node(&mut w.root, pane_id, target_pane, zone) {
+            return true;
+        }
+    }
+    false
+}

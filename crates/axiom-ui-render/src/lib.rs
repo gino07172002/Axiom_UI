@@ -7,6 +7,7 @@ pub mod text;
 pub mod wgpu_renderer;
 
 pub use axiom_ui_core::SCHEMA_VERSION;
+pub use wgpu;
 pub use cpu_ref::{composite_premul, CpuImage, CpuReferenceRenderer};
 pub use text::{FontSystem, PositionedGlyph, RasterizedGlyph, ShapedLine};
 pub use wgpu_renderer::{

@@ -2,6 +2,8 @@
 //! `arboard` Clipboard, `accesskit` Accessibility Tree Bridge, and Multi-Window Surface Manager
 //! (`REND-07`, `DESK-02`, `DESK-03`).
 
+pub use accesskit;
+pub use winit;
 use accesskit::{Node as AkNode, NodeId as AkNodeId, Rect as AkRect, Role as AkRole, Tree as AkTree, TreeUpdate};
 use axiom_ui_core::{Color, DisplayList, Rect};
 use axiom_ui_render::{AxiomWgpuRenderer, FontSystem, UiViewport};
