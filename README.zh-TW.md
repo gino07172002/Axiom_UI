@@ -1,0 +1,358 @@
+<p align="center">
+  <img src="assets/axiom-ui-logo.jpg" alt="Axiom UI Framework Logo" width="760">
+</p>
+
+<p align="center">
+  <a href="README.md">English</a> | <strong>繁體中文 (Traditional Chinese)</strong>
+</p>
+
+# Axiom UI Framework
+
+**以 Rust 打造的 AI-first、低 Token、保留模式（Retained-Mode）、GPU 加速通用 UI 框架（`wgpu 24` / `winit 0.30` / `cosmic-text 0.19`）。**
+
+Axiom UI 將三大類產品目標統一在**同一套強型別 UI IR、單一保留模式 Runtime 與 GPU 渲染器**上，且**完全不依賴任何遊戲引擎或 `egui`**：
+
+1. **獨立桌面程式與專業編輯器工具**（對標 Qt / WPF / Unity Editor / Blender 密度）：提供簡潔的 `axiom-ui::App` SDK、34 種內建標準互動元件（`Button`、`Checkbox`、`Toggle`、`RadioButton`、`Slider`、`Input`、`TextArea`、`ComboBox`、`ListBox`、`ScrollView`、`TreeView`、`TableView`、`PropertyGrid`、`MenuBar`、`ContextMenu`、`Tabs`/`Dock`、`Splitter`、`Dialog`/`Modal`、`ColorPicker`、`FilePicker`（`rfd`）、`Chart`、`Donut`）、閒置休眠按需重繪（`ControlFlow::Wait`）、`cosmic-text` HarfBuzz / BiDi / 中日文 / Emoji 文字塑形、OS 剪貼簿（`arboard`）與 AccessKit 語意樹快照。
+2. **工業監控 HMI 與現代宣告式儀表板**（對標 SCADA / CSS / QML / Slint）：以縮排語法 **AUL（Axiom UI Language）** 撰寫介面，支援 Flex / Grid / Block / Stack / Anchor 排版、強型別響應式資料綁定（`@path`、`<-> path`）、高頻遙測更新、內建圖表與 100–200% DPI 縮放。
+3. **AAA 遊戲 UI 與高自由度圖形介面**（對標 UI Toolkit / UMG / RmlUi）：可透過 `UiSession`（`LoadOp::Load`）無縫疊加於外部 `wgpu 24` 3D 場景之上；將控制項語意（`Control`）與可熱替換外觀（`Skin`：`Classic` / `Studio` / `Modern` / `Arcane` / `Graphic`）完全解耦，並內建不規則 `hit_polygon` 命中區、圓形/多邊形遮罩、群組透明度圖層、混合模式、`naga` 驗證 WGSL 自訂材質、放射狀/路徑自訂排版（`layout=radial`/`path`）、九宮格縮放、動畫補間與外部 `RenderTexture` 合成。
+
+---
+
+## 快速開始（`axiom-ui` SDK）
+
+```toml
+[dependencies]
+axiom-ui = { git = "https://github.com/gino07172002/Axiom_UI" }
+```
+
+```rust
+use axiom_ui::App;
+
+fn main() -> anyhow::Result<()> {
+    App::new()
+        .title("系統設定")
+        .size(640, 480)
+        .load_aul(r#"
+use Studio
+Window #root "系統設定":
+  Column pad=16 gap=10 fill:
+    Text "應用程式設定" font=18 weight=700
+    Input #name placeholder="工作站名稱" <-> settings.name
+    Toggle #mon "啟用監控" <-> settings.enabled
+    Slider #interval min=1 max=60 step=1 <-> settings.interval
+    Button #save "儲存" bg=$accent color=#ffffff -> save
+"#)
+        .state("settings.name", "Axiom Station")
+        .state("settings.enabled", true)
+        .state("settings.interval", 15.0)
+        .command("save", |ctx| {
+            let name = ctx.get_str("settings.name").unwrap_or("");
+            ctx.set("status", format!("已儲存 {name}"));
+        })
+        .run() // 或改用 .into_session() 嵌入 wgpu 程式，或 .into_headless() 進行無頭自動化測試！
+}
+```
+
+Standalone（`App`）、Embedded（`UiSession`）、Headless（`HeadlessApp`）與自訂控制項（`WidgetPaintProvider`）完整教學請見 [docs/QUICKSTART.md](docs/QUICKSTART.md)。
+
+---
+
+## 目前採用的 UI 格式：AUL（Axiom UI Language）完整說明
+
+Axiom UI 使用 **AUL（`.aul`）** 作為主要 UI 宣告與 AI 編輯格式。它是一種嚴格兩空白縮排的宣告式語言，會直接編譯為強型別 Canonical IR（`AuthorDocument` → `CompiledTemplate`），具備精確的行列錯誤定位（`SourceSpan`）與無損標準格式化器（Canonical Formatter）。
+
+### 1. 文件結構與語法規則
+
+- **檔頭宣告**：每份 AUL 檔案頂端必須以 `use <Theme>` 指定主題（內建 `Classic`、`Studio`、`Modern`、`Arcane`、`Graphic`，亦可自行註冊），且整個文件包含**唯一一個根節點**（如 `Window` 或 `Panel`）。
+- **嚴格兩空白縮排**：每層縮排固定為 **2 個半形空白**（禁用 Tab，會回報 `indentation_error`）。凡是帶有子節點、屬性區塊、狀態規則或事件處理器的行，行尾必須加冒號 `:`。
+- **註解**：單行或行尾使用 `// ...`（`#` 專用於穩定節點 ID `#id`，不可作註解）。
+- **精簡重複列（`with` 區塊）**：`with <Prefix>:` 會在建樹前自動把每個子行展開成 `<Prefix> <子行>`，大幅減少清單重複前綴。
+
+### 2. 節點語法結構
+
+```aul
+<元件種類> [#穩定ID] [.樣式類別...] ["主文字" | @唯讀路徑] [屬性=值...] [旗標...] [<-> 雙向綁定路徑] [-> 指令名稱][:]
+```
+
+- **穩定節點 ID（`#id`）**：提供給局部修補（`patch`）、AI 檢視器（`AiInspector`）、無頭測試（`click_id`）及 Keyed Reconciliation 使用的穩定識別符。
+- **樣式類別（`.name`）**：套用一個或多個頂層 `style` 定義，依確定性順序進行屬性層疊（Cascade）。
+- **位置參數**：`"字串"` 或 `@state.path` 會依元件 Catalog 自動對應至該元件的主要屬性（例如 `Text`/`Button` 的 `text`、`Window`/`Chart` 的 `title`）。
+- **資料綁定與指令**：
+  - `@path` — 唯讀響應式資料綁定（如 `rows=@editor.console_rows`、`value=@game.stat_atk`、`Text @system.fps`）。
+  - `<-> path` — 雙向強型別資料綁定，自動將 `Input`、`TextArea`、`Slider`、`Toggle`、`Checkbox`、`ComboBox`、`Tabs`、`TreeView`、`TableView`、`ColorPicker`、`FilePicker` 等控制項寫回宿主狀態。
+  - `-> action` 或 `-> action(arg)` — 觸發時送出的型別化宿主指令。
+  - `App::run` 內建即時系統遙測路徑：`@system.fps`、`@system.dpi`、`@system.frame_ms`。
+- **主題 Token 與受限運算式**：
+  - `$token` — 經 `Catalog` 驗證的語意主題 Token（如 `$bg`、`$surface`、`$text`、`$muted`、`$border`、`$accent`、`$danger`、`$success`、`$warning`、`$radius.md`、`$space.md`）。
+  - `=expr` — 無 `eval` 的安全純運算式（最大 AST 深度 64，嚴格檢查有限數值）。
+  - 線性漸層：`bg=linear(135, #1e293b 0%, #0f172a 100%)`。
+- **簡寫屬性別名與旗標**：
+  - 編譯器會自動正規化簡寫屬性：`w`（`width`）、`h`（`height`）、`min_w`/`max_w`/`min_h`/`max_h`、`pad`（`padding`）、`bg`/`fill`（`background`）、`fg`（`color`）、`stroke`（`border`）、`sw`（`stroke_width`）、`rot`（`rotation`）、`z`（`z_index`）、`row`（`row_height`）。
+  - 常用布林旗標：`fill`、`center`、`wrap`、`virtual`、`pan`、`zoom`、`modal`、`hidden`、`disabled`、`pause`、`escape`、`hit`、`focus`。
+
+### 3. 互動狀態、補間動畫、流程控制與可重用定義
+
+```aul
+use Studio
+
+// 可重用樣式：內含行內互動狀態與補間動畫
+style PrimaryBtn:
+  bg=$accent color=#ffffff radius=6 pad=8
+  hover bg=$accentHover
+  pressed bg=$accentActive
+  disabled opacity=0.45
+  transition bg 140ms ease-out
+
+// 強型別可重用元件（支援預設參數值）
+component MetricCard(title:string, val:string, accent:color=$accent):
+  Card bg=$surface border=$border radius=8 pad=12 gap=6 fill:
+    Text @title font=12 color=$muted
+    Text @val font=22 weight=700 color=@accent
+
+// 宣告式受限行為（安全私密狀態與指令發射）
+behavior PressCounter:
+  on pointerdown:
+    request_capture
+  on pointerup:
+    release_capture
+    emit increment
+
+// 根節點樹：結合條件渲染、Keyed 迴圈與非矩形按鈕
+Window #root "Axiom 監控儀表板":
+  Column bg=$bg pad=14 gap=10 fill:
+    Row gap=10 h=96:
+      MetricCard title="每秒請求數" val=@kpi.rps
+      MetricCard title="p95 延遲" val=@kpi.p95 accent=#3ec480
+    if @alerts.has_active:
+      Panel #alert_banner bg=#3b1820 border=$danger radius=6 pad=8:
+        Text @alerts.headline color=#ffb4bd
+    Column #list gap=4:
+      for item in @services key=item.id:
+        Text @item.name font=13
+    Row gap=12 align=center:
+      Button #deploy .PrimaryBtn "立即部署" w=120 h=34 -> deploy_now
+      Button #equip "裝備配置" w=160 h=38 hit_polygon="0.10,0 1,0 0.90,1 0,1" -> equip
+```
+
+其他支援語法與進階屬性：
+- `repeat i 6:` — 固定次數 Keyed 重複展開。
+- `with Button w=64 h=30:` — 同質兄弟節點精簡前綴展開。
+- `skin <name> <json>` — 宣告式 `SkinDef`，可即時更換控制項外觀而不改變語意與鍵盤無障礙角色。
+- 遊戲與圖形屬性：`viewport_hole=true`（透明視口洞）、`external_surface=<id>`（外部 3D 紋理）、`material="<wgsl_id>"`（自訂 WGSL 著色器）、`mask_shape=circle|rounded|polygon`、`hit_polygon="x0,y0 ..."`、`layout=radial|path`、`anchor=top-left|center|bottom-right|...`。
+
+### 4. 交易式原子局部修補格式（`patch` — AI 低 Token 修改核心）
+
+AI 或工具修改畫面時不需要重寫整份 UI 檔，而是送出帶版號驗證（`rev=N`）的原子修補區塊（`DocumentStore::apply_patch_aul`）：
+
+```aul
+patch document rev=3:
+  set #deploy text="部署 v2" w=150 bg=#2563eb
+  set #alert_banner border=unset
+  move #deploy parent=#footer index=0
+  remove #legacy_hint
+```
+
+- 支援範圍（Scope）：`document`、`style`、`component`、`override`；若需新增子節點可透過強型別 `PatchOp::InsertNode`（JSON / Rust 交易 API）執行。
+- 只要 `rev=N` 過期、目標 `#id` 不存在、型別錯誤或重複 ID，整筆交易會**全數回滾**；`undo()` / `redo()` 皆以單調遞增版號記錄。
+
+### 5. 內建標準元件與排版目錄
+
+| 分類 | 內建 AUL 節點名稱 |
+|---|---|
+| **排版與容器** | `Window`、`Column`、`Row`、`Grid`、`Stack`、`Overlay`、`Box`、`Panel`、`Card`、`ScrollView`（`Scroll`）、`Splitter` |
+| **按鈕與選擇控制項** | `Button`、`Checkbox`、`Toggle`、`RadioButton`、`ComboBox`、`ListBox`、`ColorPicker`、`FilePicker` |
+| **文字與數值回饋** | `Text`、`Input`、`TextArea`、`Slider`、`Progress`、`Badge`、`Divider` |
+| **桌面與資料檢視** | `MenuBar`、`Menu`、`ContextMenu`、`Toolbar`、`StatusBar`、`Tabs`（`TabGroup`/`Dock`）、`Dialog`（`Modal`/`Popup`）、`TreeView`、`TableView`（`Table`/`TreeTable`）、`PropertyGrid` |
+| **資料視覺化** | `Chart`（時間序列折線圖）、`Donut`（環狀儀表） |
+| **自訂擴充** | 透過 `App::register_widget("NodeCanvas", ...)`（`WidgetPaintProvider`）或 `LayoutRegistry` 註冊，**無需修改任何語法或核心程式碼** |
+
+---
+
+## 真實 BPE Token 效率實測驗證（`o200k_base` & `cl100k_base`）
+
+不同於先前的位元組估計代理指標，以下所有數據皆透過 **`tiktoken-rs 0.12.1`** 實際執行 OpenAI 官方 BPE 分詞器（`o200k_base` 對應 GPT-4o / o 系列現代模型；`cl100k_base` 對應 GPT-4 世代基準），且每份 AUL 檔案皆經過真實編譯器驗證、每筆局部修補皆經由 `DocumentStore` 真實套用。
+
+可隨時重現量測：
+
+```powershell
+. .\scripts\env.ps1
+cargo run -p axiom-ui --example verify_tokens
+```
+
+原始 JSON 證據：[docs/evidence/m8/bpe_token_report.json](docs/evidence/m8/bpe_token_report.json) · 基準程式碼：[verify_tokens.rs](crates/axiom-ui/examples/verify_tokens.rs)。
+
+### 1. 跨框架等價介面真實 BPE Token 比較（相同功能與結構，無刻意填充）
+
+| 介面情境 | **AUL**（`o200k` / `cl100k`） | **Slint**（`o200k` / `cl100k`） | **Rust `egui`**（`o200k` / `cl100k`） | **HTML + CSS**（`o200k` / `cl100k`） | **Canonical IR JSON**（`o200k` / `cl100k`） |
+|---|---:|---:|---:|---:|---:|
+| **設定對話框**（視窗、輸入框、開關、滑桿、下拉選單、雙按鈕、狀態列） | **142** / 137 *（12 行，533 B）* | 308 / 302 *（AUL 省 **53.9%**）* | 346 / 344 *（AUL 省 **59.0%**）* | 399 / 398 *（AUL 省 **64.4%**）* | 833 / 824 *（AUL 省 **83.0%**）* |
+| **工業 SCADA HMI 面板**（工具列、分頁、開關、E-STOP、滑桿、屬性表、折線圖、環狀表、告警表） | **370** / 367 *（21 行，1,132 B）* | 602 / 599 *（AUL 省 **38.5%**）* | 753 / 753 *（AUL 省 **50.9%**）* | 969 / 971 *（AUL 省 **61.8%**）* | 2,035 / 2,017 *（AUL 省 **81.8%**）* |
+
+### 2. 全部 9 個真實 M8.3 展示與 M8.4 外部獨立 App 實測數據
+
+| 真實應用 `.aul` 原始檔 | 行數 | UTF-8 大小 | **AUL (`o200k`)** | **AUL (`cl100k`)** | 編譯後 Canonical IR JSON (`o200k`) | 相較 IR JSON 節省比例 |
+|---|---:|---:|---:|---:|---:|---:|
+| M8.3 `studio_editor.aul` | 42 | 2,547 B | **740** | 727 | 4,151 | **-82.2%** |
+| M8.3 `file_explorer.aul` | 32 | 1,974 B | **550** | 535 | 3,026 | **-81.8%** |
+| M8.3 `responsive_dashboard.aul` | 46 | 2,691 B | **812** | 803 | 4,736 | **-82.9%** |
+| M8.3 `aaa_game_ui.aul` | 47 | 2,899 B | **920** | 907 | 5,315 | **-82.7%** |
+| M8.4 `external/file-explorer` | 33 | 1,985 B | **566** | 553 | 3,157 | **-82.1%** |
+| M8.4 `external/text-editor` | 28 | 1,571 B | **481** | 471 | 2,620 | **-81.6%** |
+| M8.4 `external/hmi-monitor` | 56 | 3,382 B | **1,030** | 1,022 | 5,960 | **-82.7%** |
+| M8.4 `external/node-editor` | 30 | 1,704 B | **482** | 473 | 2,679 | **-82.0%** |
+| M8.4 `external/game-character-menu` | 49 | 3,052 B | **990** | 985 | 5,568 | **-82.2%** |
+
+### 3. O(1) 原子局部修補與 1,000 節點 AI 代理往返成本實測
+
+| UI 節點規模 | **實測局部 Patch（`o200k` / `cl100k`）** | 整檔重寫 AUL (`o200k`) | 整檔 IR JSON (`o200k`) | 相較整檔重寫 AUL 節省比例 |
+|---:|---:|---:|---:|---:|
+| `10` 個節點 | **15** / 15 *（38 B）* | 147 | 867 | **-89.80%** |
+| `100` 個節點 | **15** / 15 *（39 B）* | 1,407 | 8,466 | **-98.93%** |
+| `1,000` 個節點 | **15** / 15 *（40 B）* | 14,007 | 84,969 | **-99.89%** |
+| `10,000` 個節點 | **16** / 16 *（41 B）* | 158,007 | 876,969 | **-99.99%** |
+
+- **1,000 節點 AI 代理「讀取 + 局部修改」完整往返**：使用分頁檢視 `AiInspector::tree(depth=2, limit=16)` + `inspect("n500")` + 原子 `patch`，總耗費僅 **629 `o200k` tokens**；相較讀取並整檔重寫 1,000 節點 AUL 所需的 **28,014 `o200k` tokens**，節省 **97.75%**。
+- **誠實邊界聲明（`AI-02`）**：上述靜態 BPE Token 數值皆為精確可重現量測；至於跨多款真實 LLM API 的**端到端一次通過率（`pass@1`）與多輪除錯重試總成本**，仍誠實維持於 `CONFORMANCE.csv` 的 `AI-02` `Partial-native` 追蹤項目，未做任何未實測外推。
+
+---
+
+## 系統架構總覽
+
+```text
+AUL (.aul) / Typed Rust API / 原子 Patch
+                    │
+                    ▼
+   AuthorDocument ─► Compiler ─► Canonical Typed IR
+                    │
+        UnifiedUiEngine（單一保留模式 Runtime）
+   ├── 增量髒標記快取（閒置快取命中 / 純繪製更新跳過 Layout）
+   ├── Keyed InstanceTree + ReactiveGraph + AnimationEngine + GestureArbiter
+   ├── 34 種標準互動元件庫 + 自訂 WidgetPaintProvider 擴充介面
+   ├── SkinDef 計算 + Layer / Mask / Filter / Transform / Clip / Overlay Z 序
+   └── 即時 CoreAccessibleNode 語意樹 -> accesskit::TreeUpdate
+                    │
+        與後端無關的 Display List IR
+                    │
+      ┌─────────────┴──────────────┐
+      ▼                            ▼
+CPU 參考渲染器              原生 wgpu 24 GPU 渲染器
+(sRGB & Linear 基準)       (cosmic-text + swash + naga WGSL + winit 0.30)
+```
+
+### Workspace Crate 分層
+
+| Crate | 職責說明 | 禁止依賴（由 `check-deps.ps1` 自動驗證） |
+|---|---|---|
+| **`axiom-ui`** | **統一頂層 SDK 入口**：提供 `App`（獨立桌面）、`UiSession`（嵌入 `wgpu 24`）、`HeadlessApp`（CI 與 GPU 截圖測試），自動註冊全部標準元件與排版演算法 | `egui`、所有遊戲 crate |
+| `axiom-ui-core` | Canonical Typed IR、Catalog 註冊表、`UnifiedUiEngine`、Keyed Reconciler、屬性層疊、響應式 DAG、動畫引擎、受限運算式/行為 VM、排版協議、2D 仿射命中、虛擬化、Display List IR | `wgpu`、`winit`、`egui`、`axiom-runtime`、所有遊戲 crate |
+| `axiom-ui-authoring` | AUL 詞法/語法剖析器（含 `SourceSpan`）、Component/Style/`with` 展開、標準格式化器、原子屬性/結構 Patch Store（Undo/Redo）、作用域隔離持久化、有界 AI 檢視/Diff API | `wgpu`、`winit`、`egui`、所有遊戲 crate |
+| `axiom-ui-render` | Display List 驗證器、CPU 參考渲染器、原生 `wgpu 24` GPU 渲染器（`cosmic-text 0.19` + `harfrust` + `swash` + `unicode-bidi` 文字排版、離屏圖層、遮罩、混合模式、漸層、九宮格、陰影、`naga` WGSL 材質、ExternalSurface、PNG 回讀） | `winit`、`egui`、所有遊戲 crate |
+| `axiom-ui-platform` | `winit 0.30` 按需重繪（`ControlFlow::Wait`/`Poll`）、多視窗、滑鼠左中右鍵、2D 滾輪、完整鍵盤快捷鍵、系統游標、OS 檔案拖放、Surface 錯誤恢復、即時 `FrameMetrics`、`arboard` 剪貼簿、`rfd 0.18` 原生檔案對話框、`accesskit` 橋接 | `egui`、所有遊戲 crate |
+| `axiom-ui-widgets` | 34 種標準互動元件實作（`standard_widgets.rs`）、Docking 工作區序列化、虛擬化清單、自訂排版（`RadialLayout` / `PathLayout`）與 5 套宣告式皮膚 | `egui`、所有遊戲 crate |
+| `axiom-ui-axiom-adapter` | Axiom 遊戲引擎 `ui.document` v1/v2 轉譯配接層、`RuntimeCommand` 匯流排、`observe.ui_layout` 投影與 `egui` 共存回退機制（人類視覺驗收通過前保留 `egui`） | 禁止硬依賴 `axiom-runtime`、`fps`、`rts`、`action`、`combat` |
+
+---
+
+## 建置與驗證（Windows PowerShell）
+
+```powershell
+# 載入工作區工具鏈與 D 槽 Cargo 快取
+. .\scripts\env.ps1
+
+# 驗證 ARCH-01 依賴邊界（全部 7 個 crate，0 禁止依賴）
+.\scripts\check-deps.ps1
+
+# 嚴格 Clippy 與全工作區 47 項一致性測試
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+
+# 執行真實 BPE Token 效率驗證（tiktoken-rs）
+cargo run -p axiom-ui --example verify_tokens
+
+# 啟動旗艦 AUL 驅動獨立桌面 Studio Editor
+cargo run -p axiom-ui --example standalone_app
+```
+
+---
+
+## M8.3 AUL 驅動展示畫面（零手寫 DisplayList）
+
+以下 4 個畫面完全由 32–47 行 `.aul` 搭配標準元件庫撰寫，並於真實硬體 `wgpu 24` 渲染輸出（`crates/axiom-ui/examples/aul/`）：
+
+| 展示項目 | AUL 原始檔 | 硬體 GPU 實拍輸出 |
+|---|---|---|
+| **Studio Editor（42 行 AUL · 740 `o200k` tokens · 透明 ViewportHole）** | [studio_editor.aul](crates/axiom-ui/examples/aul/studio_editor.aul) | ![M8 Studio Editor](docs/evidence/m8/m8_aul_studio_editor.png) |
+| **10 萬筆虛擬檔案總管（32 行 AUL · 550 `o200k` tokens · Modal）** | [file_explorer.aul](crates/axiom-ui/examples/aul/file_explorer.aul) | ![M8 File Explorer](docs/evidence/m8/m8_aul_file_explorer.png) |
+| **響應式分析儀表板（46 行 AUL · 812 `o200k` tokens）** | [responsive_dashboard.aul](crates/axiom-ui/examples/aul/responsive_dashboard.aul) | ![M8 Dashboard](docs/evidence/m8/m8_aul_responsive_dashboard.png) |
+| **AAA 遊戲裝備介面（47 行 AUL · 920 `o200k` tokens · WGSL · 遮罩 · 輪盤）** | [aaa_game_ui.aul](crates/axiom-ui/examples/aul/aaa_game_ui.aul) | ![M8 AAA Game UI](docs/evidence/m8/m8_aul_aaa_game_ui.png) |
+
+## M8.4 五個外部獨立自足性驗證專案（`D:\Axiom_UI_Samples`）
+
+於完全獨立的外部 Cargo workspace 開發，**只依賴 `axiom-ui`**（0 遊戲引擎依賴、0 `egui` 依賴、0 修改 `axiom-ui-core`，全部 5 個互動與 GPU 測試通過；詳見 [docs/M8-SELF-SUFFICIENCY-REPORT.md](docs/M8-SELF-SUFFICIENCY-REPORT.md)）：
+
+| 外部獨立應用程式 | AUL 規模（`o200k` tokens） | 硬體 `wgpu 24` 實拍輸出 |
+|---|---|---|
+| **1. 檔案總管**（TreeView、2,000+ 列 TableView、中文重新命名、ContextMenu、FilePicker） | 33 行（`566` tokens） | ![External File Explorer](docs/evidence/m8_samples/01_file_explorer.png) |
+| **2. 程式碼與文字編輯器**（多行 TextArea、Ctrl+Z/Y/C/V/S、中日文 + Emoji 🚀 `cosmic-text`） | 28 行（`481` tokens） | ![External Text Editor](docs/evidence/m8_samples/02_text_editor.png) |
+| **3. 工業機器人 SCADA HMI**（遙測更新、折線圖/環狀表、六軸 PropertyGrid、E-STOP） | 56 行（`1,030` tokens） | ![External HMI Monitor](docs/evidence/m8_samples/03_hmi_monitor.png) |
+| **4. 節點式視覺編輯器**（標準外框 + 1 個自訂 `NodeCanvas` `WidgetPaintProvider`） | 30 行（`482` tokens） | ![External Node Editor](docs/evidence/m8_samples/04_node_editor.png) |
+| **5. AAA 遊戲角色選單**（自訂 WGSL `astral_aura`、3D 轉盤表面、圓形遮罩、斜角多邊形命中、符文輪盤） | 49 行（`990` tokens） | ![External Game Character Menu](docs/evidence/m8_samples/05_game_character_menu.png) |
+
+## 早期里程碑視覺證據（M3–M7）
+
+| 里程碑與驗證切片 | 實拍 GPU 輸出 |
+|---|---|
+| **M3 · 核心渲染原語與 5 套皮膚（`REND-02..07`）** | ![M3 Render Fixtures](docs/evidence/m3/m3_render_fixtures_gpu.png) |
+| **M5 · 5 套主題視覺藝廊（`VIS-01`）** | ![M5 Visual Gallery](docs/evidence/m5/m5_visual_gallery_gpu.png) |
+| **M6 · 零改核心之未知擴充控制項（`CurveEditor` + `RadialColorPicker`，`INT-02`）** | ![M6 Unseen Extensions](docs/evidence/m6/m6_unseen_extensions_gpu.png) |
+| **M7 · Axiom 遊戲引擎 `axiom-town` v2 `ui.document` 轉譯實拍（`INT-01`）** | ![M7 Axiom ui.document](docs/evidence/m7/m7_axiom_uidoc_gpu.png) |
+
+---
+
+## M8 後獨立審查摘要與已知缺口（M8.5 待修藍圖）
+
+我們已委請 Codex（`gpt-6.2-sol`，`high` 推理強度）針對主庫、外部五個專案與全部 9 張截圖執行對抗式靜態與視覺審查，完整報告原文收錄於 [docs/CODEX-M8-REVIEW.md](docs/CODEX-M8-REVIEW.md)。在邁向正式 Production 桌面 SDK 前，主要待修清單如下：
+
+- **P0 阻擋缺陷（3 項）**：
+  1. **跨元件按下/放開誤觸**：在其他位置按下滑鼠並移到按鈕上放開仍會觸發指令（包含 HMI `START CYCLE` / `E-STOP`），需以同一指標、按鍵、視窗與目標配對 `pointerdown` / `pointerup`。
+  2. **外部文字編輯器存檔與跨檔 Undo 洩漏**：`save_doc` 目前僅寫入記憶體 `HashMap` 卻顯示 `SAVED`，且切換緩衝區共用單一 `TextArea` Undo 堆疊，可能把 A 檔內容還原寫進 B 檔。
+  3. **`FontSystem::cursor_x_for_byte()` 自鎖風險**：在持有 `Mutex` 時於備援路徑重入呼叫 `shape_line()`，需先釋放鎖或共用已塑形結果。
+- **P1 正式 SDK 缺口（4 項）**：
+  - `Input` / `TextArea` 的游標與選取座標目前仍以字元數乘固定寬度估算，在中日文、Emoji、連字與混合方向文字上會偏移，需改為共用 `cosmic-text` 真實字形偏移。
+  - `TableView` 繪製與滾輪仍會整份複製列資料、欄位採等寬截字且缺實際排序與 `PropertyGrid` 欄位內編輯。
+  - 多視窗需切分每視窗獨立的排版/命中/焦點/IME 狀態，並將原生 runner 正式接上 `accesskit_winit` OS adapter。
+  - 載入與 Patch 階段應針對未註冊 `-> command` / `@binding` 提供明確行列診斷，不靜默吞掉渲染錯誤，並提供可控頻率的 `on_tick`。
+- **視覺與版面打磨重點**：修正按鈕/分頁/徽章文字光學垂直置中偏低、拉開深色表面層級對比、以真實場景/3D 模型取代 Studio 空黑視口與遊戲佔位剪影、改為比例欄寬避免訊息截斷、補齊圖表刻度/門檻線/嚴重度徽章，以及 Node Editor 預設自動框選整張圖（Fit Graph）。
+
+---
+
+## Release 模式實測效能數據（M6）
+
+測試環境：`release` 組態、`rustc 1.99.1`、`NVIDIA GeForce MX150` Vulkan，每情境執行 600 幀，行程峰值工作集記憶體 `269.62 MiB`（原始 JSON 見 [perf_release_report.json](docs/evidence/m6/perf_release_report.json)）：
+
+| 基準測試情境 | 中位數 | p95 | p99 | 關鍵計數器 |
+|---|---:|---:|---:|---|
+| Studio Editor `1920×1080` GPU 編碼送出（CPU） | `2.544 ms` | `4.469 ms` | `5.699 ms` | `46` draw calls、`2,716` 三角形、`0 B` 離屏記憶體 |
+| Studio Editor `1920×1080` CPU + `device.poll(Wait)` | `3.405 ms` | `5.540 ms` | `8.066 ms` | 含每幀完整等待 GPU 佇列排空 |
+| `10,000` 掛載節點 @ 120 Hz 局部增量更新 | `0.003 ms` | `0.003 ms` | `0.012 ms` | `O(\|dirty\|)` 走訪、`0` 無關兄弟節點重排（`PERF-01`） |
+| `1,000` 個並發動畫（持續運作 600 幀） | `0.023 ms` | `0.030 ms` | `0.041 ms` | 第 600 幀仍有 `1,000 / 1,000` 活躍動畫 |
+| `100,000` 列虛擬化列表捲動 | `0.007 ms` | `0.008 ms` | `0.017 ms` | 最大保留掛載列數 `26` 列（`VIRT-01`） |
+
+> **透明度聲明**：GPU 硬體 render-pass 時間戳記查詢回讀（`PERF-02`）、多款真實 LLM API 一次通過率實測（`AI-02`）、真實 OS 桌面中文 IME 與螢幕報讀器實機 QA（`DESK-02`/`DESK-03`）、人類視覺評分簽核（`VIS-01`）、即時 3D 引擎相機串接（`VIS-03`）與 `D:\rust_learn` 功能旗標整合（`INT-01`），目前均明確標示為 `Partial-native`，絕不將未實測項目標為完成。
+
+---
+
+## 文件索引與驗收矩陣
+
+- **English README**: [README.md](README.md)
+- **快速入門與 SDK 指南**: [docs/QUICKSTART.md](docs/QUICKSTART.md)
+- **M8 後 Codex 對抗式審查報告**: [docs/CODEX-M8-REVIEW.md](docs/CODEX-M8-REVIEW.md)
+- **真實 BPE Token 效率實測報告 JSON**: [docs/evidence/m8/bpe_token_report.json](docs/evidence/m8/bpe_token_report.json)
+- **M8 五大外部專案自足性報告**: [docs/M8-SELF-SUFFICIENCY-REPORT.md](docs/M8-SELF-SUFFICIENCY-REPORT.md)
+- **完整技術規格書**: [docs/research/axiom-ui/SPECIFICATION.md](docs/research/axiom-ui/SPECIFICATION.md)
+- **48 項驗收矩陣**: [docs/research/axiom-ui/CONFORMANCE.csv](docs/research/axiom-ui/CONFORMANCE.csv)（**40 / 48 `Native-pass`**、**8 / 48 `Partial-native`**）
+- **M0 儲存庫盤點與整合方案**: [docs/M0-AUDIT.md](docs/M0-AUDIT.md)
+- **Axiom 引擎遷移與 `egui` 共存指南**: [docs/MIGRATION-GUIDE.md](docs/MIGRATION-GUIDE.md)
+- **架構決策紀錄（ADR）**: [docs/adr/](docs/adr/)
+- **工程開發日誌**: [WORKLOG.md](WORKLOG.md)
+- **授權條款**: [LICENSE](LICENSE)（MIT）

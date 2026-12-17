@@ -1,0 +1,215 @@
+{
+  "ai_roundtrip_1000_nodes": {
+    "bounded_tree16_inspect_patch_o200k": 629,
+    "full_read_and_rewrite_aul_o200k": 28014,
+    "savings_pct": 97.75
+  },
+  "cross_format_comparison": [
+    {
+      "aul": {
+        "bytes": 533,
+        "cl100k": 137,
+        "lines": 12,
+        "o200k": 142
+      },
+      "canonical_ir_json": {
+        "aul_savings_o200k_pct": 83.0,
+        "bytes": 2900,
+        "cl100k": 824,
+        "o200k": 833
+      },
+      "egui_rust": {
+        "aul_savings_o200k_pct": 59.0,
+        "bytes": 1269,
+        "cl100k": 344,
+        "o200k": 346
+      },
+      "html_css": {
+        "aul_savings_o200k_pct": 64.4,
+        "bytes": 1393,
+        "cl100k": 398,
+        "o200k": 399
+      },
+      "scenario": "Settings Dialog",
+      "slint": {
+        "aul_savings_o200k_pct": 53.9,
+        "bytes": 1281,
+        "cl100k": 302,
+        "o200k": 308
+      }
+    },
+    {
+      "aul": {
+        "bytes": 1132,
+        "cl100k": 367,
+        "lines": 21,
+        "o200k": 370
+      },
+      "canonical_ir_json": {
+        "aul_savings_o200k_pct": 81.8,
+        "bytes": 6861,
+        "cl100k": 2017,
+        "o200k": 2035
+      },
+      "egui_rust": {
+        "aul_savings_o200k_pct": 50.9,
+        "bytes": 2384,
+        "cl100k": 753,
+        "o200k": 753
+      },
+      "html_css": {
+        "aul_savings_o200k_pct": 61.8,
+        "bytes": 3015,
+        "cl100k": 971,
+        "o200k": 969
+      },
+      "scenario": "SCADA HMI Panel",
+      "slint": {
+        "aul_savings_o200k_pct": 38.5,
+        "bytes": 2312,
+        "cl100k": 599,
+        "o200k": 602
+      }
+    }
+  ],
+  "encodings": [
+    "o200k_base",
+    "cl100k_base"
+  ],
+  "local_patch_scaling": [
+    {
+      "full_aul_cl100k": 147,
+      "full_aul_o200k": 147,
+      "full_ir_json_o200k": 867,
+      "nodes": 10,
+      "patch_bytes": 38,
+      "patch_cl100k": 15,
+      "patch_o200k": 15,
+      "patch_savings_vs_full_aul_o200k_pct": 89.8
+    },
+    {
+      "full_aul_cl100k": 1407,
+      "full_aul_o200k": 1407,
+      "full_ir_json_o200k": 8466,
+      "nodes": 100,
+      "patch_bytes": 39,
+      "patch_cl100k": 15,
+      "patch_o200k": 15,
+      "patch_savings_vs_full_aul_o200k_pct": 98.93
+    },
+    {
+      "full_aul_cl100k": 14007,
+      "full_aul_o200k": 14007,
+      "full_ir_json_o200k": 84969,
+      "nodes": 1000,
+      "patch_bytes": 40,
+      "patch_cl100k": 15,
+      "patch_o200k": 15,
+      "patch_savings_vs_full_aul_o200k_pct": 99.89
+    },
+    {
+      "full_aul_cl100k": 158007,
+      "full_aul_o200k": 158007,
+      "full_ir_json_o200k": 876969,
+      "nodes": 10000,
+      "patch_bytes": 41,
+      "patch_cl100k": 16,
+      "patch_o200k": 16,
+      "patch_savings_vs_full_aul_o200k_pct": 99.99
+    }
+  ],
+  "note": "Exact pinned OpenAI BPE token counts measured on compiled AUL, real applied patches, and idiomatic equivalent UI definitions. Live multi-model LLM pass@1/retry trials remain tracked separately under AI-02.",
+  "real_m8_apps": [
+    {
+      "app": "M8.3 studio_editor.aul",
+      "aul_bytes": 2547,
+      "aul_cl100k": 727,
+      "aul_o200k": 740,
+      "ir_json_cl100k": 4112,
+      "ir_json_o200k": 4151,
+      "lines": 42,
+      "savings_vs_json_o200k_pct": 82.2
+    },
+    {
+      "app": "M8.3 file_explorer.aul",
+      "aul_bytes": 1974,
+      "aul_cl100k": 535,
+      "aul_o200k": 550,
+      "ir_json_cl100k": 2983,
+      "ir_json_o200k": 3026,
+      "lines": 32,
+      "savings_vs_json_o200k_pct": 81.8
+    },
+    {
+      "app": "M8.3 responsive_dashboard.aul",
+      "aul_bytes": 2691,
+      "aul_cl100k": 803,
+      "aul_o200k": 812,
+      "ir_json_cl100k": 4682,
+      "ir_json_o200k": 4736,
+      "lines": 46,
+      "savings_vs_json_o200k_pct": 82.9
+    },
+    {
+      "app": "M8.3 aaa_game_ui.aul",
+      "aul_bytes": 2899,
+      "aul_cl100k": 907,
+      "aul_o200k": 920,
+      "ir_json_cl100k": 5254,
+      "ir_json_o200k": 5315,
+      "lines": 47,
+      "savings_vs_json_o200k_pct": 82.7
+    },
+    {
+      "app": "M8.4 external/file-explorer",
+      "aul_bytes": 1985,
+      "aul_cl100k": 553,
+      "aul_o200k": 566,
+      "ir_json_cl100k": 3110,
+      "ir_json_o200k": 3157,
+      "lines": 33,
+      "savings_vs_json_o200k_pct": 82.1
+    },
+    {
+      "app": "M8.4 external/text-editor",
+      "aul_bytes": 1571,
+      "aul_cl100k": 471,
+      "aul_o200k": 481,
+      "ir_json_cl100k": 2591,
+      "ir_json_o200k": 2620,
+      "lines": 28,
+      "savings_vs_json_o200k_pct": 81.6
+    },
+    {
+      "app": "M8.4 external/hmi-monitor",
+      "aul_bytes": 3382,
+      "aul_cl100k": 1022,
+      "aul_o200k": 1030,
+      "ir_json_cl100k": 5896,
+      "ir_json_o200k": 5960,
+      "lines": 56,
+      "savings_vs_json_o200k_pct": 82.7
+    },
+    {
+      "app": "M8.4 external/node-editor",
+      "aul_bytes": 1704,
+      "aul_cl100k": 473,
+      "aul_o200k": 482,
+      "ir_json_cl100k": 2648,
+      "ir_json_o200k": 2679,
+      "lines": 30,
+      "savings_vs_json_o200k_pct": 82.0
+    },
+    {
+      "app": "M8.4 external/game-character-menu",
+      "aul_bytes": 3052,
+      "aul_cl100k": 985,
+      "aul_o200k": 990,
+      "ir_json_cl100k": 5514,
+      "ir_json_o200k": 5568,
+      "lines": 49,
+      "savings_vs_json_o200k_pct": 82.2
+    }
+  ],
+  "tokenizer_library": "tiktoken-rs 0.12.1"
+}

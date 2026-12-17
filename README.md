@@ -2,15 +2,21 @@
   <img src="assets/axiom-ui-logo.jpg" alt="Axiom UI Framework Logo" width="760">
 </p>
 
+<p align="center">
+  <strong>English</strong> | <a href="README.zh-TW.md">繁體中文 (Traditional Chinese)</a>
+</p>
+
 # Axiom UI Framework
 
 **AI-first, Token-efficient, Retained-Mode, GPU-accelerated General-Purpose UI Framework in Rust (`wgpu 24` / `winit 0.30` / `cosmic-text 0.19`).**
 
 Axiom UI unifies three first-class product targets on **one single Typed IR, Unified Retained Runtime, and GPU Renderer** — with zero dependency on any game engine or `egui`:
 
-1. **Standalone Desktop & Studio Tools** (Qt / WPF / Unity Editor / Blender density): Ergonomic `axiom-ui::App` SDK, 34 built-in interactive standard widgets (`Button`, `Checkbox`, `Toggle`, `RadioButton`, `Slider`, `Input`, `TextArea`, `ComboBox`, `ListBox`, `ScrollView`, `TreeView`, `TableView` 100k+ virtualized, `PropertyGrid`, `MenuBar`, `ContextMenu`, `Tabs`/`Dock`, `Splitter`, `Dialog`/`Modal`, `ColorPicker`, `FilePicker` via `rfd`, `Chart`, `Donut`), on-demand redraw (`ControlFlow::Wait` when idle), `cosmic-text` HarfBuzz/BiDi/CJK/Emoji shaping, OS clipboard (`arboard`), and AccessKit semantics.
-2. **Industrial HMI & Modern Declarative Dashboards** (SCADA / CSS / QML / Slint semantics): Indentation-based AUL authoring, Flex/Grid/Block/Stack/Anchor layout, reactive typed bindings (`@path`, `<-> path`), high-frequency telemetry ticks, reusable data-viz widgets, and 100–200% DPI scaling.
-3. **AAA Game & Graphic UI** (UI Toolkit / UMG / RmlUi freedom): Embeddable `UiSession` (`LoadOp::Load` over external `wgpu 24` scenes), decoupled `Control` semantics vs swappable `Skin` visuals (Classic / Studio / Modern / Arcane / Graphic), non-rectangular `hit_polygon` cutouts, circular/polygon masks, group opacity layers, blend modes, `naga`-validated WGSL materials, custom `layout=radial`/`path`, 9-slice, animations, and External Surface / `RenderTexture` compositing.
+1. **Standalone Desktop & Studio Tools** (Qt / WPF / Unity Editor / Blender density): Ergonomic `axiom-ui::App` SDK, 34 built-in standard widget kinds (`Button`, `Checkbox`, `Toggle`, `RadioButton`, `Slider`, `Input`, `TextArea`, `ComboBox`, `ListBox`, `ScrollView`, `TreeView`, `TableView`, `PropertyGrid`, `MenuBar`, `ContextMenu`, `Tabs`/`Dock`, `Splitter`, `Dialog`/`Modal`, `ColorPicker`, `FilePicker` via `rfd`, `Chart`, `Donut`), on-demand redraw (`ControlFlow::Wait` when idle), `cosmic-text` HarfBuzz/BiDi/CJK/Emoji shaping, OS clipboard (`arboard`), and AccessKit semantic snapshots.
+2. **Industrial HMI & Modern Declarative Dashboards** (SCADA / CSS / QML / Slint semantics): Indentation-based **AUL (Axiom UI Language)** authoring, Flex/Grid/Block/Stack/Anchor layout, reactive typed bindings (`@path`, `<-> path`), high-frequency telemetry ticks, reusable data-viz widgets, and 100–200% DPI scaling.
+3. **AAA Game & Graphic UI** (UI Toolkit / UMG / RmlUi freedom): Embeddable `UiSession` (`LoadOp::Load` over external `wgpu 24` scenes), decoupled `Control` semantics vs swappable `Skin` visuals (`Classic` / `Studio` / `Modern` / `Arcane` / `Graphic`), non-rectangular `hit_polygon` cutouts, circular/polygon masks, group opacity layers, blend modes, `naga`-validated WGSL materials, custom `layout=radial`/`path`, 9-slice, animations, and External Surface / `RenderTexture` compositing.
+
+---
 
 ## Quickstart (`axiom-ui` SDK)
 
@@ -49,6 +55,167 @@ Window #root "Settings":
 
 See [docs/QUICKSTART.md](docs/QUICKSTART.md) for Standalone (`App`), Embedded (`UiSession`), Headless (`HeadlessApp`), and Custom Widget (`WidgetPaintProvider`) guides.
 
+---
+
+## AUL (Axiom UI Language) — Current UI Format
+
+Axiom UI uses **AUL (`.aul`)**, a strict two-space indentation declarative UI language that compiles directly into a strongly typed Canonical IR (`AuthorDocument` -> `CompiledTemplate`) with exact `SourceSpan` error diagnostics and lossless canonical formatting.
+
+### 1. Document Structure & Lexical Rules
+
+- **Header**: Every AUL document begins with `use <Theme>` (`Classic`, `Studio`, `Modern`, `Arcane`, `Graphic`, or a custom registered theme) and contains **exactly one root UI node** (e.g., `Window` or `Panel`).
+- **Indentation**: Strictly **2 spaces per level** (tabs are rejected with `indentation_error`). Any line with nested children, inline properties, states, or handlers ends with `:`.
+- **Comments**: Line or trailing `// ...` comments (`#` is reserved for stable node IDs `#id`, never comments).
+- **Compact leaf lists (`with`)**: `with <Prefix>:` expands each indented child line into `<Prefix> <child>` before tree building (eliminating boilerplate on repetitive rows).
+
+### 2. Node Line Grammar
+
+```aul
+<Kind> [#stable_id] [.style_class...] ["positional" | @read.path] [prop=value...] [flags...] [<-> two_way.path] [-> action_name][:]
+```
+
+- **Stable ID (`#id`)**: Author-defined identifier used by reactive patching (`patch`), AI inspection (`AiInspector`), headless testing (`click_id`), and keyed reconciliation.
+- **Style Classes (`.name`)**: Apply one or more reusable `style` definitions in deterministic cascade order.
+- **Positional Argument**: `"Literal text"` or `@state.path` maps automatically to the widget's primary property (`text` on `Text`/`Button`, `title` on `Window`/`Chart`, etc.).
+- **Data Bindings & Commands**:
+  - `@path` — Read-only reactive binding (e.g. `rows=@editor.console_rows`, `value=@game.stat_atk`, `Text @system.fps`).
+  - `<-> path` — Two-way typed binding between a control (`Input`, `TextArea`, `Slider`, `Toggle`, `Checkbox`, `ComboBox`, `Tabs`, `TreeView`, `TableView`, `ColorPicker`, `FilePicker`, etc.) and host state.
+  - `-> action` or `-> action(arg)` — Typed host command dispatched on activation.
+  - Built-in live window metrics in `App::run`: `@system.fps`, `@system.dpi`, `@system.frame_ms`.
+- **Theme Tokens & Expressions**:
+  - `$token` — Semantic theme token validated against the `Catalog` (`$bg`, `$surface`, `$text`, `$muted`, `$border`, `$accent`, `$danger`, `$success`, `$warning`, `$radius.md`, `$space.md`, ...).
+  - `=expr` — Bounded pure expression (no `eval`, max AST depth 64, finite numeric checks).
+  - Gradients: `bg=linear(135, #1e293b 0%, #0f172a 100%)`.
+- **Short Property Aliases & Flags**:
+  - Aliases normalize automatically into canonical IR: `w` (`width`), `h` (`height`), `min_w`/`max_w`/`min_h`/`max_h`, `pad` (`padding`), `bg`/`fill` (`background`), `fg` (`color`), `stroke` (`border`), `sw` (`stroke_width`), `rot` (`rotation`), `z` (`z_index`), `row` (`row_height`).
+  - Boolean layout/behavior flags: `fill`, `center`, `wrap`, `virtual`, `pan`, `zoom`, `modal`, `hidden`, `disabled`, `pause`, `escape`, `hit`, `focus`.
+
+### 3. States, Transitions, Control Flow & Reusable Definitions
+
+```aul
+use Studio
+
+// Reusable style with inline interaction states and animated transitions
+style PrimaryBtn:
+  bg=$accent color=#ffffff radius=6 pad=8
+  hover bg=$accentHover
+  pressed bg=$accentActive
+  disabled opacity=0.45
+  transition bg 140ms ease-out
+
+// Typed reusable component with parameter defaults
+component MetricCard(title:string, val:string, accent:color=$accent):
+  Card bg=$surface border=$border radius=8 pad=12 gap=6 fill:
+    Text @title font=12 color=$muted
+    Text @val font=22 weight=700 color=@accent
+
+// Declarative bounded behavior (safe state writes + command emission)
+behavior PressCounter:
+  on pointerdown:
+    request_capture
+  on pointerup:
+    release_capture
+    emit increment
+
+// Root UI tree with conditional rendering, keyed loops, and custom game effects
+Window #root "Axiom Dashboard":
+  Column bg=$bg pad=14 gap=10 fill:
+    Row gap=10 h=96:
+      MetricCard title="Throughput" val=@kpi.rps
+      MetricCard title="Latency" val=@kpi.p95 accent=#3ec480
+    if @alerts.has_active:
+      Panel #alert_banner bg=#3b1820 border=$danger radius=6 pad=8:
+        Text @alerts.headline color=#ffb4bd
+    Column #list gap=4:
+      for item in @services key=item.id:
+        Text @item.name font=13
+    Row gap=12 align=center:
+      Button #deploy .PrimaryBtn "Deploy" w=120 h=34 -> deploy_now
+      Button #equip "EQUIP" w=160 h=38 hit_polygon="0.10,0 1,0 0.90,1 0,1" -> equip
+```
+
+Additional supported top-level and inline constructs:
+- `repeat i 6:` — Fixed-count keyed repetition.
+- `with Button w=64 h=30:` — Shorthand prefix expansion for uniform sibling rows.
+- `skin <name> <json>` — Declarative `SkinDef` swapping a control's visuals without changing its semantics or keyboard role.
+- Game/graphics attributes: `viewport_hole=true`, `external_surface=<id>`, `material="<wgsl_id>"`, `mask_shape=circle|rounded|polygon`, `hit_polygon="x0,y0 ..."`, `layout=radial|path`, `anchor=top-left|center|bottom-right|...`.
+
+### 4. Transactional Atomic Patch Format (AI Local Editing)
+
+Instead of rewriting an entire UI file, AI agents and tooling submit revision-checked atomic patches (`DocumentStore::apply_patch_aul`):
+
+```aul
+patch document rev=3:
+  set #deploy text="Deploy v2" w=150 bg=#2563eb
+  set #alert_banner border=unset
+  move #deploy parent=#footer index=0
+  remove #legacy_hint
+```
+
+- Supported scopes: `document`, `style`, `component`, `override`, plus structural `PatchOp::InsertNode` via typed JSON/Rust transactions.
+- Stale `rev=N`, unknown `#id`, type mismatch, or duplicate ID atomically rolls back the entire transaction; `undo()` / `redo()` preserve monotonic revisions.
+
+### 5. Built-In Standard Widget & Layout Catalog
+
+| Category | Built-In AUL Node Kinds |
+|---|---|
+| **Layout & Containers** | `Window`, `Column`, `Row`, `Grid`, `Stack`, `Overlay`, `Box`, `Panel`, `Card`, `ScrollView` (`Scroll`), `Splitter` |
+| **Actions & Selection** | `Button`, `Checkbox`, `Toggle`, `RadioButton`, `ComboBox`, `ListBox`, `ColorPicker`, `FilePicker` |
+| **Text & Feedback** | `Text`, `Input`, `TextArea`, `Slider`, `Progress`, `Badge`, `Divider` |
+| **Desktop & Data Views** | `MenuBar`, `Menu`, `ContextMenu`, `Toolbar`, `StatusBar`, `Tabs` (`TabGroup`/`Dock`), `Dialog` (`Modal`/`Popup`), `TreeView`, `TableView` (`Table`/`TreeTable`), `PropertyGrid` |
+| **Data Visualization** | `Chart`, `Donut` |
+| **Custom Extensions** | Any domain widget registered via `App::register_widget("NodeCanvas", ...)` (`WidgetPaintProvider`) or `LayoutRegistry` — zero grammar edits |
+
+---
+
+## Verified Real BPE Token Efficiency (`o200k_base` & `cl100k_base`)
+
+Unlike earlier heuristic proxy counts, all numbers below are **exact pinned OpenAI BPE token counts** computed with **`tiktoken-rs 0.12.1`** (`o200k_base` for GPT-4o / o-series / modern models and `cl100k_base` for GPT-4 / Claude-class baseline) by compiling every AUL document and applying real `DocumentStore` patches.
+
+Reproduce locally:
+
+```powershell
+. .\scripts\env.ps1
+cargo run -p axiom-ui --example verify_tokens
+```
+
+Raw machine-readable report: [docs/evidence/m8/bpe_token_report.json](docs/evidence/m8/bpe_token_report.json) · Source: [verify_tokens.rs](crates/axiom-ui/examples/verify_tokens.rs).
+
+### 1. Cross-Format Apples-to-Apples Comparison (Idiomatic Equivalent UIs)
+
+| UI Scenario | **AUL** (`o200k` / `cl100k`) | **Slint** (`o200k` / `cl100k`) | **Rust `egui`** (`o200k` / `cl100k`) | **HTML + CSS** (`o200k` / `cl100k`) | **Canonical IR JSON** (`o200k` / `cl100k`) |
+|---|---:|---:|---:|---:|---:|
+| **Settings Dialog** (Window, Input, Toggle, Slider, ComboBox, 2 Buttons, StatusBar) | **142** / 137 *(12 lines, 533 B)* | 308 / 302 *(AUL **-53.9%**)* | 346 / 344 *(AUL **-59.0%**)* | 399 / 398 *(AUL **-64.4%**)* | 833 / 824 *(AUL **-83.0%**)* |
+| **SCADA HMI Panel** (Toolbar, Tabs, Toggle, E-STOP, Sliders, PropertyGrid, Chart, Donut, Alarm Table) | **370** / 367 *(21 lines, 1,132 B)* | 602 / 599 *(AUL **-38.5%**)* | 753 / 753 *(AUL **-50.9%**)* | 969 / 971 *(AUL **-61.8%**)* | 2,035 / 2,017 *(AUL **-81.8%**)* |
+
+### 2. All 9 Real M8.3 Showcases & M8.4 External Apps (Compiled AUL vs Canonical IR JSON)
+
+| Real Application UI (`.aul`) | Lines | UTF-8 Bytes | **AUL (`o200k`)** | **AUL (`cl100k`)** | Canonical IR JSON (`o200k`) | AUL Savings vs IR JSON |
+|---|---:|---:|---:|---:|---:|---:|
+| M8.3 `studio_editor.aul` | 42 | 2,547 B | **740** | 727 | 4,151 | **-82.2%** |
+| M8.3 `file_explorer.aul` | 32 | 1,974 B | **550** | 535 | 3,026 | **-81.8%** |
+| M8.3 `responsive_dashboard.aul` | 46 | 2,691 B | **812** | 803 | 4,736 | **-82.9%** |
+| M8.3 `aaa_game_ui.aul` | 47 | 2,899 B | **920** | 907 | 5,315 | **-82.7%** |
+| M8.4 `external/file-explorer` | 33 | 1,985 B | **566** | 553 | 3,157 | **-82.1%** |
+| M8.4 `external/text-editor` | 28 | 1,571 B | **481** | 471 | 2,620 | **-81.6%** |
+| M8.4 `external/hmi-monitor` | 56 | 3,382 B | **1,030** | 1,022 | 5,960 | **-82.7%** |
+| M8.4 `external/node-editor` | 30 | 1,704 B | **482** | 473 | 2,679 | **-82.0%** |
+| M8.4 `external/game-character-menu` | 49 | 3,052 B | **990** | 985 | 5,568 | **-82.2%** |
+
+### 3. O(1) Local Atomic Patch & Bounded AI Agent Round-Trip Scaling
+
+| Tree Size (Nodes) | **Applied AUL Patch (`o200k` / `cl100k`)** | Full AUL Rewrite (`o200k`) | Full IR JSON (`o200k`) | Patch Savings vs Full AUL |
+|---:|---:|---:|---:|---:|
+| `10` nodes | **15** / 15 *(38 B)* | 147 | 867 | **-89.80%** |
+| `100` nodes | **15** / 15 *(39 B)* | 1,407 | 8,466 | **-98.93%** |
+| `1,000` nodes | **15** / 15 *(40 B)* | 14,007 | 84,969 | **-99.89%** |
+| `10,000` nodes | **16** / 16 *(41 B)* | 158,007 | 876,969 | **-99.99%** |
+
+- **1,000-Node AI Agent Read + Edit Round-Trip**: Using `AiInspector::tree(depth=2, limit=16)` + `inspect("n500")` + atomic `patch` totals **629 `o200k` tokens** vs **28,014 `o200k` tokens** to read and rewrite the full 1,000-node AUL file (**-97.75%**).
+- **Honesty boundary (`AI-02`)**: Static BPE token counts above are exact and reproducible, while multi-model live LLM API **first-pass success (`pass@1`) and retry-cost** experiments remain explicitly tracked as `Partial-native` under `AI-02`.
+
+---
+
 ## Architecture Overview
 
 ```text
@@ -77,12 +244,14 @@ CPU Reference Renderer     Native wgpu 24 GPU Renderer
 | Crate | Responsibility | Forbidden Dependencies |
 |---|---|---|
 | **`axiom-ui`** | **Top-level Unified SDK facade**: `App` (Standalone desktop), `UiSession` (Embedded `wgpu 24`), `HeadlessApp` (CI / GPU readback), auto-registered standard widgets & layouts, ergonomic state/command/tick/file-drop API | `egui`, game crates |
-| `axiom-ui-core` | Canonical Typed IR, Property/Widget/Layout/Material Registry, `UnifiedUiEngine` (incremental dirty cache, skins, gestures, focus/keyboard/wheel/IME, overlay pass, accessibility snapshot), Keyed Reconciler, Cascade, Reactive DAG, Animation Engine, Expression/Behavior VM, Layout Protocol, 2D Affine Hit Testing, Virtualization, Display List IR | `wgpu`, `winit`, `egui`, `axiom-runtime`, game crates |
+| `axiom-ui-core` | Canonical Typed IR, Property/Widget/Layout/Material Registry, `UnifiedUiEngine`, Keyed Reconciler, Cascade, Reactive DAG, Animation Engine, Expression/Behavior VM, Layout Protocol, 2D Affine Hit Testing, Virtualization, Display List IR | `wgpu`, `winit`, `egui`, `axiom-runtime`, game crates |
 | `axiom-ui-authoring` | AUL Lexer/Parser (source spans), Component/Style/`with` Expansion, Deterministic Canonical AUL Formatter, Atomic Property & Structural Patch Store (`set`/`insert`/`move`/`remove`/Undo/Redo), Scope-Separated Persistence, Bounded AI Inspect / `why` / Diff / Replay API | `wgpu`, `winit`, `egui`, game crates |
-| `axiom-ui-render` | Display List Validator & Lowering, CPU Reference Renderer, Native `wgpu 24` GPU Renderer (shapes, AA, clips, offscreen layers, alpha masks, blend modes, gradients, 9-slice, shadows, `naga`-validated WGSL materials, `cosmic-text 0.19` + `harfrust` + `swash` + `unicode-bidi` shaping/rasterization, ExternalSurface, PNG readback) | `winit`, `egui`, game crates |
+| `axiom-ui-render` | Display List Validator & Lowering, CPU Reference Renderer, Native `wgpu 24` GPU Renderer (`cosmic-text 0.19` + `harfrust` + `swash` + `unicode-bidi` shaping/rasterization, offscreen layers, alpha masks, blend modes, gradients, 9-slice, shadows, `naga`-validated WGSL materials, ExternalSurface, PNG readback) | `winit`, `egui`, game crates |
 | `axiom-ui-platform` | `winit 0.30` On-Demand Redraw (`ControlFlow::Wait`/`Poll`), Multi-Window, Right/Middle Mouse, 2D Wheel, Full Keyboard/Shortcuts, OS Cursor Icons, Drag-and-Drop Files, Surface Error Recovery, Live `FrameMetrics` (FPS/DPI), `arboard` Clipboard, `rfd 0.18` Native File Dialogs, `accesskit` Bridge | `egui`, game crates |
-| `axiom-ui-widgets` | 34 Production Standard Interactive Widgets (`standard_widgets.rs`), Docking Workspace Serializer, Virtualized Views, Custom Layouts (`RadialLayout`, `PathLayout`), & 5 Declarative Skins | `egui`, game crates |
+| `axiom-ui-widgets` | 34 Standard Interactive Widget Registrations (`standard_widgets.rs`), Docking Workspace Serializer, Virtualized Views, Custom Layouts (`RadialLayout`, `PathLayout`), & 5 Declarative Skins | `egui`, game crates |
 | `axiom-ui-axiom-adapter` | Axiom Game Engine (`ui.document` v1/v2) Lowering Adapter, `RuntimeCommand` Bus, `observe.ui_layout` Projection, Coexistence & `egui` Fallback Contract (preserves `egui` until human visual parity approval) | Hard deps on `axiom-runtime`, `fps`, `rts`, `action`, `combat` |
+
+---
 
 ## Build & Verification (Windows PowerShell)
 
@@ -93,36 +262,41 @@ CPU Reference Renderer     Native wgpu 24 GPU Renderer
 # Verify ARCH-01 dependency boundary (all 7 crates, 0 forbidden)
 .\scripts\check-deps.ps1
 
-# Format, strict clippy & full 47-test conformance suite
+# Strict clippy & full 47-test conformance suite
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+
+# Run real BPE token efficiency verification (tiktoken-rs)
+cargo run -p axiom-ui --example verify_tokens
 
 # Run the flagship AUL-driven standalone desktop Studio Editor
 cargo run -p axiom-ui --example standalone_app
 ```
 
+---
+
 ## M8.3 AUL-Driven Showcases (Zero Hand-Assembled DisplayLists)
 
-Every screen below is authored purely in 30–49 lines of `.aul` using standard built-in widgets, live measured `@system.fps` / `@system.dpi`, and real hardware `wgpu 24` rendering (`crates/axiom-ui/examples/aul/`):
+Every screen below is authored purely in 32–47 lines of `.aul` using standard built-in widgets, reactive telemetry, and hardware `wgpu 24` rendering (`crates/axiom-ui/examples/aul/`):
 
 | Showcase | AUL Source | Rendered GPU Output |
 |---|---|---|
-| **Studio Editor (38-line AUL · Live FPS/DPI · ViewportHole)** | [studio_editor.aul](crates/axiom-ui/examples/aul/studio_editor.aul) | ![M8 Studio Editor](docs/evidence/m8/m8_aul_studio_editor.png) |
-| **100k Virtual File Explorer (30-line AUL · Modal · FilePicker)** | [file_explorer.aul](crates/axiom-ui/examples/aul/file_explorer.aul) | ![M8 File Explorer](docs/evidence/m8/m8_aul_file_explorer.png) |
-| **Responsive Analytics Dashboard (44-line AUL · Live Chart & Donut)** | [responsive_dashboard.aul](crates/axiom-ui/examples/aul/responsive_dashboard.aul) | ![M8 Dashboard](docs/evidence/m8/m8_aul_responsive_dashboard.png) |
-| **AAA Game UI (49-line AUL · WGSL Shader · 3D Surface · Slanted Polygon · Radial)** | [aaa_game_ui.aul](crates/axiom-ui/examples/aul/aaa_game_ui.aul) | ![M8 AAA Game UI](docs/evidence/m8/m8_aul_aaa_game_ui.png) |
+| **Studio Editor (42-line AUL · 740 `o200k` tokens · ViewportHole)** | [studio_editor.aul](crates/axiom-ui/examples/aul/studio_editor.aul) | ![M8 Studio Editor](docs/evidence/m8/m8_aul_studio_editor.png) |
+| **100k Virtual File Explorer (32-line AUL · 550 `o200k` tokens · Modal)** | [file_explorer.aul](crates/axiom-ui/examples/aul/file_explorer.aul) | ![M8 File Explorer](docs/evidence/m8/m8_aul_file_explorer.png) |
+| **Responsive Analytics Dashboard (46-line AUL · 812 `o200k` tokens)** | [responsive_dashboard.aul](crates/axiom-ui/examples/aul/responsive_dashboard.aul) | ![M8 Dashboard](docs/evidence/m8/m8_aul_responsive_dashboard.png) |
+| **AAA Game UI (47-line AUL · 920 `o200k` tokens · WGSL · Mask · Radial)** | [aaa_game_ui.aul](crates/axiom-ui/examples/aul/aaa_game_ui.aul) | ![M8 AAA Game UI](docs/evidence/m8/m8_aul_aaa_game_ui.png) |
 
 ## M8.4 Five External Self-Sufficiency Verification Apps (`D:\Axiom_UI_Samples`)
 
-Built in a completely separate Cargo workspace depending **only** on `axiom-ui` (0 game-engine deps, 0 `egui` deps, 0 edits to `axiom-ui-core`, full interactive end-to-end tests passing; full breakdown in [docs/M8-SELF-SUFFICIENCY-REPORT.md](docs/M8-SELF-SUFFICIENCY-REPORT.md)):
+Built in a completely separate Cargo workspace depending **only** on `axiom-ui` (0 game-engine deps, 0 `egui` deps, 0 edits to `axiom-ui-core`, full interactive end-to-end tests passing; breakdown in [docs/M8-SELF-SUFFICIENCY-REPORT.md](docs/M8-SELF-SUFFICIENCY-REPORT.md)):
 
-| Independent App | AUL Size | Rendered Hardware `wgpu 24` Output |
+| Independent App | AUL Size (`o200k` tokens) | Rendered Hardware `wgpu 24` Output |
 |---|---|---|
-| **1. File Explorer** (TreeView, 2k+ TableView, CJK IME Rename, ContextMenu, FilePicker) | 33 lines (`1,985 B`) | ![External File Explorer](docs/evidence/m8_samples/01_file_explorer.png) |
-| **2. Code & Text Editor** (Multi-line TextArea, Ctrl+Z/Y/C/V/S, CJK + Emoji 🚀 `cosmic-text`) | 28 lines (`1,571 B`) | ![External Text Editor](docs/evidence/m8_samples/02_text_editor.png) |
-| **3. Industrial Robotics SCADA HMI** (60Hz telemetry, Charts/Donut, 6-axis PropertyGrid, E-STOP) | 56 lines (`3,382 B`) | ![External HMI Monitor](docs/evidence/m8_samples/03_hmi_monitor.png) |
-| **4. Visual Node Graph Editor** (Standard chrome + 1 custom `NodeCanvas` `WidgetPaintProvider`: pan/zoom/drag/wires) | 30 lines (`1,704 B`) | ![External Node Editor](docs/evidence/m8_samples/04_node_editor.png) |
-| **5. AAA Game Character Menu** (Custom WGSL `astral_aura`, 3D turntable, circular mask, slanted polygon hit, radial wheel) | 49 lines (`3,052 B`) | ![External Game Character Menu](docs/evidence/m8_samples/05_game_character_menu.png) |
+| **1. File Explorer** (TreeView, 2k+ TableView, CJK Rename, ContextMenu, FilePicker) | 33 lines (`566` tokens) | ![External File Explorer](docs/evidence/m8_samples/01_file_explorer.png) |
+| **2. Code & Text Editor** (Multi-line TextArea, Ctrl+Z/Y/C/V/S, CJK + Emoji 🚀 `cosmic-text`) | 28 lines (`481` tokens) | ![External Text Editor](docs/evidence/m8_samples/02_text_editor.png) |
+| **3. Industrial Robotics SCADA HMI** (Telemetry ticks, Charts/Donut, 6-axis PropertyGrid, E-STOP) | 56 lines (`1,030` tokens) | ![External HMI Monitor](docs/evidence/m8_samples/03_hmi_monitor.png) |
+| **4. Visual Node Graph Editor** (Standard chrome + 1 custom `NodeCanvas` `WidgetPaintProvider`) | 30 lines (`482` tokens) | ![External Node Editor](docs/evidence/m8_samples/04_node_editor.png) |
+| **5. AAA Game Character Menu** (Custom WGSL `astral_aura`, turntable surface, circular mask, slanted polygon hit, radial wheel) | 49 lines (`990` tokens) | ![External Game Character Menu](docs/evidence/m8_samples/05_game_character_menu.png) |
 
 ## Earlier Milestone Visual Evidence (M3–M7)
 
@@ -133,24 +307,47 @@ Built in a completely separate Cargo workspace depending **only** on `axiom-ui` 
 | **M6 · Unseen Extensions (`CurveEditor` + `RadialColorPicker`, `INT-02`)** | ![M6 Unseen Extensions](docs/evidence/m6/m6_unseen_extensions_gpu.png) |
 | **M7 · Lowered Axiom Game Engine `axiom-town` v2 `ui.document` HUD (`INT-01`)** | ![M7 Axiom ui.document](docs/evidence/m7/m7_axiom_uidoc_gpu.png) |
 
-## Measured Release Performance & Local Patch Scaling (M6)
+---
 
-Measured in `release` profile (`rustc 1.99.1`, `NVIDIA GeForce MX150` Vulkan, 600 frames per scenario, process peak working set `269.62 MiB`; raw JSON in [perf_release_report.json](docs/evidence/m6/perf_release_report.json) & [token_report.json](docs/evidence/m6/token_report.json)):
+## Post-M8 Independent Review & Known Gaps (Roadmap for M8.5)
+
+An adversarial static + 9-screenshot visual review by Codex (`gpt-6.2-sol`, `high`) is archived verbatim in [docs/CODEX-M8-REVIEW.md](docs/CODEX-M8-REVIEW.md). Key open issues tracked before declaring desktop production readiness:
+
+- **P0 Defects**:
+  1. **Cross-widget press/release activation**: Releasing the mouse over a `Button` after pressing elsewhere can still activate the button (`pointerup` must match `pointerdown` target/surface/button).
+  2. **External Text Editor file integrity**: `save_doc` writes to an in-memory map rather than real disk, and switching buffers shares one `TextArea` undo stack across files.
+  3. **`FontSystem::cursor_x_for_byte()` deadlock path**: Fallback calls `shape_line()` while holding the same `Mutex`.
+- **P1 SDK Gaps**:
+  - `Input`/`TextArea` caret & selection hit coordinates still approximate width by character count instead of reusing shaped `cosmic-text` glyph offsets (causing CJK/Emoji/BiDi drift).
+  - `TableView` clones full row arrays on paint/scroll, uses equal column widths, and needs real column sorting + editable `PropertyGrid` cells.
+  - Multi-window SDK needs per-surface layout/hit/focus/IME state, and native `accesskit_winit` OS adapter integration.
+  - Strict compile/load diagnostics for unknown `-> command` / `@binding` targets, non-silent render error reporting, and throttled `on_tick` cadence.
+- **Visual Polish**: Optical vertical text centering in buttons/tabs/badges, clearer surface hierarchy, real scene/3D preview geometry (replacing empty viewport / placeholder silhouettes), proportional table columns, chart axes & alarm severity badges, and default Fit Graph framing in Node Editor.
+
+---
+
+## Measured Release Performance (M6)
+
+Measured in `release` profile (`rustc 1.99.1`, `NVIDIA GeForce MX150` Vulkan, 600 frames per scenario, process peak working set `269.62 MiB`; raw JSON in [perf_release_report.json](docs/evidence/m6/perf_release_report.json)):
 
 | Benchmark Scenario | Median | p95 | p99 | Key Counters |
 |---|---:|---:|---:|---|
 | Studio Editor `1920×1080` GPU encode+submit (CPU) | `2.544 ms` | `4.469 ms` | `5.699 ms` | `46` draw calls, `2,716` tris, `0 B` offscreen |
 | Studio Editor `1920×1080` CPU + `device.poll(Wait)` | `3.405 ms` | `5.540 ms` | `8.066 ms` | Includes full GPU queue drain per frame |
-| `10,000` mounted nodes @ 120 Hz incremental update | `0.003 ms` | `0.003 ms` | `0.012 ms` | `O(|dirty|)` traversal, `0` unrelated sibling relayouts (`PERF-01`) |
+| `10,000` mounted nodes @ 120 Hz incremental update | `0.003 ms` | `0.003 ms` | `0.012 ms` | `O(\|dirty\|)` traversal, `0` unrelated sibling relayouts (`PERF-01`) |
 | `1,000` concurrent animations (sustained active 600f) | `0.023 ms` | `0.030 ms` | `0.041 ms` | `1,000 / 1,000` active at frame 600 (retargeted every 30f) |
 | `100,000`-row virtual list scroll | `0.007 ms` | `0.008 ms` | `0.017 ms` | `26` max retained `mounted_rows` (`VIRT-01`) |
-| Applied local patch scaling (`byte_heuristic_proxy_v1`) | — | — | — | Real `DocumentStore::apply_patch_aul` stays `38–41 B` (`13` proxy units, `O(1)`) from `10` to `10,000` nodes (NOT a BPE model tokenizer) |
 
-> **Transparency note:** GPU hardware render-pass timestamp query readback (`PERF-02`), pinned BPE tokenizer + live LLM agent trials (`AI-02`), live OS desktop IME/screen-reader QA (`DESK-02`/`DESK-03`), human visual rubric sign-off (`VIS-01`), live 3D engine pass (`VIS-03`), and `D:\rust_learn` feature-flag wire-up (`INT-01`) are explicitly tracked as `Partial-native` gates rather than extrapolated.
+> **Transparency note:** GPU hardware render-pass timestamp query readback (`PERF-02`), live multi-model LLM API pass@1 trials (`AI-02`), live OS desktop IME/screen-reader QA (`DESK-02`/`DESK-03`), human visual rubric sign-off (`VIS-01`), live 3D engine camera pass (`VIS-03`), and `D:\rust_learn` feature-flag wire-up (`INT-01`) are explicitly tracked as `Partial-native` gates rather than extrapolated.
+
+---
 
 ## Documentation & Conformance
 
+- **繁體中文版 README**: [README.zh-TW.md](README.zh-TW.md)
 - **Quickstart & SDK Guide**: [docs/QUICKSTART.md](docs/QUICKSTART.md)
+- **Post-M8 Codex Adversarial Review**: [docs/CODEX-M8-REVIEW.md](docs/CODEX-M8-REVIEW.md)
+- **Real BPE Token Benchmark Evidence**: [docs/evidence/m8/bpe_token_report.json](docs/evidence/m8/bpe_token_report.json)
 - **M8 Self-Sufficiency Report (5 External Apps)**: [docs/M8-SELF-SUFFICIENCY-REPORT.md](docs/M8-SELF-SUFFICIENCY-REPORT.md)
 - **Specification**: [docs/research/axiom-ui/SPECIFICATION.md](docs/research/axiom-ui/SPECIFICATION.md)
 - **Conformance Matrix**: [docs/research/axiom-ui/CONFORMANCE.csv](docs/research/axiom-ui/CONFORMANCE.csv) (**40 / 48 `Native-pass`**, **8 / 48 `Partial-native`**)

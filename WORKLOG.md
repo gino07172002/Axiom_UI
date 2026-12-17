@@ -199,3 +199,20 @@ Toolchain: `rustc 1.99.1` / `cargo 1.99.1` (Windows GNU / MinGW64, caches pinned
   6. Rewrote all 4 flagship showcases (`Studio Editor`, `File Explorer`, `Responsive Dashboard`, `AAA Game UI`) into 30–49 line `.aul` files under `crates/axiom-ui/examples/aul/` with live measured FPS/DPI and flagship `examples/standalone_app.rs` (`--smoke 3` verified).
   7. Built and verified **5 completely independent standalone applications** in a separate workspace (`D:\Axiom_UI_Samples`: `file-explorer`, `text-editor`, `hmi-monitor`, `node-editor`, `game-character-menu`) depending ONLY on `axiom-ui` (`334` packages, `0` forbidden engine/egui deps, `0` edits to `axiom-ui-core`), catching and fixing 2 real standard-widget bugs (`Input`/`TextArea` pointerup action misfire and external bound-text refresh), and inspecting all 9 hardware `wgpu 24` screenshots (`docs/evidence/m8/` + `docs/evidence/m8_samples/`).
 - **Verification:** `.\scripts\check-deps.ps1` (7/7 crates, 0 forbidden), `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --workspace` (47/47 tests + 1 doc-test PASS), and `D:\Axiom_UI_Samples` `cargo test --workspace` (5/5 external interactive + GPU tests PASS).
+
+---
+
+### Post-M8 Codex Review, Real BPE Token Verification & Bilingual AUL Documentation (2026-12-17)
+- **Independent Codex Review (`gpt-6.2-sol`, `high`):**
+  - Executed read-only adversarial code + 9-screenshot visual review across `D:\Axiom_UI` (`3a46aa6`) and `D:\Axiom_UI_Samples`, archiving the verbatim report to [docs/CODEX-M8-REVIEW.md](docs/CODEX-M8-REVIEW.md).
+  - Identified 3 P0 defects (cross-widget `pointerup` button misfire, external TextEditor in-memory `SAVED` + cross-buffer undo leak, `FontSystem::cursor_x_for_byte()` nested `Mutex` deadlock path), 4 P1 SDK gaps (`Input`/`TextArea` char-width caret approximation, `TableView` full-row cloning & equal column widths / `PropertyGrid` click-only, single-engine multi-window & native `accesskit_winit` wiring, silent command/binding/render errors & continuous `on_tick` redraw), and specific visual polish items across all 9 screenshots.
+- **Exact Pinned BPE Token Efficiency Benchmark (`tiktoken-rs 0.12.1`):**
+  - Added dev-only `tiktoken-rs = "0.12"` to `crates/axiom-ui/Cargo.toml` and reproducible benchmark [crates/axiom-ui/examples/verify_tokens.rs](crates/axiom-ui/examples/verify_tokens.rs), saving raw JSON to [docs/evidence/m8/bpe_token_report.json](docs/evidence/m8/bpe_token_report.json).
+  - Cross-format (`o200k_base` / `cl100k_base`):
+    - Settings Dialog: AUL `142`/`137` vs Slint `308`/`302` (`-53.9%`), Rust `egui` `346`/`344` (`-59.0%`), HTML+CSS `399`/`398` (`-64.4%`), Canonical IR JSON `833`/`824` (`-83.0%`).
+    - SCADA HMI Panel: AUL `370`/`367` vs Slint `602`/`599` (`-38.5%`), Rust `egui` `753`/`753` (`-50.9%`), HTML+CSS `969`/`971` (`-61.8%`), Canonical IR JSON `2,035`/`2,017` (`-81.8%`).
+  - All 9 real M8.3 + M8.4 `.aul` apps: `481–1,030` `o200k` tokens (`-81.6%` to `-82.9%` vs compiled Canonical IR JSON).
+  - Real applied `DocumentStore` O(1) patch scaling: `15–16` `o200k` tokens from `10` to `10,000` nodes (`-89.80%` to `-99.99%` vs full AUL rewrite); 1,000-node bounded AI agent read+edit round-trip `629` vs `28,014` `o200k` tokens (`-97.75%`).
+  - Updated `CONFORMANCE.csv` (`AI-02`) honestly keeping `Partial-native` until live multi-model LLM API pass@1/retry trials run.
+- **Documentation:**
+  - Documented full AUL UI format, real BPE token tables, and Post-M8 Codex findings in [README.md](README.md) and created full Traditional Chinese [README.zh-TW.md](README.zh-TW.md) with bidirectional language links.
