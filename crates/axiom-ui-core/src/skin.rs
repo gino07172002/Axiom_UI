@@ -724,3 +724,67 @@ fn json_to_display_cmd(v: &JsonValue) -> Result<DisplayCmd, UiError> {
         )),
     }
 }
+
+/// Evaluate a declarative `SkinDef`'s paint list against a node's layout `rect`, resolved `props`,
+/// and instance `state`, emitting pure `DisplayCmd`s into `out` (`SKIN-01`, `M8.1`).
+///
+/// Expressions prefixed with `=` can reference:
+/// - `r.x`, `r.y`, `r.w`, `r.h` (node layout rect)
+/// - `p.<prop>` (resolved properties such as `p.value`, `p.text`, `p.radius`)
+/// - `s.<key>` (node instance state plus `s.value`, `s.hovered`, `s.pressed`, `s.focused`)
+#[allow(clippy::too_many_arguments)]
+pub fn eval_skin_display_cmds(
+    skin: &SkinDef,
+    rect: Rect,
+    props: &IndexMap<String, TypedValue>,
+    state: &IndexMap<String, TypedValue>,
+    hovered: bool,
+    pressed: bool,
+    focused: bool,
+    out: &mut Vec<DisplayCmd>,
+) -> Result<(), UiError> {
+    let mut r_map = IndexMap::new();
+    r_map.insert("x".into(), ExprVal::Num(rect.x as f64));
+    r_map.insert("y".into(), ExprVal::Num(rect.y as f64));
+    r_map.insert("w".into(), ExprVal::Num(rect.w as f64));
+    r_map.insert("h".into(), ExprVal::Num(rect.h as f64));
+
+    let typed_to_expr = |v: &TypedValue| -> ExprVal {
+        match v {
+            TypedValue::Bool(b) => ExprVal::Bool(*b),
+            TypedValue::Int(i) => ExprVal::Num(*i as f64),
+            TypedValue::Float(f) => ExprVal::Num(*f),
+            TypedValue::String(s) | TypedValue::Enum(s) => ExprVal::Str(s.clone()),
+            TypedValue::Length(l) => ExprVal::Num(l.numeric_value().unwrap_or(0.0) as f64),
+            TypedValue::Color(c) => ExprVal::Str(c.to_hex()),
+            _ => ExprVal::Str(String::new()),
+        }
+    };
+
+    let mut p_map = IndexMap::new();
+    for (k, v) in props {
+        p_map.insert(k.clone(), typed_to_expr(v));
+    }
+
+    let mut s_map = IndexMap::new();
+    s_map.insert("hovered".into(), ExprVal::Bool(hovered));
+    s_map.insert("pressed".into(), ExprVal::Bool(pressed));
+    s_map.insert("focused".into(), ExprVal::Bool(focused));
+    if let Some(v) = props.get("value") {
+        s_map.insert("value".into(), typed_to_expr(v));
+    }
+    for (k, v) in state {
+        s_map.insert(k.clone(), typed_to_expr(v));
+    }
+
+    let mut env = ExprEnv::new();
+    env.insert("r", ExprVal::Map(r_map));
+    env.insert("p", ExprVal::Map(p_map));
+    env.insert("s", ExprVal::Map(s_map));
+
+    for raw_cmd in &skin.paint {
+        let resolved = resolve_json_val(raw_cmd, &env)?;
+        out.push(json_to_display_cmd(&resolved)?);
+    }
+    Ok(())
+}

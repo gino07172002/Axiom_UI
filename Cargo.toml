@@ -6,6 +6,7 @@ members = [
     "crates/axiom-ui-platform",
     "crates/axiom-ui-widgets",
     "crates/axiom-ui-axiom-adapter",
+    "crates/axiom-ui",
 ]
 resolver = "2"
 
@@ -22,6 +23,7 @@ axiom-ui-render = { path = "crates/axiom-ui-render" }
 axiom-ui-platform = { path = "crates/axiom-ui-platform" }
 axiom-ui-widgets = { path = "crates/axiom-ui-widgets" }
 axiom-ui-axiom-adapter = { path = "crates/axiom-ui-axiom-adapter" }
+axiom-ui = { path = "crates/axiom-ui" }
 
 # Aligned 1:1 with Axiom Game Engine (D:\rust_learn @ d372853)
 serde = { version = "1", features = ["derive"] }
@@ -46,6 +48,9 @@ ttf-parser = "0.25"
 png = "0.17"
 arboard = "3.7"
 accesskit = "0.17"
+cosmic-text = "0.19"
+unicode-bidi = "0.3"
+rfd = "0.18"
 
 [profile.dev.package."*"]
 opt-level = 2

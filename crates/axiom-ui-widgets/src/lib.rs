@@ -4,6 +4,7 @@
 pub mod desktop;
 pub mod dock;
 pub mod slices;
+pub mod standard_widgets;
 
 pub use axiom_ui_core::SCHEMA_VERSION;
 pub use desktop::{
@@ -18,3 +19,4 @@ pub use slices::{
     build_aaa_game_ui_display_list, build_responsive_dashboard, DashboardData, PathLayout,
     RadialLayout,
 };
+pub use standard_widgets::register_standard_widgets;

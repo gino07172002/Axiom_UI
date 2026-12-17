@@ -1312,3 +1312,96 @@ impl ValueType {
         }
     }
 }
+
+/// Mouse / pointer button identifier for unified runtime & widget input (`M8.1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PointerButton {
+    #[default]
+    Left,
+    Right,
+    Middle,
+    None,
+}
+
+/// Keyboard modifier flags for shortcuts, text editing, and multi-selection (`M8.1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct KeyModifiers {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub meta: bool,
+}
+
+/// Backend-neutral keyboard event consumed by `UnifiedUiEngine` and interactive widgets (`M8.1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiKeyEvent {
+    /// Canonical key name (`"Enter"`, `"Escape"`, `"Tab"`, `"Backspace"`, `"Delete"`,
+    /// `"ArrowUp"`, `"ArrowDown"`, `"ArrowLeft"`, `"ArrowRight"`, `"Home"`, `"End"`,
+    /// `"PageUp"`, `"PageDown"`, `"Space"`, or single character `"a"`, `"c"`, `"v"`, `"z"`, `"s"`...).
+    pub key: String,
+    pub pressed: bool,
+    pub repeat: bool,
+    pub modifiers: KeyModifiers,
+    /// Optional printable text produced by this key press.
+    pub text: Option<String>,
+}
+
+impl UiKeyEvent {
+    pub fn press(key: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            pressed: true,
+            repeat: false,
+            modifiers: KeyModifiers::default(),
+            text: None,
+        }
+    }
+
+    pub fn with_modifiers(mut self, modifiers: KeyModifiers) -> Self {
+        self.modifiers = modifiers;
+        self
+    }
+
+    pub fn with_text(mut self, text: impl Into<String>) -> Self {
+        self.text = Some(text.into());
+        self
+    }
+
+    pub fn shortcut_string(&self) -> String {
+        let mut parts = Vec::new();
+        if self.modifiers.ctrl {
+            parts.push("Ctrl".to_string());
+        }
+        if self.modifiers.alt {
+            parts.push("Alt".to_string());
+        }
+        if self.modifiers.shift {
+            parts.push("Shift".to_string());
+        }
+        if self.modifiers.meta {
+            parts.push("Meta".to_string());
+        }
+        parts.push(if self.key.len() == 1 {
+            self.key.to_ascii_uppercase()
+        } else {
+            self.key.clone()
+        });
+        parts.join("+")
+    }
+}
+
+/// Semantic accessibility node snapshot exported directly from `UnifiedUiEngine` (`M8.1`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CoreAccessibleNode {
+    pub id: u64,
+    pub author_id: String,
+    pub role: String,
+    pub label: String,
+    pub bounds: Rect,
+    pub disabled: bool,
+    pub focused: bool,
+    pub value_num: Option<f64>,
+    pub value_text: Option<String>,
+    pub children: Vec<u64>,
+}

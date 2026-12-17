@@ -402,6 +402,7 @@ fn validate_wgsl_material_info(wgsl_src: &str) -> Result<bool, UiError> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct AtlasKey {
     font_index: usize,
+    glyph_id: u16,
     ch: char,
     px_tenths: u32,
     bold: bool,
@@ -2113,6 +2114,7 @@ impl AxiomWgpuRenderer {
                     for (idx, g) in shaped.glyphs.iter().enumerate() {
                         let key = AtlasKey {
                             font_index: g.font_index,
+                            glyph_id: g.glyph_id,
                             ch: g.ch,
                             px_tenths,
                             bold,
@@ -2706,10 +2708,18 @@ impl AxiomWgpuRenderer {
             if !sr.is_positive() || !dr.is_positive() {
                 return;
             }
-            let u0 = sr.x / tw;
-            let v0 = sr.y / th;
-            let u1 = sr.right() / tw;
-            let v1 = sr.bottom() / th;
+            let (u0, v0, u1, v1) = if nine_slice.is_none()
+                && sr.x == 0.0
+                && sr.y == 0.0
+                && (sr.w - 1.0).abs() < 1e-4
+                && (sr.h - 1.0).abs() < 1e-4
+                && tw > 1.0
+                && th > 1.0
+            {
+                (0.0, 0.0, 1.0, 1.0)
+            } else {
+                (sr.x / tw, sr.y / th, sr.right() / tw, sr.bottom() / th)
+            };
             let base = verts.len() as u32;
             let p0 = world.transform_point([dr.x, dr.y]);
             let p1 = world.transform_point([dr.right(), dr.y]);

@@ -33,7 +33,8 @@ try {
         'axiom-ui-render',
         'axiom-ui-platform',
         'axiom-ui-widgets',
-        'axiom-ui-axiom-adapter'
+        'axiom-ui-axiom-adapter',
+        'axiom-ui'
     )
 
     $violations = @()

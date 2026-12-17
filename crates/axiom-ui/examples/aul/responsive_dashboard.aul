@@ -1,0 +1,46 @@
+use Graphic
+
+Window #root "Axiom Analytics Dashboard (AUL-Driven)":
+  Row bg=$bg fill:
+    Column w=210 bg=$surface border=$border pad=12 gap=8:
+      Text "AXIOM PULSE" font=16 weight=700 color=$accent
+      Text "Real-Time Operations" font=11 color=$muted
+      Divider h=1
+      Button #nav_overview "Overview" h=34 bg=$accent color=#0b1016 -> nav_overview
+      Button #nav_clusters "Compute Nodes" h=34 -> nav_clusters
+      Button #nav_alerts "Alert Rules" h=34 -> nav_alerts
+      Button #nav_export "Export CSV" h=34 -> export_csv
+      Divider h=1
+      Toggle #tog_live "Live Stream" <-> dash.live_stream h=28
+      ComboBox #cmb_range options="Last 1h|Last 24h|Last 7d" <-> dash.range h=30
+      Badge #live_fps @system.fps h=24
+    Column pad=14 gap=12 fill:
+      Row gap=10 align=center h=34:
+        Text "Production Telemetry Dashboard" font=18 weight=700 color=$text fill
+        Input #dash_search placeholder="Filter service or node..." <-> dash.filter w=240 h=30
+        Button #btn_refresh "Refresh" w=86 h=30 bg=$accent color=#0b1016 -> refresh_metrics
+      Row gap=12 h=88:
+        Card bg=$surface border=$border radius=8 pad=12 gap=4 fill:
+          Text "THROUGHPUT" font=11 weight=600 color=$muted
+          Text @dash.kpi_rps font=22 weight=700 color=$text
+          Badge "+14.2% vs prev" w=116 h=20 color=#34d399
+        Card bg=$surface border=$border radius=8 pad=12 gap=4 fill:
+          Text "P99 LATENCY" font=11 weight=600 color=$muted
+          Text @dash.kpi_p99 font=22 weight=700 color=$text
+          Badge "SLA < 18ms" w=96 h=20 color=#2ec4b6
+        Card bg=$surface border=$border radius=8 pad=12 gap=4 fill:
+          Text "ACTIVE AGENTS" font=11 weight=600 color=$muted
+          Text @dash.kpi_agents font=22 weight=700 color=$text
+          Badge "99.98% Up" w=96 h=20 color=#34d399
+        Card bg=$surface border=$border radius=8 pad=12 gap=4 fill:
+          Text "GPU UTILIZATION" font=11 weight=600 color=$muted
+          Text @dash.kpi_gpu font=22 weight=700 color=$text
+          Progress #gpu_prog min=0 max=100 value=@dash.gpu_pct h=10 color=#2ec4b6
+      Row gap=12 h=210:
+        Chart #rps_chart "Requests / sec (Live Series)" series=@dash.rps_series color=#2ec4b6 min=0 max=100 fill
+        Donut #sla_donut "SLA Budget" value=@dash.sla_pct color=#34d399 w=190
+        Donut #mem_donut "Cluster RAM" value=@dash.ram_pct color=#f5b438 w=190
+      Column gap=6 fill:
+        Text "Active Service Deployments" font=13 weight=600 color=$text
+        TableView #svc_table columns="Service|Region|Latency|Error Rate|Status" rows=@dash.service_rows <-> dash.selected_service fill
+      StatusBar #dash_status text=@dash.status_line h=26

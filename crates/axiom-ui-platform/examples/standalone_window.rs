@@ -4,12 +4,13 @@
 use axiom_ui_core::{
     Color, ColorProfile, DisplayCmd, DisplayList, PaintFill, Shape, StrokeStyle, TextAlign,
 };
-use axiom_ui_platform::{run_standalone_window, StandaloneUiApp, UiNavEvent};
+use axiom_ui_platform::{run_standalone_window, FrameMetrics, StandaloneUiApp, UiNavEvent};
 
 struct M3StandaloneDemo {
     clicks: u32,
     slider: f32,
     ime_text: String,
+    metrics: FrameMetrics,
 }
 
 impl StandaloneUiApp for M3StandaloneDemo {
@@ -41,6 +42,10 @@ impl StandaloneUiApp for M3StandaloneDemo {
 
     fn on_ime_commit(&mut self, text: &str) {
         self.ime_text.push_str(text);
+    }
+
+    fn on_frame_metrics(&mut self, _surface_id: u64, metrics: FrameMetrics) {
+        self.metrics = metrics;
     }
 
     fn build_display_list(&mut self, logical_w: f32, logical_h: f32) -> DisplayList {
@@ -108,8 +113,10 @@ impl StandaloneUiApp for M3StandaloneDemo {
         dl.push(DisplayCmd::DrawGlyphRun {
             font_family: "sans-serif".into(),
             text: format!(
-                "Value: {:.0}%   IME: {}",
+                "Value: {:.0}%  ·  Live {:.0} FPS · DPI {:.0}%  ·  IME: {}",
                 self.slider * 100.0,
+                self.metrics.fps,
+                self.metrics.dpi_scale * 100.0,
                 self.ime_text
             ),
             x: 24.0,
@@ -136,6 +143,7 @@ fn main() -> anyhow::Result<()> {
             clicks: 0,
             slider: 0.42,
             ime_text: String::new(),
+            metrics: FrameMetrics::default(),
         },
         smoke,
     )

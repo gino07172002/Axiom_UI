@@ -1,0 +1,42 @@
+use Studio
+
+Window #root "Axiom Studio Editor (AUL-Driven)":
+  Column bg=$bg fill:
+    MenuBar #menubar options="File|Edit|Assets|Scene|Build|Window|Help" <-> editor.menu h=28
+    Toolbar #toolbar h=40:
+      Row pad=6 gap=8 align=center fill:
+        Button #btn_play @editor.play_label w=84 h=28 bg=$accent color=#ffffff -> toggle_play
+        Button #btn_step "Step" w=64 h=28 -> step_frame
+        Button #btn_build "Build" w=72 h=28 -> build_scene
+        Divider w=1 h=22
+        ComboBox #cmb_gizmo options="Translate|Rotate|Scale" <-> editor.gizmo w=120 h=28
+        Toggle #tog_grid "Grid" <-> editor.show_grid w=88 h=26
+        Toggle #tog_wire "Wireframe" <-> editor.wireframe w=116 h=26
+        Badge #badge_mode @editor.mode_badge w=82 h=24
+    Row pad=8 gap=8 fill:
+      Column w=240 gap=8:
+        Tabs #left_tabs tabs="Hierarchy|Assets" <-> editor.left_tab h=32
+        Input #search_scene placeholder="Filter entities..." <-> editor.filter h=30
+        TreeView #hierarchy rows=@editor.hierarchy <-> editor.selected_entity fill
+      Column gap=8 fill:
+        Tabs #center_tabs tabs="Scene 3D|Game|Profiler" <-> editor.center_tab h=32
+        Stack fill:
+          Panel #scene_viewport viewport_hole=true border=$border radius=4 fill
+          Row anchor=top-left offset_x=10 offset_y=10 gap=6:
+            Badge #vp_cam "Perspective · Lit" w=132 h=22 bg=#18202c color=#8fc4ff
+            Badge #vp_sel @editor.selected_entity w=140 h=22 bg=#1e2532 color=#e2e6ef
+          Row anchor=bottom-right offset_x=-10 offset_y=-10 gap=6:
+            Badge #vp_fps @system.fps w=74 h=22 bg=#141a24 color=#3ec480
+            Badge #vp_dpi @system.dpi w=64 h=22 bg=#141a24 color=#9aa5b8
+        Column h=156 gap=4:
+          Tabs #bottom_tabs tabs="Console|Build Log|Timeline" <-> editor.bottom_tab h=30
+          TableView #console_tbl columns="Level|Source|Message" rows=@editor.console_rows <-> editor.selected_log fill
+      Column w=290 gap=8:
+        Tabs #right_tabs tabs="Inspector|Lighting" <-> editor.right_tab h=32
+        PropertyGrid #inspector_grid rows=@editor.inspector_rows <-> editor.selected_prop fill
+        Card bg=$surface border=$border radius=6 pad=10 gap=8 h=148:
+          Text "Exposure & Sky" font=12 weight=600 color=$text
+          Slider #sld_exposure min=0.2 max=3.0 step=0.1 <-> editor.exposure h=26
+          ColorPicker #col_sky <-> editor.sky_tint h=32
+          Button #btn_apply "Apply Lighting" h=30 bg=$accent color=#ffffff -> apply_lighting
+    StatusBar #statusbar text=@editor.status_bar h=26

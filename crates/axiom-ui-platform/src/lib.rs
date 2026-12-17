@@ -6,17 +6,30 @@ pub use accesskit;
 use accesskit::{
     Node as AkNode, NodeId as AkNodeId, Rect as AkRect, Role as AkRole, Tree as AkTree, TreeUpdate,
 };
-use axiom_ui_core::{Color, DisplayList, Rect};
+use axiom_ui_core::{
+    Color, CoreAccessibleNode, DisplayList, KeyModifiers, PointerButton, Rect, UiKeyEvent,
+};
 use axiom_ui_render::{AxiomWgpuRenderer, FontSystem, UiViewport};
 use indexmap::IndexMap;
+use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 pub use winit;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, Ime, KeyEvent, MouseButton, WindowEvent};
+use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
+
+/// Real measured frame timing & DPI metrics emitted per rendered frame (`M8.1`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct FrameMetrics {
+    pub fps: f32,
+    pub frame_time_ms: f32,
+    pub dpi_scale: f32,
+    pub frame_index: u64,
+}
 
 /// Split input consumption flags (`M0-AUDIT` §4.2): allows background overlays
 /// to pass pointer drags through while active text inputs suppress gameplay keys.
@@ -147,6 +160,77 @@ impl ClipboardService {
     }
 }
 
+/// Native OS File Dialog service backed by `rfd` with deterministic mock queue for headless CI (`M8.1b`).
+#[derive(Debug, Default)]
+pub struct FileDialogService {
+    mock_mode: bool,
+    mock_responses: Vec<Option<std::path::PathBuf>>,
+}
+
+impl FileDialogService {
+    /// Production service using native Win32 / macOS / XDG Portal dialogs via `rfd`.
+    pub fn native() -> Self {
+        Self {
+            mock_mode: false,
+            mock_responses: Vec::new(),
+        }
+    }
+
+    /// Headless mock service returning queued deterministic paths without blocking on OS modals.
+    pub fn mock(responses: Vec<Option<std::path::PathBuf>>) -> Self {
+        Self {
+            mock_mode: true,
+            mock_responses: responses,
+        }
+    }
+
+    pub fn push_mock_response(&mut self, path: Option<std::path::PathBuf>) {
+        self.mock_mode = true;
+        self.mock_responses.push(path);
+    }
+
+    pub fn pick_file(&mut self, title: &str) -> Option<std::path::PathBuf> {
+        if self.mock_mode {
+            return if self.mock_responses.is_empty() {
+                None
+            } else {
+                self.mock_responses.remove(0)
+            };
+        }
+        rfd::FileDialog::new().set_title(title).pick_file()
+    }
+
+    pub fn pick_folder(&mut self, title: &str) -> Option<std::path::PathBuf> {
+        if self.mock_mode {
+            return if self.mock_responses.is_empty() {
+                None
+            } else {
+                self.mock_responses.remove(0)
+            };
+        }
+        rfd::FileDialog::new().set_title(title).pick_folder()
+    }
+
+    pub fn save_file(
+        &mut self,
+        title: &str,
+        default_name: Option<&str>,
+    ) -> Option<std::path::PathBuf> {
+        if self.mock_mode {
+            return if self.mock_responses.is_empty() {
+                None
+            } else {
+                self.mock_responses.remove(0)
+            };
+        }
+        let mut dlg = rfd::FileDialog::new().set_title(title);
+        if let Some(name) = default_name {
+            dlg = dlg.set_file_name(name);
+        }
+        dlg.save_file()
+    }
+}
+
 /// Semantic node descriptor for building an `accesskit::TreeUpdate` (`DESK-03`, `SKIN-03`).
 #[derive(Debug, Clone)]
 pub struct AccessibleNodeInfo {
@@ -198,6 +282,88 @@ pub fn build_accesskit_update(
         nodes: ak_nodes,
         tree: Some(AkTree::new(AkNodeId(root_id))),
         focus: AkNodeId(focus_id),
+    }
+}
+
+/// Convert `UnifiedUiEngine::accessibility_tree()` snapshots directly into an `accesskit::TreeUpdate` (`DESK-03`, `M8.1`).
+pub fn build_accesskit_update_from_core(
+    root_id: u64,
+    focus_id: u64,
+    nodes: &[CoreAccessibleNode],
+) -> TreeUpdate {
+    let infos: Vec<AccessibleNodeInfo> = nodes
+        .iter()
+        .map(|n| AccessibleNodeInfo {
+            id: n.id,
+            role: n.role.clone(),
+            label: n.label.clone(),
+            bounds: n.bounds,
+            disabled: n.disabled,
+            value_num: n.value_num,
+            children: n.children.clone(),
+        })
+        .collect();
+    build_accesskit_update(root_id, focus_id, &infos)
+}
+
+fn map_cursor_icon(name: &str) -> CursorIcon {
+    match name {
+        "pointer" | "hand" => CursorIcon::Pointer,
+        "text" | "ibeam" => CursorIcon::Text,
+        "ew-resize" | "col-resize" => CursorIcon::EwResize,
+        "ns-resize" | "row-resize" => CursorIcon::NsResize,
+        "grab" => CursorIcon::Grab,
+        "grabbing" => CursorIcon::Grabbing,
+        "crosshair" => CursorIcon::Crosshair,
+        "not-allowed" => CursorIcon::NotAllowed,
+        "move" => CursorIcon::Move,
+        _ => CursorIcon::Default,
+    }
+}
+
+fn map_winit_key(event: &KeyEvent, modifiers: KeyModifiers) -> UiKeyEvent {
+    let key_str = match &event.logical_key {
+        Key::Named(NamedKey::Enter) => "Enter".to_string(),
+        Key::Named(NamedKey::Escape) => "Escape".to_string(),
+        Key::Named(NamedKey::Tab) => "Tab".to_string(),
+        Key::Named(NamedKey::Backspace) => "Backspace".to_string(),
+        Key::Named(NamedKey::Delete) => "Delete".to_string(),
+        Key::Named(NamedKey::ArrowUp) => "ArrowUp".to_string(),
+        Key::Named(NamedKey::ArrowDown) => "ArrowDown".to_string(),
+        Key::Named(NamedKey::ArrowLeft) => "ArrowLeft".to_string(),
+        Key::Named(NamedKey::ArrowRight) => "ArrowRight".to_string(),
+        Key::Named(NamedKey::Home) => "Home".to_string(),
+        Key::Named(NamedKey::End) => "End".to_string(),
+        Key::Named(NamedKey::PageUp) => "PageUp".to_string(),
+        Key::Named(NamedKey::PageDown) => "PageDown".to_string(),
+        Key::Named(NamedKey::Space) => "Space".to_string(),
+        Key::Named(NamedKey::F1) => "F1".to_string(),
+        Key::Named(NamedKey::F2) => "F2".to_string(),
+        Key::Named(NamedKey::F5) => "F5".to_string(),
+        Key::Named(NamedKey::F11) => "F11".to_string(),
+        Key::Named(NamedKey::F12) => "F12".to_string(),
+        Key::Character(s) => s.to_string(),
+        other => format!("{other:?}"),
+    };
+    let text = if event.state == ElementState::Pressed
+        && !modifiers.ctrl
+        && !modifiers.alt
+        && !modifiers.meta
+    {
+        event
+            .text
+            .as_ref()
+            .map(|t| t.to_string())
+            .filter(|t| !t.is_empty() && !t.chars().all(|c| c.is_control()))
+    } else {
+        None
+    };
+    UiKeyEvent {
+        key: key_str,
+        pressed: event.state == ElementState::Pressed,
+        repeat: event.repeat,
+        modifiers,
+        text,
     }
 }
 
@@ -397,7 +563,7 @@ impl MultiSurfaceManager {
     }
 }
 
-/// Callback interface for a standalone `winit 0.30` + `wgpu 24` Axiom UI application (`M3` standalone window).
+/// Callback interface for a standalone `winit 0.30` + `wgpu 24` Axiom UI application (`M3`, `M8.1`).
 pub trait StandaloneUiApp {
     fn title(&self) -> &str;
     fn initial_size(&self) -> (u32, u32) {
@@ -406,6 +572,10 @@ pub trait StandaloneUiApp {
     /// Optional secondary windows `(title, logical_w, logical_h)` for multi-window hosts (`P1.12`).
     fn secondary_windows(&self) -> Vec<(String, u32, u32)> {
         Vec::new()
+    }
+    /// Return `true` when animating or dirty; when `false`, the desktop runner sleeps in `ControlFlow::Wait` (`M8.1`).
+    fn needs_redraw(&self) -> bool {
+        false
     }
     fn on_pointer_down(&mut self, _x: f32, _y: f32) {}
     fn on_pointer_move(&mut self, _x: f32, _y: f32) {}
@@ -418,6 +588,45 @@ pub trait StandaloneUiApp {
     }
     fn on_window_pointer_up(&mut self, _surface_id: u64, x: f32, y: f32) {
         self.on_pointer_up(x, y);
+    }
+    /// Full pointer button callback supporting Left, Right, and Middle mouse buttons (`M8.1`).
+    fn on_window_pointer_button(
+        &mut self,
+        surface_id: u64,
+        button: PointerButton,
+        pressed: bool,
+        x: f32,
+        y: f32,
+    ) {
+        if button == PointerButton::Left {
+            if pressed {
+                self.on_window_pointer_down(surface_id, x, y);
+            } else {
+                self.on_window_pointer_up(surface_id, x, y);
+            }
+        }
+    }
+    /// Mouse wheel / trackpad 2D scroll callback in logical pixels (`M8.1`).
+    fn on_window_wheel(&mut self, _surface_id: u64, _dx: f32, _dy: f32, _x: f32, _y: f32) {}
+    /// Full keyboard event callback with modifiers & printable text (`M8.1`).
+    fn on_window_key(&mut self, _surface_id: u64, _key: &UiKeyEvent) {}
+    /// OS drag-and-drop file hover callback (`M8.1`).
+    fn on_file_hovered(&mut self, _surface_id: u64, _path: Option<&Path>) {}
+    /// OS drag-and-drop file dropped callback (`M8.1`).
+    fn on_file_dropped(&mut self, _surface_id: u64, _path: &Path) {}
+    /// Desired OS cursor icon name for `surface_id` (`"default"`, `"pointer"`, `"text"`, `"ew-resize"`, ...).
+    fn cursor_icon(&self, _surface_id: u64) -> &'static str {
+        "default"
+    }
+    /// Real measured per-frame timing & DPI metrics (`M8.1`).
+    fn on_frame_metrics(&mut self, _surface_id: u64, _metrics: FrameMetrics) {}
+    /// Dynamic child windows requested by the application at runtime (`M8.1`).
+    fn take_pending_windows(&mut self) -> Vec<(String, u32, u32)> {
+        Vec::new()
+    }
+    /// Surface IDs requested to be closed dynamically at runtime (`M8.1`).
+    fn take_close_windows(&mut self) -> Vec<u64> {
+        Vec::new()
     }
     /// Delivered on OS window focus loss so active pointer captures and IME preedit cancel cleanly (`P1.12`).
     fn on_pointer_cancel(&mut self, _surface_id: u64) {}
@@ -432,6 +641,16 @@ pub trait StandaloneUiApp {
     }
     /// Optional AccessKit action handler wired for OS accessibility clients (`P1.12`).
     fn on_accesskit_action(&mut self, _surface_id: u64, _req: accesskit::ActionRequest) {}
+    /// Optional hook called when a window's `AxiomWgpuRenderer` is initialized or recreated (`M8.2`).
+    /// Allows registering custom WGSL materials or external `RenderTexture`s on live desktop windows.
+    fn on_renderer_ready(
+        &mut self,
+        _surface_id: u64,
+        _device: &wgpu::Device,
+        _queue: &wgpu::Queue,
+        _renderer: &mut AxiomWgpuRenderer,
+    ) {
+    }
     fn build_display_list(&mut self, logical_w: f32, logical_h: f32) -> DisplayList;
     fn build_window_display_list(
         &mut self,
@@ -454,8 +673,13 @@ struct WindowGpu {
     fonts: FontSystem,
     dpi: f32,
     cursor_logical: [f32; 2],
+    modifiers: KeyModifiers,
     ime: ImeState,
     focused: bool,
+    last_cursor: CursorIcon,
+    last_frame_instant: Instant,
+    smoothed_fps: f32,
+    frame_index: u64,
 }
 
 struct WinitRunner<A: StandaloneUiApp> {
@@ -545,8 +769,13 @@ impl<A: StandaloneUiApp> WinitRunner<A> {
                 fonts: FontSystem::with_system_defaults(),
                 dpi,
                 cursor_logical: [0.0, 0.0],
+                modifiers: KeyModifiers::default(),
                 ime: ImeState::default(),
                 focused: true,
+                last_cursor: CursorIcon::Default,
+                last_frame_instant: Instant::now(),
+                smoothed_fps: 60.0,
+                frame_index: 0,
             },
         )
     }
@@ -561,18 +790,27 @@ impl<A: StandaloneUiApp> ApplicationHandler for WinitRunner<A> {
         let (w, h) = self.app.initial_size();
         let sid = self.next_surface_id;
         self.next_surface_id += 1;
-        let (wid, gpu) = Self::create_window_gpu(event_loop, self.app.title(), w, h, visible, sid);
+        let (wid, mut gpu) =
+            Self::create_window_gpu(event_loop, self.app.title(), w, h, visible, sid);
+        self.app
+            .on_renderer_ready(sid, &gpu.device, &gpu.queue, &mut gpu.renderer);
+        gpu.window.request_redraw();
         self.windows.insert(wid, gpu);
 
         for (stitle, sw, sh) in self.app.secondary_windows() {
             let sid2 = self.next_surface_id;
             self.next_surface_id += 1;
-            let (wid2, gpu2) = Self::create_window_gpu(event_loop, &stitle, sw, sh, visible, sid2);
+            let (wid2, mut gpu2) =
+                Self::create_window_gpu(event_loop, &stitle, sw, sh, visible, sid2);
+            self.app
+                .on_renderer_ready(sid2, &gpu2.device, &gpu2.queue, &mut gpu2.renderer);
+            gpu2.window.request_redraw();
             self.windows.insert(wid2, gpu2);
         }
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let mut request_redraw = false;
         match event {
             WindowEvent::CloseRequested => {
                 self.windows.shift_remove(&id);
@@ -588,12 +826,14 @@ impl<A: StandaloneUiApp> ApplicationHandler for WinitRunner<A> {
                         win.ime.preedit_cursor = None;
                         self.app.on_pointer_cancel(win.surface_id);
                     }
+                    request_redraw = true;
                 }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 if let Some(win) = self.windows.get_mut(&id) {
                     win.dpi = scale_factor as f32;
                     self.app.on_dpi_changed(win.surface_id, win.dpi);
+                    request_redraw = true;
                 }
             }
             WindowEvent::Resized(new_size) => {
@@ -601,6 +841,18 @@ impl<A: StandaloneUiApp> ApplicationHandler for WinitRunner<A> {
                     win.config.width = new_size.width.max(1);
                     win.config.height = new_size.height.max(1);
                     win.surface.configure(&win.device, &win.config);
+                    request_redraw = true;
+                }
+            }
+            WindowEvent::ModifiersChanged(mods) => {
+                if let Some(win) = self.windows.get_mut(&id) {
+                    let s = mods.state();
+                    win.modifiers = KeyModifiers {
+                        ctrl: s.control_key(),
+                        shift: s.shift_key(),
+                        alt: s.alt_key(),
+                        meta: s.super_key(),
+                    };
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -610,21 +862,65 @@ impl<A: StandaloneUiApp> ApplicationHandler for WinitRunner<A> {
                         position.y as f32 / win.dpi.max(0.5),
                     ];
                     let [x, y] = win.cursor_logical;
-                    self.app.on_window_pointer_move(win.surface_id, x, y);
+                    let sid = win.surface_id;
+                    self.app.on_window_pointer_move(sid, x, y);
+                    let wanted = map_cursor_icon(self.app.cursor_icon(sid));
+                    if wanted != win.last_cursor {
+                        win.last_cursor = wanted;
+                        win.window.set_cursor(wanted);
+                    }
+                    request_redraw = true;
                 }
             }
-            WindowEvent::MouseInput {
-                state,
-                button: MouseButton::Left,
-                ..
-            } => {
+            WindowEvent::MouseInput { state, button, .. } => {
                 if let Some(win) = self.windows.get(&id) {
                     let [x, y] = win.cursor_logical;
                     let sid = win.surface_id;
-                    match state {
-                        ElementState::Pressed => self.app.on_window_pointer_down(sid, x, y),
-                        ElementState::Released => self.app.on_window_pointer_up(sid, x, y),
-                    }
+                    let btn = match button {
+                        MouseButton::Left => PointerButton::Left,
+                        MouseButton::Right => PointerButton::Right,
+                        MouseButton::Middle => PointerButton::Middle,
+                        _ => PointerButton::None,
+                    };
+                    self.app.on_window_pointer_button(
+                        sid,
+                        btn,
+                        state == ElementState::Pressed,
+                        x,
+                        y,
+                    );
+                    request_redraw = true;
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                if let Some(win) = self.windows.get(&id) {
+                    let (dx, dy) = match delta {
+                        MouseScrollDelta::LineDelta(lx, ly) => (lx * 32.0, ly * 32.0),
+                        MouseScrollDelta::PixelDelta(p) => {
+                            (p.x as f32 / win.dpi.max(0.5), p.y as f32 / win.dpi.max(0.5))
+                        }
+                    };
+                    let [x, y] = win.cursor_logical;
+                    self.app.on_window_wheel(win.surface_id, dx, dy, x, y);
+                    request_redraw = true;
+                }
+            }
+            WindowEvent::HoveredFile(path) => {
+                if let Some(win) = self.windows.get(&id) {
+                    self.app.on_file_hovered(win.surface_id, Some(&path));
+                    request_redraw = true;
+                }
+            }
+            WindowEvent::HoveredFileCancelled => {
+                if let Some(win) = self.windows.get(&id) {
+                    self.app.on_file_hovered(win.surface_id, None);
+                    request_redraw = true;
+                }
+            }
+            WindowEvent::DroppedFile(path) => {
+                if let Some(win) = self.windows.get(&id) {
+                    self.app.on_file_dropped(win.surface_id, &path);
+                    request_redraw = true;
                 }
             }
             WindowEvent::Ime(ref ime) => {
@@ -650,31 +946,38 @@ impl<A: StandaloneUiApp> ApplicationHandler for WinitRunner<A> {
                             }
                         }
                     }
+                    request_redraw = true;
                 }
             }
-            WindowEvent::KeyboardInput {
-                event:
-                    KeyEvent {
-                        logical_key,
-                        state: ElementState::Pressed,
-                        ..
-                    },
-                ..
-            } => {
-                let nav = match logical_key {
-                    Key::Named(NamedKey::ArrowUp) => Some(UiNavEvent::Up),
-                    Key::Named(NamedKey::ArrowDown) => Some(UiNavEvent::Down),
-                    Key::Named(NamedKey::ArrowLeft) => Some(UiNavEvent::Left),
-                    Key::Named(NamedKey::ArrowRight) => Some(UiNavEvent::Right),
-                    Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Space) => {
-                        Some(UiNavEvent::Confirm)
+            WindowEvent::KeyboardInput { ref event, .. } => {
+                if let Some(win) = self.windows.get(&id) {
+                    let sid = win.surface_id;
+                    let mods = win.modifiers;
+                    let ui_key = map_winit_key(event, mods);
+                    self.app.on_window_key(sid, &ui_key);
+
+                    if event.state == ElementState::Pressed {
+                        let nav = match &event.logical_key {
+                            Key::Named(NamedKey::ArrowUp) => Some(UiNavEvent::Up),
+                            Key::Named(NamedKey::ArrowDown) => Some(UiNavEvent::Down),
+                            Key::Named(NamedKey::ArrowLeft) => Some(UiNavEvent::Left),
+                            Key::Named(NamedKey::ArrowRight) => Some(UiNavEvent::Right),
+                            Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Space) => {
+                                Some(UiNavEvent::Confirm)
+                            }
+                            Key::Named(NamedKey::Escape) => Some(UiNavEvent::Cancel),
+                            Key::Named(NamedKey::Tab) => Some(if mods.shift {
+                                UiNavEvent::TabPrev
+                            } else {
+                                UiNavEvent::TabNext
+                            }),
+                            _ => None,
+                        };
+                        if let Some(n) = nav {
+                            self.app.on_nav(n);
+                        }
                     }
-                    Key::Named(NamedKey::Escape) => Some(UiNavEvent::Cancel),
-                    Key::Named(NamedKey::Tab) => Some(UiNavEvent::TabNext),
-                    _ => None,
-                };
-                if let Some(n) = nav {
-                    self.app.on_nav(n);
+                    request_redraw = true;
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -682,18 +985,50 @@ impl<A: StandaloneUiApp> ApplicationHandler for WinitRunner<A> {
             }
             _ => {}
         }
+
+        if request_redraw {
+            if let Some(win) = self.windows.get(&id) {
+                win.window.request_redraw();
+            }
+        }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // Dynamic window creation & closure (`M8.1`)
+        let visible = self.smoke_frames.is_none();
+        for (title, w, h) in self.app.take_pending_windows() {
+            let sid = self.next_surface_id;
+            self.next_surface_id += 1;
+            let (wid, mut gpu) = Self::create_window_gpu(event_loop, &title, w, h, visible, sid);
+            self.app
+                .on_renderer_ready(sid, &gpu.device, &gpu.queue, &mut gpu.renderer);
+            gpu.window.request_redraw();
+            self.windows.insert(wid, gpu);
+        }
+        let close_ids = self.app.take_close_windows();
+        if !close_ids.is_empty() {
+            self.windows
+                .retain(|_, w| !close_ids.contains(&w.surface_id));
+            if self.windows.is_empty() {
+                event_loop.exit();
+                return;
+            }
+        }
+
         if self.smoke_frames.is_some() {
+            event_loop.set_control_flow(ControlFlow::Poll);
             let ids: Vec<WindowId> = self.windows.keys().copied().collect();
             for wid in ids {
                 self.render_window(event_loop, wid);
             }
-        } else {
+        } else if self.app.needs_redraw() {
+            event_loop.set_control_flow(ControlFlow::Poll);
             for win in self.windows.values() {
                 win.window.request_redraw();
             }
+        } else {
+            // Idle desktop efficiency: sleep until OS input/event arrives (`M8.1`)!
+            event_loop.set_control_flow(ControlFlow::Wait);
         }
     }
 }
@@ -703,40 +1038,82 @@ impl<A: StandaloneUiApp> WinitRunner<A> {
         let Some(win) = self.windows.get_mut(&id) else {
             return;
         };
+        let now = Instant::now();
+        let dt_ms = (now
+            .saturating_duration_since(win.last_frame_instant)
+            .as_secs_f32()
+            * 1000.0)
+            .clamp(0.1, 1000.0);
+        win.last_frame_instant = now;
+        let inst_fps = (1000.0 / dt_ms).clamp(1.0, 1000.0);
+        win.smoothed_fps = if win.frame_index == 0 {
+            inst_fps
+        } else {
+            win.smoothed_fps * 0.85 + inst_fps * 0.15
+        };
+        win.frame_index += 1;
+        let metrics = FrameMetrics {
+            fps: win.smoothed_fps,
+            frame_time_ms: dt_ms,
+            dpi_scale: win.dpi,
+            frame_index: win.frame_index,
+        };
+        self.app.on_frame_metrics(win.surface_id, metrics);
+
         let logical_w = win.config.width as f32 / win.dpi.max(0.5);
         let logical_h = win.config.height as f32 / win.dpi.max(0.5);
         let dl = self
             .app
             .build_window_display_list(win.surface_id, logical_w, logical_h);
-        if let Ok(frame) = win.surface.get_current_texture() {
-            let vp = UiViewport::full(win.config.width, win.config.height, win.dpi);
-            let _ = win.renderer.render_to_texture(
-                &win.device,
-                &win.queue,
-                &frame.texture,
-                vp,
-                &dl,
-                &win.fonts,
-                Some(Color::rgb(20, 22, 26)),
-            );
-            frame.present();
-            self.frames_rendered += 1;
-            if let Some(limit) = self.smoke_frames {
-                if self.frames_rendered >= limit {
-                    event_loop.exit();
+
+        match win.surface.get_current_texture() {
+            Ok(frame) => {
+                let vp = UiViewport::full(win.config.width, win.config.height, win.dpi);
+                let _ = win.renderer.render_to_texture(
+                    &win.device,
+                    &win.queue,
+                    &frame.texture,
+                    vp,
+                    &dl,
+                    &win.fonts,
+                    Some(Color::rgb(20, 22, 26)),
+                );
+                frame.present();
+                self.frames_rendered += 1;
+                if let Some(limit) = self.smoke_frames {
+                    if self.frames_rendered >= limit {
+                        event_loop.exit();
+                    }
                 }
+            }
+            Err(wgpu::SurfaceError::Lost) => {
+                win.surface.configure(&win.device, &win.config);
+                win.renderer.on_device_recreated();
+                win.window.request_redraw();
+            }
+            Err(wgpu::SurfaceError::Outdated) => {
+                win.surface.configure(&win.device, &win.config);
+                win.window.request_redraw();
+            }
+            Err(wgpu::SurfaceError::Timeout | wgpu::SurfaceError::Other) => {}
+            Err(wgpu::SurfaceError::OutOfMemory) => {
+                event_loop.exit();
             }
         }
     }
 }
 
-/// Run a standalone `winit 0.30` + `wgpu 24` desktop window without loading any game runtime (`ARCH-01`, `M3`).
+/// Run a standalone `winit 0.30` + `wgpu 24` desktop window without loading any game runtime (`ARCH-01`, `M3`, `M8.1`).
 pub fn run_standalone_window<A: StandaloneUiApp>(
     app: A,
     smoke_frames: Option<u32>,
 ) -> anyhow::Result<()> {
     let event_loop = EventLoop::new()?;
-    event_loop.set_control_flow(ControlFlow::Poll);
+    event_loop.set_control_flow(if smoke_frames.is_some() {
+        ControlFlow::Poll
+    } else {
+        ControlFlow::Wait
+    });
     let mut runner = WinitRunner {
         app,
         windows: IndexMap::new(),

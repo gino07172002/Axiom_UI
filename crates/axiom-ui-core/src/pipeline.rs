@@ -1,43 +1,120 @@
-//! Unified Production Retained UI Pipeline (`P1.1`, `GRAM-03`, `INT-02`).
+//! Unified Production Retained UI Pipeline (`P1.1`, `GRAM-03`, `INT-02`, `M8.1`).
 //!
 //! Connects a single canonical `CompiledTemplate` (authored via AUL -> `AuthorDocument` ->
 //! `compile_document`) through ALL runtime phases without any disconnected secondary runtime:
 //!
 //! `CompiledTemplate`
-//!   -> `InstanceTree::reconcile_with_callbacks` (keyed identity, schema hash, cancel/blur/unmount)
-//!   -> `AnimationEngine::step` + `ReactiveGraph::evaluate_all`
+//!   -> `InstanceTree::reconcile` (keyed identity, schema hash, cancel/blur/unmount)
+//!   -> `AnimationEngine::step` + automatic `IrNode.transitions` tweens + `ReactiveGraph::evaluate_all`
+//!   -> Incremental dirty-flag cache (idle frames hit cache; paint-only changes skip layout!)
 //!   -> `resolve_property` cascade (default -> theme -> style -> local -> instance_override -> binding -> states -> animations)
-//!   -> `compute_layout` (using registered `LayoutRegistry` algorithms!)
-//!   -> `HitNode` tree construction + coordinate-only `hit_test`
-//!   -> `dispatch_event` (Capture/Target/Bubble) + `execute_authoring_commands` (atomic bounded VM)
-//!   -> `DisplayList` emission (generic primitives + registered `WidgetPaintProvider` extensions).
+//!   -> `compute_layout` (using registered `LayoutRegistry` algorithms + `WidgetPaintProvider::preferred_size`)
+//!   -> Hierarchical `HitNode` tree construction (transforms, clips, scroll offset, non-rectangular polygons)
+//!   -> `GestureArbiter` + `dispatch_event_on_surface` + `WidgetPaintProvider` interactive hooks + bounded `BehaviorCmd` VM
+//!   -> `DisplayList` emission (generic primitives, `SkinDef`, `Layer`/`Mask`/`Filter`/`Group`/`Clip`/`Material`/`ExternalSurface`/`ViewportHole`, and registered `WidgetPaintProvider` extensions)
+//!   -> Live `CoreAccessibleNode` accessibility snapshot (`DESK-03`).
 
-use crate::animation::AnimationEngine;
+use crate::animation::{AnimationEngine, ClockDomain};
 use crate::behavior::{
     execute_authoring_commands, typed_state_to_expr, CommandPermissions, ExecutionBudget,
 };
 use crate::catalog::Catalog;
-use crate::display_list::{DisplayCmd, DisplayList, PaintFill, StrokeStyle, TextAlign};
+use crate::display_list::{
+    BlendMode, DisplayCmd, DisplayList, DropShadow, FilterOp, PaintFill, ResourceHandle,
+    StrokeStyle, TextAlign,
+};
 use crate::expr::{eval_expr_budgeted, parse_expr, ExprEnv, ExprVal};
 use crate::hit::{hit_test, HitNode};
-use crate::ir::{CompiledTemplate, InteractionState, IrNode, PropValue};
+use crate::ir::{CompiledTemplate, InteractionState, IrNode, PropValue, SkinDef};
 use crate::layout::{
     compute_layout, AlignItems, Anchor, JustifyContent, LayoutNode, LayoutOutput, LayoutRegistry,
     LayoutStyle, TextMeasurer,
 };
 use crate::runtime::{
-    dispatch_event_on_surface, resolve_property, CascadeInput, EventPhase, HostWriteCommand,
-    InstanceId, InstanceSpec, InstanceTree, LifecycleEvent, ReactiveGraph,
+    dispatch_event_on_surface, resolve_property, AnimComposeMode, CascadeInput, EventPhase,
+    GestureAction, GestureArbiter, HostWriteCommand, InstanceId, InstanceSpec, InstanceTree,
+    LifecycleEvent, ReactiveGraph,
 };
+use crate::skin::eval_skin_display_cmds;
 use crate::types::{
-    ActionRef, Color, ColorProfile, Insets, Length, Rect, Shape, TypedValue, UiError,
+    ActionRef, Affine2D, Color, ColorProfile, CoreAccessibleNode, FillRule, Insets, Length,
+    PointerButton, Rect, Shape, TypedValue, UiError, UiKeyEvent,
 };
 use indexmap::{IndexMap, IndexSet};
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-/// Extension hook allowing new custom widgets registered in `Catalog` (e.g. `CurveEditor`,
-/// `RadialColorPicker`, `RotaryDial`) to emit pure `DisplayCmd`s and custom hit shapes through
-/// the unified pipeline without adding widget-name switches to core or renderer (`GRAM-03`, `INT-02`).
+/// Request emitted by an interactive widget (e.g. `FilePicker`) asking the host/platform to
+/// open a native OS file dialog (`M8.1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileDialogRequest {
+    pub author_id: String,
+    pub bind_path: Option<String>,
+    /// `"open_file"`, `"open_folder"`, or `"save_file"`.
+    pub mode: String,
+    pub title: String,
+}
+
+/// Read-only paint context delivered to `WidgetPaintProvider::emit_display_cmds_ctx` (`M8.1`).
+pub struct WidgetPaintCtx<'a> {
+    pub author_id: &'a str,
+    pub kind: &'a str,
+    pub rect: Rect,
+    pub props: &'a IndexMap<String, TypedValue>,
+    pub state: &'a IndexMap<String, TypedValue>,
+    pub hovered: bool,
+    pub pressed: bool,
+    pub focused: bool,
+    pub disabled: bool,
+    pub theme: &'a str,
+    pub elapsed_time_s: f32,
+    pub ime_preedit: &'a str,
+}
+
+/// Mutable interaction context delivered to `WidgetPaintProvider` event hooks (`M8.1`).
+pub struct WidgetEventCtx<'a> {
+    pub author_id: &'a str,
+    pub kind: &'a str,
+    pub rect: Rect,
+    pub props: &'a IndexMap<String, TypedValue>,
+    pub state: &'a mut IndexMap<String, TypedValue>,
+    pub hovered: bool,
+    pub pressed: bool,
+    pub focused: bool,
+    pub disabled: bool,
+    pub bind_path: Option<&'a str>,
+    pub action: Option<&'a ActionRef>,
+    pub clipboard_text: &'a str,
+    pub emitted_actions: Vec<ActionRef>,
+    pub write_proposals: Vec<(String, TypedValue)>,
+    pub request_capture: Option<bool>,
+    pub clipboard_write: Option<String>,
+    pub request_file_dialog: Option<FileDialogRequest>,
+    pub dirty_layout: bool,
+    pub dirty_paint: bool,
+}
+
+impl<'a> WidgetEventCtx<'a> {
+    /// Propose a typed write to this widget's bound host path (`<->`), if bound.
+    pub fn propose_bind_write(&mut self, value: TypedValue) {
+        if let Some(path) = self.bind_path {
+            self.write_proposals.push((path.to_string(), value));
+        }
+    }
+
+    /// Emit the node's authored `->` action, if present.
+    pub fn emit_node_action(&mut self) {
+        if let Some(act) = self.action {
+            self.emitted_actions.push(act.clone());
+        }
+    }
+}
+
+/// Extension hook allowing standard AND custom widgets registered in `Catalog` (e.g. `Button`,
+/// `Slider`, `Input`, `TableView`, `CurveEditor`, `NodeCanvas`) to paint pure `DisplayCmd`s,
+/// declare custom hit shapes, report intrinsic sizing/accessibility/cursor metadata, and handle
+/// pointer/wheel/keyboard/text events through the unified pipeline without adding widget-name
+/// switches to `axiom-ui-core` or `axiom-ui-render` (`GRAM-03`, `INT-02`, `M8.1`).
 pub trait WidgetPaintProvider: Send + Sync {
     fn hit_shape(&self, rect: Rect, _props: &IndexMap<String, TypedValue>) -> Shape {
         Shape::Rect {
@@ -49,6 +126,16 @@ pub trait WidgetPaintProvider: Send + Sync {
         }
     }
 
+    /// Optional state-aware hit shape (e.g. expanded dropdowns/menus). Defaults to `hit_shape`.
+    fn hit_shape_with_state(
+        &self,
+        rect: Rect,
+        props: &IndexMap<String, TypedValue>,
+        _state: &IndexMap<String, TypedValue>,
+    ) -> Shape {
+        self.hit_shape(rect, props)
+    }
+
     fn emit_display_cmds(
         &self,
         rect: Rect,
@@ -56,6 +143,92 @@ pub trait WidgetPaintProvider: Send + Sync {
         state: &IndexMap<String, TypedValue>,
         out: &mut Vec<DisplayCmd>,
     );
+
+    /// Context-aware paint hook giving access to hover/press/focus/disabled/theme/IME state.
+    /// Defaults to forwarding to `emit_display_cmds` for full backwards compatibility.
+    fn emit_display_cmds_ctx(&self, ctx: &WidgetPaintCtx<'_>, out: &mut Vec<DisplayCmd>) {
+        self.emit_display_cmds(ctx.rect, ctx.props, ctx.state, out);
+    }
+
+    /// Optional top-layer overlay paint hook (e.g. open dropdowns, menus, tooltips) appended
+    /// after the entire tree so overlays always render above later siblings (`M8.2`).
+    fn emit_overlay_cmds_ctx(&self, _ctx: &WidgetPaintCtx<'_>, _out: &mut Vec<DisplayCmd>) {}
+
+    /// Optional top-layer overlay hit shape corresponding to `emit_overlay_cmds_ctx` (`M8.2`).
+    fn overlay_hit_shape(
+        &self,
+        _rect: Rect,
+        _props: &IndexMap<String, TypedValue>,
+        _state: &IndexMap<String, TypedValue>,
+    ) -> Option<Shape> {
+        None
+    }
+
+    /// Optional intrinsic/preferred logical size `(w, h)` used when `w`/`h` are `auto`.
+    fn preferred_size(
+        &self,
+        _props: &IndexMap<String, TypedValue>,
+        _state: &IndexMap<String, TypedValue>,
+    ) -> Option<(f32, f32)> {
+        None
+    }
+
+    /// Whether this widget participates in keyboard focus & `Tab` traversal.
+    fn is_focusable(&self) -> bool {
+        false
+    }
+
+    /// Semantic accessibility role (e.g. `"button"`, `"slider"`, `"text_input"`, `"check_box"`).
+    fn accessible_role(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Cursor icon name when hovered (`"default"`, `"pointer"`, `"text"`, `"ew-resize"`, `"ns-resize"`, `"grab"`, `"grabbing"`).
+    fn cursor_icon(
+        &self,
+        _props: &IndexMap<String, TypedValue>,
+        _state: &IndexMap<String, TypedValue>,
+    ) -> Option<&'static str> {
+        None
+    }
+
+    /// Optional logical caret/input rect for OS IME candidate window positioning when focused.
+    fn ime_cursor_area(
+        &self,
+        _rect: Rect,
+        _props: &IndexMap<String, TypedValue>,
+        _state: &IndexMap<String, TypedValue>,
+    ) -> Option<Rect> {
+        None
+    }
+
+    /// Interactive pointer hook (`"pointerdown"`, `"pointermove"`, `"pointerup"`, `"pointercancel"`).
+    /// Return `true` if handled.
+    fn on_pointer_event(
+        &self,
+        _ctx: &mut WidgetEventCtx<'_>,
+        _kind: &str,
+        _button: PointerButton,
+        _x: f32,
+        _y: f32,
+    ) -> bool {
+        false
+    }
+
+    /// Mouse wheel / trackpad scroll hook (`dx`, `dy` in logical pixels). Return `true` if consumed.
+    fn on_wheel(&self, _ctx: &mut WidgetEventCtx<'_>, _dx: f32, _dy: f32) -> bool {
+        false
+    }
+
+    /// Keyboard input hook delivered to the focused widget (or bubbling ancestor). Return `true` if consumed.
+    fn on_key(&self, _ctx: &mut WidgetEventCtx<'_>, _key: &UiKeyEvent) -> bool {
+        false
+    }
+
+    /// Text / IME commit hook delivered to the focused widget. Return `true` if consumed.
+    fn on_text_input(&self, _ctx: &mut WidgetEventCtx<'_>, _text: &str) -> bool {
+        false
+    }
 }
 
 #[derive(Default, Clone)]
@@ -75,9 +248,30 @@ impl WidgetPaintRegistry {
     pub fn get(&self, kind: &str) -> Option<&Arc<dyn WidgetPaintProvider>> {
         self.providers.get(kind)
     }
+
+    pub fn contains(&self, kind: &str) -> bool {
+        self.providers.contains_key(kind)
+    }
+
+    pub fn len(&self) -> usize {
+        self.providers.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.providers.is_empty()
+    }
 }
 
-/// Result returned from a single coordinate-only pointer interaction through `UnifiedUiEngine`.
+/// Incremental pipeline performance counters exposed directly on `UnifiedUiEngine` (`M8.1`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UnifiedFrameCounters {
+    pub total_frames: u64,
+    pub cache_hit_frames: u64,
+    pub layout_passes: u64,
+    pub paint_passes: u64,
+}
+
+/// Result returned from a single pointer, wheel, keyboard, or text interaction through `UnifiedUiEngine`.
 #[derive(Debug, Clone, Default)]
 pub struct FrameInputOutcome {
     pub hit_author_id: Option<String>,
@@ -85,9 +279,13 @@ pub struct FrameInputOutcome {
     pub emitted_actions: Vec<ActionRef>,
     pub write_proposals: Vec<HostWriteCommand>,
     pub dispatch_trace: Vec<(EventPhase, InstanceId)>,
+    pub gestures: Vec<GestureAction>,
+    pub consumed: bool,
+    pub clipboard_write: Option<String>,
+    pub file_dialog_requests: Vec<FileDialogRequest>,
 }
 
-/// One unified retained UI runtime driven strictly by canonical `CompiledTemplate`s (`P1.1`).
+/// One unified retained UI runtime driven strictly by canonical `CompiledTemplate`s (`P1.1`, `M8.1`).
 pub struct UnifiedUiEngine {
     pub catalog: Catalog,
     pub layout_registry: LayoutRegistry,
@@ -96,6 +294,8 @@ pub struct UnifiedUiEngine {
     pub instances: InstanceTree,
     pub reactive: ReactiveGraph,
     pub animations: AnimationEngine,
+    pub gestures: GestureArbiter,
+    pub skins: IndexMap<String, SkinDef>,
     pub permissions: CommandPermissions,
     pub instance_overrides: IndexMap<String, IndexMap<String, PropValue>>,
     pub hovered: IndexSet<InstanceId>,
@@ -104,7 +304,23 @@ pub struct UnifiedUiEngine {
     pub layout: LayoutOutput,
     pub hit_tree: Vec<HitNode>,
     pub last_lifecycle: Vec<LifecycleEvent>,
+    pub counters: UnifiedFrameCounters,
+    pub elapsed_time_s: f32,
+    pub clipboard_text: String,
+    pub pending_clipboard_write: Option<String>,
+    pub pending_file_dialogs: Vec<FileDialogRequest>,
+    pub ime_preedit: String,
+    pub ime_preedit_cursor: Option<(usize, usize)>,
     id_to_node_index: IndexMap<InstanceId, Vec<usize>>,
+    focus_order: Vec<InstanceId>,
+    dirty_layout: bool,
+    dirty_paint: bool,
+    has_time_materials: bool,
+    last_viewport: Option<Rect>,
+    last_color_profile: Option<ColorProfile>,
+    last_bindings: IndexMap<String, TypedValue>,
+    last_overrides: IndexMap<String, IndexMap<String, PropValue>>,
+    cached_display_list: Option<DisplayList>,
 }
 
 impl UnifiedUiEngine {
@@ -114,6 +330,7 @@ impl UnifiedUiEngine {
         layout_registry: LayoutRegistry,
         widget_registry: WidgetPaintRegistry,
     ) -> Result<Self, UiError> {
+        let skins = template.skins.clone();
         let mut eng = Self {
             catalog,
             layout_registry,
@@ -122,6 +339,8 @@ impl UnifiedUiEngine {
             instances: InstanceTree::new(),
             reactive: ReactiveGraph::new(),
             animations: AnimationEngine::new(),
+            gestures: GestureArbiter::default(),
+            skins,
             permissions: CommandPermissions::default(),
             instance_overrides: IndexMap::new(),
             hovered: IndexSet::new(),
@@ -130,10 +349,53 @@ impl UnifiedUiEngine {
             layout: LayoutOutput::default(),
             hit_tree: Vec::new(),
             last_lifecycle: Vec::new(),
+            counters: UnifiedFrameCounters::default(),
+            elapsed_time_s: 0.0,
+            clipboard_text: String::new(),
+            pending_clipboard_write: None,
+            pending_file_dialogs: Vec::new(),
+            ime_preedit: String::new(),
+            ime_preedit_cursor: None,
             id_to_node_index: IndexMap::new(),
+            focus_order: Vec::new(),
+            dirty_layout: true,
+            dirty_paint: true,
+            has_time_materials: false,
+            last_viewport: None,
+            last_color_profile: None,
+            last_bindings: IndexMap::new(),
+            last_overrides: IndexMap::new(),
+            cached_display_list: None,
         };
         eng.sync_template_reconcile()?;
         Ok(eng)
+    }
+
+    /// Register or override a declarative `SkinDef` by name (`SKIN-01`, `M8.1`).
+    pub fn register_skin(&mut self, skin: SkinDef) {
+        self.skins.insert(skin.name.clone(), skin);
+        self.dirty_paint = true;
+    }
+
+    /// Mark paint dirty (skips layout if layout-affecting props stay unchanged).
+    pub fn mark_dirty_paint(&mut self) {
+        self.dirty_paint = true;
+    }
+
+    /// Mark layout and paint dirty.
+    pub fn mark_dirty_layout(&mut self) {
+        self.dirty_layout = true;
+        self.dirty_paint = true;
+    }
+
+    /// Returns `true` when the engine needs another frame rendered (dirty state, active animations,
+    /// or animated WGSL materials), allowing desktop hosts to sleep in `ControlFlow::Wait` when idle!
+    pub fn needs_redraw(&self) -> bool {
+        self.dirty_layout
+            || self.dirty_paint
+            || self.animations.active_count() > 0
+            || self.has_time_materials
+            || self.cached_display_list.is_none()
     }
 
     /// Replace the compiled template (e.g. after transactional patch or hot reload) and reconcile
@@ -142,20 +404,27 @@ impl UnifiedUiEngine {
         &mut self,
         next: CompiledTemplate,
     ) -> Result<Vec<LifecycleEvent>, UiError> {
+        for (name, skin) in &next.skins {
+            self.skins.insert(name.clone(), skin.clone());
+        }
         self.template = next;
+        self.dirty_layout = true;
+        self.dirty_paint = true;
         self.sync_template_reconcile()
     }
 
     fn sync_template_reconcile(&mut self) -> Result<Vec<LifecycleEvent>, UiError> {
         let mut id_map = IndexMap::new();
+        let mut focus_order = Vec::new();
         let spec = build_instance_spec(
             &self.template.document_id,
             &self.template.root,
             &mut Vec::new(),
             &mut id_map,
+            &mut focus_order,
+            &self.widget_registry,
         );
         let events = self.instances.reconcile(&spec)?;
-        // Clean up animations & hover/pressed for unmounted nodes
         for ev in &events {
             if let LifecycleEvent::Unmount { id } = ev {
                 self.animations.on_unmount(&id.author_id);
@@ -164,12 +433,23 @@ impl UnifiedUiEngine {
             }
         }
         self.id_to_node_index = id_map;
+        self.focus_order = focus_order;
         self.last_lifecycle = events.clone();
+        self.dirty_layout = true;
+        self.dirty_paint = true;
         Ok(events)
     }
 
-    /// Resolve reactive bindings, animation overlays, property cascade, layout, hit tree, and
-    /// backend-neutral `DisplayList` in one deterministic frame pass (`P1.1`).
+    /// Look up the `InstanceId` for a given author ID (e.g. `"save_btn"`).
+    pub fn instance_id_by_author(&self, author_id: &str) -> Option<InstanceId> {
+        self.id_to_node_index
+            .keys()
+            .find(|id| id.author_id == author_id)
+            .cloned()
+    }
+
+    /// Advance animations, evaluate reactive bindings, resolve cascade with incremental dirty tracking,
+    /// skip layout when only paint/composite changed, and return a validated `DisplayList` (`P1.1`, `M8.1`).
     pub fn resolve_frame(
         &mut self,
         viewport: Rect,
@@ -178,37 +458,96 @@ impl UnifiedUiEngine {
         color_profile: ColorProfile,
         measurer: &dyn TextMeasurer,
     ) -> Result<DisplayList, UiError> {
-        self.animations.step(ui_unscaled_dt_ms, game_sim_dt_ms);
-        let binding_vals = self.reactive.evaluate_all()?;
+        self.counters.total_frames += 1;
 
-        self.resolved_props.clear();
+        let anim_was_active = self.animations.active_count() > 0;
+        if anim_was_active {
+            self.animations.step(ui_unscaled_dt_ms, game_sim_dt_ms);
+        }
+        if ui_unscaled_dt_ms.is_finite() && ui_unscaled_dt_ms > 0.0 {
+            self.elapsed_time_s += (ui_unscaled_dt_ms / 1000.0) as f32;
+        }
+        let anim_now_active = self.animations.active_count() > 0;
+        let anim_changed = anim_was_active || anim_now_active;
+
+        let binding_vals = self.reactive.evaluate_all()?;
+        let bindings_changed = binding_vals != self.last_bindings;
+        let vp_changed =
+            self.last_viewport != Some(viewport) || self.last_color_profile != Some(color_profile);
+        let overrides_changed = self.instance_overrides != self.last_overrides;
+
+        // Idle fast-path: ZERO resolve, ZERO layout, ZERO paint!
+        if !self.dirty_layout
+            && !self.dirty_paint
+            && !vp_changed
+            && !bindings_changed
+            && !anim_changed
+            && !overrides_changed
+            && !self.has_time_materials
+        {
+            if let Some(ref cached) = self.cached_display_list {
+                self.counters.cache_hit_frames += 1;
+                return Ok(cached.clone());
+            }
+        }
+
+        let prev_resolved = std::mem::take(&mut self.resolved_props);
         let mut budget = ExecutionBudget::default();
+        let root_clone = self.template.root.clone();
         self.resolve_node_recursive(
-            &self.template.root.clone(),
+            &root_clone,
             &mut Vec::new(),
             &binding_vals,
+            &prev_resolved,
             &mut budget,
         )?;
 
-        let layout_root = self.build_layout_node(&self.template.root, &mut Vec::new());
-        self.layout = compute_layout(&layout_root, viewport, &self.layout_registry, measurer)?;
+        // Determine if layout can be skipped (paint-only fast path)!
+        let layout_props_changed = self.dirty_layout
+            || vp_changed
+            || prev_resolved.len() != self.resolved_props.len()
+            || layout_relevant_props_changed(&prev_resolved, &self.resolved_props);
 
-        // Build paint-ordered HitNode tree & DisplayList from the SAME resolved properties & layout!
+        if layout_props_changed {
+            let layout_root = self.build_layout_node(&self.template.root, &mut Vec::new());
+            self.layout = compute_layout(&layout_root, viewport, &self.layout_registry, measurer)?;
+            self.counters.layout_passes += 1;
+        }
+
+        // Build paint-ordered hierarchical HitNode tree & DisplayList from the SAME resolved properties & layout!
         let mut dl = DisplayList::new(viewport.w, viewport.h, color_profile);
         let mut hit_nodes = Vec::new();
+        let mut overlay_cmds = Vec::new();
+        let mut overlay_hits = Vec::new();
+        let mut uses_time_materials = false;
         self.emit_node_paint_and_hit(
             &self.template.root,
             &mut Vec::new(),
+            color_profile,
             &mut dl.commands,
             &mut hit_nodes,
+            &mut overlay_cmds,
+            &mut overlay_hits,
+            &mut uses_time_materials,
         );
+        dl.commands.extend(overlay_cmds);
+        hit_nodes.extend(overlay_hits);
         self.hit_tree = hit_nodes;
+        self.has_time_materials = uses_time_materials;
         dl.validate()?;
+
+        self.counters.paint_passes += 1;
+        self.dirty_layout = false;
+        self.dirty_paint = false;
+        self.last_viewport = Some(viewport);
+        self.last_color_profile = Some(color_profile);
+        self.last_bindings = binding_vals;
+        self.last_overrides = self.instance_overrides.clone();
+        self.cached_display_list = Some(dl.clone());
         Ok(dl)
     }
 
-    /// Coordinate-only pointer event entry point (`P1.1`):
-    /// NEVER trusts a caller-provided hit target ID; uses active surface capture or `hit_test(x, y)`.
+    /// Backwards-compatible coordinate-only pointer event entry point (left button, `now_ms = 0`).
     pub fn pointer_event(
         &mut self,
         surface_id: u64,
@@ -217,30 +556,57 @@ impl UnifiedUiEngine {
         x: f32,
         y: f32,
     ) -> Result<FrameInputOutcome, UiError> {
+        self.pointer_event_ex(surface_id, pointer_id, kind, PointerButton::Left, x, y, 0)
+    }
+
+    /// Full coordinate-only pointer event entry point with button ID, gesture arbitration,
+    /// interactive `WidgetPaintProvider` hooks, and atomic authored `BehaviorCmd` execution (`P1.1`, `M8.1`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn pointer_event_ex(
+        &mut self,
+        surface_id: u64,
+        pointer_id: u32,
+        kind: &str,
+        button: PointerButton,
+        x: f32,
+        y: f32,
+        now_ms: u64,
+    ) -> Result<FrameInputOutcome, UiError> {
         let mut outcome = FrameInputOutcome::default();
 
         // 1. Determine target via surface capture or coordinate-only hit_test!
-        let hit_id = if let Some(owner) = self.instances.capture_owner(surface_id, pointer_id) {
+        let hit_at_point = self.hit_instance_at(x, y);
+        let target_opt = if let Some(owner) = self.instances.capture_owner(surface_id, pointer_id) {
             Some(owner.clone())
         } else {
-            let mut root_hit = HitNode::new("__hit_root");
-            root_hit.children = self.hit_tree.clone();
-            hit_test(&root_hit, [x, y]).map(|aid| {
-                self.id_to_node_index
-                    .keys()
-                    .find(|id| id.author_id == aid)
-                    .cloned()
-                    .unwrap_or_else(|| InstanceId::simple(aid))
-            })
+            hit_at_point.clone()
         };
 
-        let Some(target) = hit_id else {
+        let Some(target) = target_opt else {
             if kind == "pointermove" {
-                self.hovered.clear();
+                if !self.hovered.is_empty() {
+                    self.hovered.clear();
+                    self.dirty_paint = true;
+                }
+            } else if kind == "pointerdown" {
+                if self.instances.focus.is_some() {
+                    let _ = self.instances.set_focus(None);
+                    self.dirty_paint = true;
+                }
             } else if kind == "pointerup" || kind == "pointercancel" {
-                self.pressed.clear();
+                if !self.pressed.is_empty() {
+                    self.pressed.clear();
+                    self.dirty_paint = true;
+                }
                 self.instances
                     .release_capture_on_surface(surface_id, pointer_id);
+                if kind == "pointercancel" {
+                    self.gestures.cancel_pointer(pointer_id);
+                } else {
+                    outcome
+                        .gestures
+                        .extend(self.gestures.pointer_up(pointer_id, None, x, y, now_ms));
+                }
             }
             return Ok(outcome);
         };
@@ -248,23 +614,57 @@ impl UnifiedUiEngine {
         outcome.hit_author_id = Some(target.author_id.clone());
         outcome.effective_target = Some(target.clone());
 
-        // Update interaction states
+        // Update interaction states & gesture arbiter
         match kind {
             "pointermove" => {
-                self.hovered.clear();
-                self.hovered.insert(target.clone());
+                let prev_same = self.hovered.len() == 1 && self.hovered.contains(&target);
+                if !prev_same {
+                    self.hovered.clear();
+                    self.hovered.insert(target.clone());
+                    self.dirty_paint = true;
+                }
+                outcome
+                    .gestures
+                    .extend(self.gestures.pointer_move(pointer_id, x, y));
             }
             "pointerdown" => {
                 self.pressed.insert(target.clone());
                 let _ = self.instances.set_focus(Some(target.clone()));
+                self.dirty_paint = true;
+                if button == PointerButton::Left {
+                    self.gestures.pointer_down(
+                        pointer_id,
+                        target.clone(),
+                        x,
+                        y,
+                        now_ms,
+                        true,
+                        false,
+                        true,
+                    );
+                }
             }
             "pointerup" => {
-                self.pressed.shift_remove(&target);
+                if self.pressed.shift_remove(&target) {
+                    self.dirty_paint = true;
+                }
+                if button == PointerButton::Left {
+                    outcome.gestures.extend(self.gestures.pointer_up(
+                        pointer_id,
+                        hit_at_point.as_ref(),
+                        x,
+                        y,
+                        now_ms,
+                    ));
+                }
             }
             "pointercancel" => {
-                self.pressed.shift_remove(&target);
+                if self.pressed.shift_remove(&target) {
+                    self.dirty_paint = true;
+                }
                 self.instances
                     .release_capture_on_surface(surface_id, pointer_id);
+                self.gestures.cancel_pointer(pointer_id);
             }
             _ => {}
         }
@@ -288,7 +688,7 @@ impl UnifiedUiEngine {
         )?;
         outcome.dispatch_trace = res.trace;
 
-        // 3. Execute authored handlers & node actions via unified bounded BehaviorCmd interpreter
+        // 3. Execute registered `WidgetPaintProvider` interactive hooks + authored handlers atomically
         let mut budget = ExecutionBudget::default();
         let handler_key = match kind {
             "pointerdown" => "press",
@@ -306,11 +706,10 @@ impl UnifiedUiEngine {
             event_map.insert("h".into(), ExprVal::Num(r.h as f64));
         }
 
-        // Snapshot instances + reactive proposals before running ALL handlers in this event
-        // so any rejection in a later handler rolls back earlier handler effects atomically (`P1.7`).
         let snapshot_instances = self.instances.clone();
         let mut staged_actions = Vec::new();
         let mut staged_writes: Vec<(String, TypedValue)> = Vec::new();
+        let mut widget_handled = false;
 
         for inst_id in visited_targets {
             let Some(path) = self.id_to_node_index.get(&inst_id).cloned() else {
@@ -319,12 +718,77 @@ impl UnifiedUiEngine {
             let Some(ir_node) = node_at_path(&self.template.root, &path).cloned() else {
                 continue;
             };
-            if kind == "pointerup" {
+            let disabled = is_node_disabled(&ir_node, self.resolved_props.get(&inst_id));
+
+            // 3a. Registered widget interactive provider hook
+            if !disabled {
+                if let Some(provider) = self.widget_registry.get(&ir_node.kind).cloned() {
+                    let rect = self
+                        .layout
+                        .rects
+                        .get(&inst_id.author_id)
+                        .copied()
+                        .unwrap_or_default();
+                    let props = self
+                        .resolved_props
+                        .get(&inst_id)
+                        .cloned()
+                        .unwrap_or_default();
+                    let hovered = self.hovered.contains(&inst_id);
+                    let pressed = self.pressed.contains(&inst_id);
+                    let focused = self.instances.focus.as_ref() == Some(&inst_id);
+                    let clip_copy = self.clipboard_text.clone();
+                    let mut state_buf = self.instances.state(&inst_id).cloned().unwrap_or_default();
+                    let mut wctx = WidgetEventCtx {
+                        author_id: &inst_id.author_id,
+                        kind: &ir_node.kind,
+                        rect,
+                        props: &props,
+                        state: &mut state_buf,
+                        hovered,
+                        pressed,
+                        focused,
+                        disabled,
+                        bind_path: ir_node.bind.as_deref(),
+                        action: ir_node.action.as_ref(),
+                        clipboard_text: &clip_copy,
+                        emitted_actions: Vec::new(),
+                        write_proposals: Vec::new(),
+                        request_capture: None,
+                        clipboard_write: None,
+                        request_file_dialog: None,
+                        dirty_layout: false,
+                        dirty_paint: false,
+                    };
+                    let handled = provider.on_pointer_event(&mut wctx, kind, button, x, y);
+                    self.apply_widget_event_side_effects(
+                        surface_id,
+                        pointer_id,
+                        &inst_id,
+                        wctx,
+                        &mut staged_actions,
+                        &mut staged_writes,
+                        &mut outcome,
+                    );
+                    if let Some(live) = self.instances.nodes.get_mut(&inst_id) {
+                        live.state = state_buf;
+                    }
+                    if handled {
+                        widget_handled = true;
+                        outcome.consumed = true;
+                    }
+                }
+            }
+
+            // 3b. Default node `-> action` on left pointerup if not already emitted by provider
+            if !disabled && kind == "pointerup" && button == PointerButton::Left && !widget_handled
+            {
                 if let Some(act) = &ir_node.action {
                     staged_actions.push(act.clone());
                 }
             }
 
+            // 3c. Authored `on ...` handlers and attached `BehaviorDef` commands
             let mut cmds = Vec::new();
             for (evt_list, cvec) in &ir_node.handlers {
                 if evt_list
@@ -349,7 +813,7 @@ impl UnifiedUiEngine {
                 }
             }
 
-            if !cmds.is_empty() {
+            if !disabled && !cmds.is_empty() {
                 let mut expr_state = self
                     .instances
                     .state(&inst_id)
@@ -375,6 +839,8 @@ impl UnifiedUiEngine {
                     }
                 };
                 staged_actions.extend(beh_out.emitted_actions);
+                self.dirty_paint = true;
+                outcome.consumed = true;
 
                 if let Some(live) = self.instances.nodes.get_mut(&inst_id) {
                     for (k, ev) in &expr_state {
@@ -402,7 +868,6 @@ impl UnifiedUiEngine {
             }
         }
 
-        // All handlers succeeded -> publish actions & validated host write proposals atomically
         outcome.emitted_actions.extend(staged_actions);
         for (path, tv) in staged_writes {
             let _ = self.reactive.request_write(&path, tv);
@@ -417,11 +882,609 @@ impl UnifiedUiEngine {
         Ok(outcome)
     }
 
+    /// Advance injected gesture clock (e.g. for `LongPress` recognition, `EVENT-03`).
+    pub fn tick_gestures(&mut self, now_ms: u64) -> Vec<GestureAction> {
+        self.gestures.tick(now_ms)
+    }
+
+    /// Mouse wheel / trackpad scroll dispatch at logical coordinate `(x, y)` (`M8.1`).
+    pub fn wheel_event(
+        &mut self,
+        surface_id: u64,
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+    ) -> Result<FrameInputOutcome, UiError> {
+        let mut outcome = FrameInputOutcome::default();
+        let target = self
+            .hit_instance_at(x, y)
+            .or_else(|| self.deepest_container_at(x, y));
+        let Some(target) = target else {
+            return Ok(outcome);
+        };
+        outcome.hit_author_id = Some(target.author_id.clone());
+        outcome.effective_target = Some(target.clone());
+
+        let mut chain = Vec::new();
+        let mut cur = Some(target);
+        while let Some(id) = cur {
+            chain.push(id.clone());
+            cur = self.instances.nodes.get(&id).and_then(|n| n.parent.clone());
+        }
+
+        let mut staged_actions = Vec::new();
+        let mut staged_writes = Vec::new();
+
+        for inst_id in chain {
+            let Some(path) = self.id_to_node_index.get(&inst_id).cloned() else {
+                continue;
+            };
+            let Some(ir_node) = node_at_path(&self.template.root, &path).cloned() else {
+                continue;
+            };
+            let props = self
+                .resolved_props
+                .get(&inst_id)
+                .cloned()
+                .unwrap_or_default();
+            if is_node_disabled(&ir_node, Some(&props)) {
+                continue;
+            }
+            if let Some(provider) = self.widget_registry.get(&ir_node.kind).cloned() {
+                let rect = self
+                    .layout
+                    .rects
+                    .get(&inst_id.author_id)
+                    .copied()
+                    .unwrap_or_default();
+                let clip_copy = self.clipboard_text.clone();
+                let mut state_buf = self.instances.state(&inst_id).cloned().unwrap_or_default();
+                let mut wctx = WidgetEventCtx {
+                    author_id: &inst_id.author_id,
+                    kind: &ir_node.kind,
+                    rect,
+                    props: &props,
+                    state: &mut state_buf,
+                    hovered: self.hovered.contains(&inst_id),
+                    pressed: self.pressed.contains(&inst_id),
+                    focused: self.instances.focus.as_ref() == Some(&inst_id),
+                    disabled: false,
+                    bind_path: ir_node.bind.as_deref(),
+                    action: ir_node.action.as_ref(),
+                    clipboard_text: &clip_copy,
+                    emitted_actions: Vec::new(),
+                    write_proposals: Vec::new(),
+                    request_capture: None,
+                    clipboard_write: None,
+                    request_file_dialog: None,
+                    dirty_layout: false,
+                    dirty_paint: false,
+                };
+                let handled = provider.on_wheel(&mut wctx, dx, dy);
+                self.apply_widget_event_side_effects(
+                    surface_id,
+                    0,
+                    &inst_id,
+                    wctx,
+                    &mut staged_actions,
+                    &mut staged_writes,
+                    &mut outcome,
+                );
+                if let Some(live) = self.instances.nodes.get_mut(&inst_id) {
+                    live.state = state_buf;
+                }
+                if handled {
+                    outcome.consumed = true;
+                    break;
+                }
+            }
+            // Generic clipped container wheel scroll fallback (when `clip=true` on a container)
+            let is_clipped = matches!(props.get("clip"), Some(TypedValue::Bool(true)));
+            if is_clipped {
+                if let Some(live) = self.instances.nodes.get_mut(&inst_id) {
+                    let cur_y = live
+                        .state
+                        .get("scroll_y")
+                        .and_then(TypedValue::as_f64)
+                        .unwrap_or(0.0);
+                    let cur_x = live
+                        .state
+                        .get("scroll_x")
+                        .and_then(TypedValue::as_f64)
+                        .unwrap_or(0.0);
+                    live.state.insert(
+                        "scroll_y".into(),
+                        TypedValue::Float((cur_y - dy as f64).max(0.0)),
+                    );
+                    live.state.insert(
+                        "scroll_x".into(),
+                        TypedValue::Float((cur_x - dx as f64).max(0.0)),
+                    );
+                    self.dirty_paint = true;
+                    outcome.consumed = true;
+                    break;
+                }
+            }
+        }
+
+        outcome.emitted_actions.extend(staged_actions);
+        for (path, tv) in staged_writes {
+            let _ = self.reactive.request_write(&path, tv);
+        }
+        outcome.write_proposals = self.reactive.commit_writes();
+        Ok(outcome)
+    }
+
+    /// Keyboard event routing to focused widget + `Tab` / `Shift+Tab` focus traversal + fallback actions (`M8.1`).
+    pub fn key_event(&mut self, key: &UiKeyEvent) -> Result<FrameInputOutcome, UiError> {
+        let mut outcome = FrameInputOutcome::default();
+        if !key.pressed {
+            return Ok(outcome);
+        }
+
+        let mut staged_actions = Vec::new();
+        let mut staged_writes = Vec::new();
+
+        if let Some(focused_id) = self.instances.focus.clone() {
+            outcome.effective_target = Some(focused_id.clone());
+            outcome.hit_author_id = Some(focused_id.author_id.clone());
+
+            let mut chain = Vec::new();
+            let mut cur = Some(focused_id.clone());
+            while let Some(id) = cur {
+                chain.push(id.clone());
+                cur = self.instances.nodes.get(&id).and_then(|n| n.parent.clone());
+            }
+
+            for inst_id in chain {
+                let Some(path) = self.id_to_node_index.get(&inst_id).cloned() else {
+                    continue;
+                };
+                let Some(ir_node) = node_at_path(&self.template.root, &path).cloned() else {
+                    continue;
+                };
+                let props = self
+                    .resolved_props
+                    .get(&inst_id)
+                    .cloned()
+                    .unwrap_or_default();
+                if is_node_disabled(&ir_node, Some(&props)) {
+                    continue;
+                }
+                if let Some(provider) = self.widget_registry.get(&ir_node.kind).cloned() {
+                    let rect = self
+                        .layout
+                        .rects
+                        .get(&inst_id.author_id)
+                        .copied()
+                        .unwrap_or_default();
+                    let clip_copy = self.clipboard_text.clone();
+                    let mut state_buf = self.instances.state(&inst_id).cloned().unwrap_or_default();
+                    let mut wctx = WidgetEventCtx {
+                        author_id: &inst_id.author_id,
+                        kind: &ir_node.kind,
+                        rect,
+                        props: &props,
+                        state: &mut state_buf,
+                        hovered: self.hovered.contains(&inst_id),
+                        pressed: self.pressed.contains(&inst_id),
+                        focused: self.instances.focus.as_ref() == Some(&inst_id),
+                        disabled: false,
+                        bind_path: ir_node.bind.as_deref(),
+                        action: ir_node.action.as_ref(),
+                        clipboard_text: &clip_copy,
+                        emitted_actions: Vec::new(),
+                        write_proposals: Vec::new(),
+                        request_capture: None,
+                        clipboard_write: None,
+                        request_file_dialog: None,
+                        dirty_layout: false,
+                        dirty_paint: false,
+                    };
+                    let handled = provider.on_key(&mut wctx, key);
+                    self.apply_widget_event_side_effects(
+                        1,
+                        0,
+                        &inst_id,
+                        wctx,
+                        &mut staged_actions,
+                        &mut staged_writes,
+                        &mut outcome,
+                    );
+                    if let Some(live) = self.instances.nodes.get_mut(&inst_id) {
+                        live.state = state_buf;
+                    }
+                    if handled {
+                        outcome.consumed = true;
+                        break;
+                    }
+                }
+                // Fallback keyboard activation on focused actionable node
+                if inst_id == focused_id && (key.key == "Enter" || key.key == "Space") {
+                    if let Some(act) = &ir_node.action {
+                        staged_actions.push(act.clone());
+                        outcome.consumed = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Focus traversal on unconsumed Tab / Shift+Tab
+        if !outcome.consumed && key.key == "Tab" {
+            self.cycle_focus(key.modifiers.shift);
+            outcome.consumed = true;
+            outcome.effective_target = self.instances.focus.clone();
+            outcome.hit_author_id = self.instances.focus.as_ref().map(|i| i.author_id.clone());
+        }
+
+        outcome.emitted_actions.extend(staged_actions);
+        for (path, tv) in staged_writes {
+            let _ = self.reactive.request_write(&path, tv);
+        }
+        outcome.write_proposals = self.reactive.commit_writes();
+        Ok(outcome)
+    }
+
+    /// Deliver committed printable text or IME text to the currently focused widget (`M8.1`).
+    pub fn text_input_event(&mut self, text: &str) -> Result<FrameInputOutcome, UiError> {
+        let mut outcome = FrameInputOutcome::default();
+        if text.is_empty() {
+            return Ok(outcome);
+        }
+        let Some(focused_id) = self.instances.focus.clone() else {
+            return Ok(outcome);
+        };
+        outcome.effective_target = Some(focused_id.clone());
+        outcome.hit_author_id = Some(focused_id.author_id.clone());
+
+        let Some(path) = self.id_to_node_index.get(&focused_id).cloned() else {
+            return Ok(outcome);
+        };
+        let Some(ir_node) = node_at_path(&self.template.root, &path).cloned() else {
+            return Ok(outcome);
+        };
+        let props = self
+            .resolved_props
+            .get(&focused_id)
+            .cloned()
+            .unwrap_or_default();
+        if is_node_disabled(&ir_node, Some(&props)) {
+            return Ok(outcome);
+        }
+
+        let mut staged_actions = Vec::new();
+        let mut staged_writes = Vec::new();
+
+        if let Some(provider) = self.widget_registry.get(&ir_node.kind).cloned() {
+            let rect = self
+                .layout
+                .rects
+                .get(&focused_id.author_id)
+                .copied()
+                .unwrap_or_default();
+            let clip_copy = self.clipboard_text.clone();
+            let mut state_buf = self
+                .instances
+                .state(&focused_id)
+                .cloned()
+                .unwrap_or_default();
+            let mut wctx = WidgetEventCtx {
+                author_id: &focused_id.author_id,
+                kind: &ir_node.kind,
+                rect,
+                props: &props,
+                state: &mut state_buf,
+                hovered: self.hovered.contains(&focused_id),
+                pressed: self.pressed.contains(&focused_id),
+                focused: true,
+                disabled: false,
+                bind_path: ir_node.bind.as_deref(),
+                action: ir_node.action.as_ref(),
+                clipboard_text: &clip_copy,
+                emitted_actions: Vec::new(),
+                write_proposals: Vec::new(),
+                request_capture: None,
+                clipboard_write: None,
+                request_file_dialog: None,
+                dirty_layout: false,
+                dirty_paint: false,
+            };
+            let handled = provider.on_text_input(&mut wctx, text);
+            self.apply_widget_event_side_effects(
+                1,
+                0,
+                &focused_id,
+                wctx,
+                &mut staged_actions,
+                &mut staged_writes,
+                &mut outcome,
+            );
+            if let Some(live) = self.instances.nodes.get_mut(&focused_id) {
+                live.state = state_buf;
+            }
+            outcome.consumed = handled;
+        }
+
+        outcome.emitted_actions.extend(staged_actions);
+        for (path, tv) in staged_writes {
+            let _ = self.reactive.request_write(&path, tv);
+        }
+        outcome.write_proposals = self.reactive.commit_writes();
+        Ok(outcome)
+    }
+
+    /// Update live IME preedit composition state (`DESK-02`, `M8.1`).
+    pub fn ime_preedit_event(&mut self, preedit: &str, cursor: Option<(usize, usize)>) {
+        if self.ime_preedit != preedit || self.ime_preedit_cursor != cursor {
+            self.ime_preedit = preedit.to_string();
+            self.ime_preedit_cursor = cursor;
+            self.dirty_paint = true;
+        }
+    }
+
+    /// Return the logical caret/input rect of the currently focused widget for OS IME positioning.
+    pub fn ime_cursor_area(&self) -> Option<Rect> {
+        let focused = self.instances.focus.as_ref()?;
+        let rect = *self.layout.rects.get(&focused.author_id)?;
+        if let Some(path) = self.id_to_node_index.get(focused) {
+            if let Some(ir_node) = node_at_path(&self.template.root, path) {
+                if let Some(provider) = self.widget_registry.get(&ir_node.kind) {
+                    let empty = IndexMap::new();
+                    let props = self.resolved_props.get(focused).unwrap_or(&empty);
+                    let state = self.instances.state(focused).unwrap_or(&empty);
+                    if let Some(area) = provider.ime_cursor_area(rect, props, state) {
+                        return Some(area);
+                    }
+                }
+            }
+        }
+        Some(rect)
+    }
+
+    /// Determine the OS cursor icon name at logical coordinate `(x, y)` (`M8.1`).
+    pub fn cursor_at(&self, x: f32, y: f32) -> &'static str {
+        let Some(target) = self.hit_instance_at(x, y) else {
+            return "default";
+        };
+        let empty = IndexMap::new();
+        let props = self.resolved_props.get(&target).unwrap_or(&empty);
+        if let Some(TypedValue::String(c) | TypedValue::Enum(c)) = props.get("cursor") {
+            return canonical_cursor_name(c);
+        }
+        if let Some(path) = self.id_to_node_index.get(&target) {
+            if let Some(ir_node) = node_at_path(&self.template.root, path) {
+                if let Some(provider) = self.widget_registry.get(&ir_node.kind) {
+                    let state = self.instances.state(&target).unwrap_or(&empty);
+                    if let Some(icon) = provider.cursor_icon(props, state) {
+                        return icon;
+                    }
+                }
+                if ir_node.action.is_some() {
+                    return "pointer";
+                }
+            }
+        }
+        "default"
+    }
+
+    /// Export a live semantic accessibility tree snapshot `(root_id, focus_id, nodes)` (`DESK-03`, `M8.1`).
+    pub fn accessibility_tree(&self) -> (u64, u64, Vec<CoreAccessibleNode>) {
+        let mut nodes = Vec::new();
+        let mut next_id = 1u64;
+        let mut focus_id = 1u64;
+        let root_id = self.collect_accessible_recursive(
+            &self.template.root,
+            &mut Vec::new(),
+            &mut next_id,
+            &mut focus_id,
+            &mut nodes,
+        );
+        (root_id.unwrap_or(1), focus_id, nodes)
+    }
+
+    fn collect_accessible_recursive(
+        &self,
+        node: &IrNode,
+        path: &mut Vec<usize>,
+        next_id: &mut u64,
+        focus_id: &mut u64,
+        out: &mut Vec<CoreAccessibleNode>,
+    ) -> Option<u64> {
+        let inst_id = instance_id_for(&self.template.document_id, node, path);
+        let empty = IndexMap::new();
+        let props = self.resolved_props.get(&inst_id).unwrap_or(&empty);
+        if matches!(props.get("visible"), Some(TypedValue::Bool(false)))
+            || self.instances.is_node_effectively_hidden(&inst_id)
+        {
+            return None;
+        }
+        let id = *next_id;
+        *next_id += 1;
+        let focused = self.instances.focus.as_ref() == Some(&inst_id);
+        if focused {
+            *focus_id = id;
+        }
+
+        let mut child_ids = Vec::new();
+        for (i, ch) in node.children.iter().enumerate() {
+            path.push(i);
+            if let Some(cid) = self.collect_accessible_recursive(ch, path, next_id, focus_id, out) {
+                child_ids.push(cid);
+            }
+            path.pop();
+        }
+
+        let role = self
+            .widget_registry
+            .get(&node.kind)
+            .and_then(|p| p.accessible_role())
+            .or_else(|| {
+                props.get("role").and_then(|v| match v {
+                    TypedValue::String(s) | TypedValue::Enum(s) => Some(s.as_str()),
+                    _ => None,
+                })
+            })
+            .or_else(|| {
+                self.catalog
+                    .node_kind(&node.kind)
+                    .and_then(|k| k.default_role.as_deref())
+            })
+            .unwrap_or("container")
+            .to_string();
+
+        let label = props
+            .get("text")
+            .or_else(|| props.get("label"))
+            .and_then(|v| match v {
+                TypedValue::String(s) => Some(s.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+
+        let value_num = props.get("value").and_then(TypedValue::as_f64);
+        let value_text = props.get("value").and_then(|v| match v {
+            TypedValue::String(s) => Some(s.clone()),
+            _ => None,
+        });
+
+        let bounds = self
+            .layout
+            .rects
+            .get(&inst_id.author_id)
+            .copied()
+            .unwrap_or_default();
+
+        out.push(CoreAccessibleNode {
+            id,
+            author_id: inst_id.author_id,
+            role,
+            label,
+            bounds,
+            disabled: is_node_disabled(node, Some(props)),
+            focused,
+            value_num,
+            value_text,
+            children: child_ids,
+        });
+        Some(id)
+    }
+
+    fn cycle_focus(&mut self, reverse: bool) {
+        let visible_focusable: Vec<InstanceId> = self
+            .focus_order
+            .iter()
+            .filter(|id| {
+                let props = self.resolved_props.get(*id);
+                !self.instances.is_node_effectively_hidden(id)
+                    && !matches!(
+                        props.and_then(|p| p.get("visible")),
+                        Some(TypedValue::Bool(false))
+                    )
+                    && !matches!(
+                        props.and_then(|p| p.get("disabled")),
+                        Some(TypedValue::Bool(true))
+                    )
+            })
+            .cloned()
+            .collect();
+        if visible_focusable.is_empty() {
+            return;
+        }
+        let next = match self
+            .instances
+            .focus
+            .as_ref()
+            .and_then(|cur| visible_focusable.iter().position(|x| x == cur))
+        {
+            Some(idx) if reverse => {
+                if idx == 0 {
+                    visible_focusable.len() - 1
+                } else {
+                    idx - 1
+                }
+            }
+            Some(idx) => (idx + 1) % visible_focusable.len(),
+            None if reverse => visible_focusable.len() - 1,
+            None => 0,
+        };
+        let _ = self
+            .instances
+            .set_focus(Some(visible_focusable[next].clone()));
+        self.dirty_paint = true;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_widget_event_side_effects(
+        &mut self,
+        surface_id: u64,
+        pointer_id: u32,
+        inst_id: &InstanceId,
+        wctx: WidgetEventCtx<'_>,
+        staged_actions: &mut Vec<ActionRef>,
+        staged_writes: &mut Vec<(String, TypedValue)>,
+        outcome: &mut FrameInputOutcome,
+    ) {
+        staged_actions.extend(wctx.emitted_actions);
+        staged_writes.extend(wctx.write_proposals);
+        if let Some(req_cap) = wctx.request_capture {
+            if req_cap {
+                let _ =
+                    self.instances
+                        .set_capture_on_surface(surface_id, pointer_id, inst_id.clone());
+            } else {
+                self.instances
+                    .release_capture_on_surface(surface_id, pointer_id);
+            }
+        }
+        if let Some(cw) = wctx.clipboard_write {
+            self.clipboard_text = cw.clone();
+            self.pending_clipboard_write = Some(cw.clone());
+            outcome.clipboard_write = Some(cw);
+        }
+        if let Some(fd) = wctx.request_file_dialog {
+            self.pending_file_dialogs.push(fd.clone());
+            outcome.file_dialog_requests.push(fd);
+        }
+        if wctx.dirty_layout {
+            self.dirty_layout = true;
+            self.dirty_paint = true;
+        } else if wctx.dirty_paint {
+            self.dirty_paint = true;
+        }
+    }
+
+    fn hit_instance_at(&self, x: f32, y: f32) -> Option<InstanceId> {
+        let mut root_hit = HitNode::new("__hit_root");
+        root_hit.children = self.hit_tree.clone();
+        hit_test(&root_hit, [x, y]).map(|aid| {
+            self.id_to_node_index
+                .keys()
+                .find(|id| id.author_id == aid)
+                .cloned()
+                .unwrap_or_else(|| InstanceId::simple(aid))
+        })
+    }
+
+    fn deepest_container_at(&self, x: f32, y: f32) -> Option<InstanceId> {
+        let mut found: Option<InstanceId> = None;
+        for id in self.id_to_node_index.keys() {
+            if let Some(r) = self.layout.rects.get(&id.author_id) {
+                if r.contains(x, y) {
+                    found = Some(id.clone());
+                }
+            }
+        }
+        found
+    }
+
     fn resolve_node_recursive(
         &mut self,
         node: &IrNode,
         path: &mut Vec<usize>,
         bindings: &IndexMap<String, TypedValue>,
+        prev_resolved: &IndexMap<InstanceId, IndexMap<String, TypedValue>>,
         budget: &mut ExecutionBudget,
     ) -> Result<(), UiError> {
         let inst_id = instance_id_for(&self.template.document_id, node, path);
@@ -441,14 +1504,41 @@ impl UnifiedUiEngine {
             .map(typed_state_to_expr)
             .unwrap_or_default();
 
-        // Resolve positional prop (e.g. Button/Text label)
+        // Evaluate `if <condition>:` control-flow node visibility live!
+        if let Some(cond_str) = &node.condition {
+            let cond_truth = eval_condition(cond_str, bindings, &node_state, budget)?;
+            if !cond_truth {
+                resolved.insert("visible".into(), TypedValue::Bool(false));
+                self.resolved_props.insert(inst_id, resolved);
+                return Ok(());
+            }
+        }
+
+        let is_selected = node_state
+            .get("selected")
+            .and_then(|v| match v {
+                ExprVal::Bool(b) => Some(*b),
+                _ => None,
+            })
+            .unwrap_or(false)
+            || match node.props.get("selected") {
+                Some(pv) => matches!(
+                    eval_prop_value(pv, &self.template.theme, bindings, &node_state, budget)?,
+                    Some(TypedValue::Bool(true))
+                ),
+                None => false,
+            };
+
+        // Resolve positional prop (e.g. Button/Text/Window label)
         if let Some(pos) = &node.positional {
             let pos_key = self
                 .catalog
                 .node_kind(&node.kind)
                 .and_then(|k| k.positional_prop.as_deref())
                 .unwrap_or("text");
-            if let Some(tv) = eval_prop_value(pos, bindings, &node_state, budget)? {
+            if let Some(tv) =
+                eval_prop_value(pos, &self.template.theme, bindings, &node_state, budget)?
+            {
                 resolved.insert(pos_key.to_string(), tv);
             }
         }
@@ -469,6 +1559,8 @@ impl UnifiedUiEngine {
             }
         }
 
+        let prev_node_props = prev_resolved.get(&inst_id);
+
         for k in keys {
             let mut input = CascadeInput {
                 disabled,
@@ -478,7 +1570,9 @@ impl UnifiedUiEngine {
                 input.defaults.insert(k.clone(), spec.default.clone());
             }
             if let Some(pv) = node.props.get(&k) {
-                if let Some(tv) = eval_prop_value(pv, bindings, &node_state, budget)? {
+                if let Some(tv) =
+                    eval_prop_value(pv, &self.template.theme, bindings, &node_state, budget)?
+                {
                     match pv {
                         PropValue::Binding(_) | PropValue::WritableBinding(_) => {
                             input.binding.insert(k.clone(), tv);
@@ -494,14 +1588,16 @@ impl UnifiedUiEngine {
                 .get(&inst_id.author_id)
                 .and_then(|m| m.get(&k))
             {
-                if let Some(tv) = eval_prop_value(ov, bindings, &node_state, budget)? {
+                if let Some(tv) =
+                    eval_prop_value(ov, &self.template.theme, bindings, &node_state, budget)?
+                {
                     input.instance_override.insert(k.clone(), tv);
                 }
             }
             for sr in &node.states {
                 let active = match sr.state {
                     InteractionState::Normal => true,
-                    InteractionState::Selected => false,
+                    InteractionState::Selected => is_selected,
                     InteractionState::Hover => is_hovered,
                     InteractionState::Focus => is_focused,
                     InteractionState::Pressed => is_pressed,
@@ -509,7 +1605,13 @@ impl UnifiedUiEngine {
                 };
                 if active {
                     if let Some(pv) = sr.props.get(&k) {
-                        if let Some(tv) = eval_prop_value(pv, bindings, &node_state, budget)? {
+                        if let Some(tv) = eval_prop_value(
+                            pv,
+                            &self.template.theme,
+                            bindings,
+                            &node_state,
+                            budget,
+                        )? {
                             let mut sm = IndexMap::new();
                             sm.insert(k.clone(), tv);
                             input.active_states.push((sr.state, sm));
@@ -517,6 +1619,39 @@ impl UnifiedUiEngine {
                     }
                 }
             }
+
+            // Trigger automatic CSS-like transition tweens when a numeric base property changes!
+            if let Some(tr) = node.transitions.iter().find(|t| t.property == k) {
+                if let Ok(base_res) = resolve_property(&k, &input) {
+                    if let (Some(prev_num), Some(next_num)) = (
+                        prev_node_props
+                            .and_then(|pm| pm.get(&k))
+                            .and_then(TypedValue::as_f64),
+                        base_res.base.as_f64(),
+                    ) {
+                        let anim_id = format!("__tr:{}:{k}", inst_id.author_id);
+                        let already_targeting = self
+                            .animations
+                            .get(&anim_id)
+                            .is_some_and(|a| !a.finished && (a.to - next_num).abs() < 1e-4);
+                        if (prev_num - next_num).abs() > 1e-4 && !already_targeting {
+                            self.animations.start_tween(
+                                anim_id,
+                                &inst_id.author_id,
+                                &k,
+                                prev_num,
+                                next_num,
+                                tr.duration_ms,
+                                tr.easing,
+                                AnimComposeMode::Replace,
+                                ClockDomain::UiUnscaled,
+                                0,
+                            );
+                        }
+                    }
+                }
+            }
+
             input.animations = self.animations.overlays_for(&inst_id.author_id, &k);
             if let Ok(res) = resolve_property(&k, &input) {
                 resolved.insert(k, res.value);
@@ -534,7 +1669,7 @@ impl UnifiedUiEngine {
 
         for (i, ch) in node.children.iter().enumerate() {
             path.push(i);
-            self.resolve_node_recursive(ch, path, bindings, budget)?;
+            self.resolve_node_recursive(ch, path, bindings, prev_resolved, budget)?;
             path.pop();
         }
         Ok(())
@@ -543,6 +1678,7 @@ impl UnifiedUiEngine {
     fn build_layout_node(&self, node: &IrNode, path: &mut Vec<usize>) -> LayoutNode {
         let inst_id = instance_id_for(&self.template.document_id, node, path);
         let props = self.resolved_props.get(&inst_id);
+        let state = self.instances.state(&inst_id);
         let default_algo = self
             .catalog
             .node_kind(&node.kind)
@@ -562,158 +1698,518 @@ impl UnifiedUiEngine {
         if let Some(p) = props {
             apply_resolved_props_to_layout_style(p, &mut style, &mut text);
         }
+
+        let empty = IndexMap::new();
+        let intrinsic_size = self
+            .widget_registry
+            .get(&node.kind)
+            .and_then(|prov| prov.preferred_size(props.unwrap_or(&empty), state.unwrap_or(&empty)));
+
         let mut children = Vec::with_capacity(node.children.len());
-        for (i, c) in node.children.iter().enumerate() {
-            path.push(i);
-            children.push(self.build_layout_node(c, path));
-            path.pop();
+        if style.visible {
+            for (i, c) in node.children.iter().enumerate() {
+                path.push(i);
+                children.push(self.build_layout_node(c, path));
+                path.pop();
+            }
         }
         LayoutNode {
             id: inst_id.author_id,
             style,
-            intrinsic_size: None,
+            intrinsic_size,
             text,
             children,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_node_paint_and_hit(
         &self,
         node: &IrNode,
         path: &mut Vec<usize>,
+        color_profile: ColorProfile,
         cmds: &mut Vec<DisplayCmd>,
         hits: &mut Vec<HitNode>,
+        overlay_cmds: &mut Vec<DisplayCmd>,
+        overlay_hits: &mut Vec<HitNode>,
+        uses_time_materials: &mut bool,
     ) {
         let inst_id = instance_id_for(&self.template.document_id, node, path);
         if self.instances.is_node_effectively_hidden(&inst_id) {
             return;
         }
+        let empty = IndexMap::new();
+        let props = self.resolved_props.get(&inst_id).unwrap_or(&empty);
+        if matches!(props.get("visible"), Some(TypedValue::Bool(false))) {
+            return;
+        }
         let Some(&rect) = self.layout.rects.get(&inst_id.author_id) else {
             return;
         };
-        let empty = IndexMap::new();
-        let props = self.resolved_props.get(&inst_id).unwrap_or(&empty);
         let state = self.instances.state(&inst_id).unwrap_or(&empty);
+        let hovered = self.hovered.contains(&inst_id);
+        let pressed = self.pressed.contains(&inst_id);
+        let focused = self.instances.focus.as_ref() == Some(&inst_id);
+        let disabled = is_node_disabled(node, Some(props));
 
-        if let Some(provider) = self.widget_registry.get(&node.kind) {
-            let hit_shape = provider.hit_shape(rect, props);
-            hits.push(HitNode::new(inst_id.author_id.clone()).with_shape(hit_shape));
-            provider.emit_display_cmds(rect, props, state, cmds);
+        // Check transforms (`translate_x`, `translate_y`, `rotation`, `scale`, `scale_x`, `scale_y`)
+        let tx = prop_f32(props, "translate_x").unwrap_or(0.0);
+        let ty = prop_f32(props, "translate_y").unwrap_or(0.0);
+        let rot_deg = prop_f32(props, "rotation").unwrap_or(0.0);
+        let uniform_scale = prop_f32(props, "scale").unwrap_or(1.0);
+        let sx = prop_f32(props, "scale_x").unwrap_or(uniform_scale);
+        let sy = prop_f32(props, "scale_y").unwrap_or(uniform_scale);
+        let has_transform = tx.abs() > 1e-4
+            || ty.abs() > 1e-4
+            || rot_deg.abs() > 1e-4
+            || (sx - 1.0).abs() > 1e-4
+            || (sy - 1.0).abs() > 1e-4;
+        let transform = if has_transform {
+            let cx = rect.x + rect.w * 0.5;
+            let cy = rect.y + rect.h * 0.5;
+            let to_origin = Affine2D::translate(-cx, -cy);
+            let scale_m = Affine2D::scale(sx, sy);
+            let rot_m = Affine2D::trs(0.0, 0.0, 1.0, rot_deg.to_radians());
+            let back = Affine2D::translate(cx + tx, cy + ty);
+            back.compose(rot_m).compose(scale_m).compose(to_origin)
         } else {
-            let radius = props
-                .get("radius")
-                .and_then(|v| match v {
-                    TypedValue::Length(Length::Px(r)) => Some(*r),
-                    TypedValue::Float(r) => Some(*r as f32),
-                    _ => None,
-                })
-                .unwrap_or(0.0);
-            let opacity = props
-                .get("opacity")
-                .and_then(TypedValue::as_f64)
-                .unwrap_or(1.0)
-                .clamp(0.0, 1.0) as f32;
-            let bg = props.get("background").and_then(|v| match v {
-                TypedValue::Color(c) => Some(PaintFill::Solid(Color::rgba(
-                    c.r,
-                    c.g,
-                    c.b,
-                    ((c.a as f32) * opacity).round() as u8,
-                ))),
-                TypedValue::Gradient(g) => Some(PaintFill::LinearGradient {
-                    rect,
-                    gradient: g.clone(),
-                }),
-                _ => None,
-            });
-            let stroke = props.get("border_color").and_then(|v| match v {
-                TypedValue::Color(c) => {
-                    let w = props
-                        .get("border_width")
-                        .and_then(|bw| match bw {
-                            TypedValue::Length(Length::Px(px)) => Some(*px),
-                            TypedValue::Float(f) => Some(*f as f32),
-                            _ => None,
-                        })
-                        .unwrap_or(1.0);
-                    Some(StrokeStyle {
-                        color: *c,
-                        width: w,
-                    })
-                }
-                _ => None,
-            });
+            Affine2D::IDENTITY
+        };
 
-            if bg.is_some() || stroke.is_some() {
-                cmds.push(DisplayCmd::DrawGeometry {
-                    shape: Shape::Rect {
-                        x: rect.x,
-                        y: rect.y,
-                        w: rect.w,
-                        h: rect.h,
-                        radius,
-                    },
-                    fill: bg,
-                    stroke,
-                    shadow: None,
-                    antialias: true,
+        // Check layer effects (`opacity`, `blend_mode`, `mask_shape`, `blur`, `backdrop_blur`, `brightness`)
+        let opacity = props
+            .get("opacity")
+            .and_then(TypedValue::as_f64)
+            .unwrap_or(1.0)
+            .clamp(0.0, 1.0) as f32;
+        let blend = props
+            .get("blend_mode")
+            .and_then(|v| match v {
+                TypedValue::Enum(s) | TypedValue::String(s) => BlendMode::parse(s).ok(),
+                _ => None,
+            })
+            .unwrap_or(BlendMode::SourceOver);
+        let radius = prop_f32(props, "radius").unwrap_or(0.0);
+        let parsed_polygon = props.get("hit_polygon").and_then(|v| match v {
+            TypedValue::String(s) if !s.is_empty() => parse_hit_polygon(s, rect),
+            _ => None,
+        });
+        let mask_shape = match props.get("mask_shape").and_then(|v| match v {
+            TypedValue::Enum(s) | TypedValue::String(s) => Some(s.as_str()),
+            _ => None,
+        }) {
+            Some("circle") => Some(Shape::circle(
+                rect.x + rect.w * 0.5,
+                rect.y + rect.h * 0.5,
+                rect.w.min(rect.h) * 0.5,
+            )),
+            Some("rounded") => Some(Shape::rounded_rect(
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                radius.max(8.0),
+            )),
+            Some("polygon") => parsed_polygon.clone(),
+            _ => None,
+        };
+        let mut filters = Vec::new();
+        if let Some(b) = prop_f32(props, "blur") {
+            if b > 0.0 {
+                filters.push(FilterOp::Blur { radius: b });
+            }
+        }
+        if let Some(bb) = prop_f32(props, "backdrop_blur") {
+            if bb > 0.0 {
+                filters.push(FilterOp::BackdropBlur { radius: bb });
+            }
+        }
+        if let Some(br) = prop_f32(props, "brightness") {
+            if (br - 1.0).abs() > 1e-4 {
+                filters.push(FilterOp::Brightness { factor: br });
+            }
+        }
+        let needs_layer = opacity < 0.999
+            || blend != BlendMode::SourceOver
+            || mask_shape.is_some()
+            || !filters.is_empty();
+
+        // Check clipping & scroll offset
+        let scroll_x = state
+            .get("scroll_x")
+            .and_then(TypedValue::as_f64)
+            .or_else(|| props.get("scroll_x").and_then(TypedValue::as_f64))
+            .unwrap_or(0.0) as f32;
+        let scroll_y = state
+            .get("scroll_y")
+            .and_then(TypedValue::as_f64)
+            .or_else(|| props.get("scroll_y").and_then(TypedValue::as_f64))
+            .unwrap_or(0.0) as f32;
+        let has_scroll = scroll_x.abs() > 1e-4 || scroll_y.abs() > 1e-4;
+        let clip_shape = match props.get("clip_shape").and_then(|v| match v {
+            TypedValue::Enum(s) | TypedValue::String(s) => Some(s.as_str()),
+            _ => None,
+        }) {
+            Some("circle") => Some(Shape::circle(
+                rect.x + rect.w * 0.5,
+                rect.y + rect.h * 0.5,
+                rect.w.min(rect.h) * 0.5,
+            )),
+            Some("rounded") => Some(Shape::rounded_rect(rect.x, rect.y, rect.w, rect.h, radius)),
+            Some("rect") => Some(Shape::Rect {
+                x: rect.x,
+                y: rect.y,
+                w: rect.w,
+                h: rect.h,
+                radius,
+            }),
+            _ if matches!(props.get("clip"), Some(TypedValue::Bool(true))) || has_scroll => {
+                Some(Shape::Rect {
+                    x: rect.x,
+                    y: rect.y,
+                    w: rect.w,
+                    h: rect.h,
+                    radius,
+                })
+            }
+            _ => None,
+        };
+
+        // Emit self commands into `self_cmds` and determine self hit shape
+        let mut self_cmds = Vec::new();
+        let mut self_hit_shape: Option<Shape> = None;
+
+        // 1. ViewportHole (transparent 3D swapchain cutout)
+        let is_viewport_hole = matches!(props.get("viewport_hole"), Some(TypedValue::Bool(true)))
+            || node.flags.iter().any(|f| f == "viewport_hole");
+        if is_viewport_hole {
+            self_cmds.push(DisplayCmd::ViewportHole {
+                id: inst_id.author_id.clone(),
+                rect,
+            });
+        }
+
+        // 2. External RenderTexture surface (`DrawExternalSurface`)
+        if let Some(TypedValue::Int(surf_id)) = props.get("external_surface") {
+            if *surf_id > 0 {
+                self_cmds.push(DisplayCmd::DrawExternalSurface {
+                    surface: ResourceHandle::new(*surf_id as u32, 1),
+                    src_rect: Rect::new(0.0, 0.0, 1.0, 1.0),
+                    dst_rect: rect,
+                    color_profile,
+                    sync_fence: 0,
                 });
             }
+        }
 
-            if let Some(TypedValue::String(label)) = props.get("text") {
-                if !label.is_empty() {
-                    let size = props
-                        .get("font_size")
-                        .and_then(|v| match v {
-                            TypedValue::Length(Length::Px(px)) => Some(*px),
-                            TypedValue::Float(f) => Some(*f as f32),
-                            _ => None,
-                        })
-                        .unwrap_or(14.0);
-                    let color = props
-                        .get("color")
+        // 3. Custom WGSL Material (`DrawMaterial`)
+        if let Some(TypedValue::String(mat_id) | TypedValue::AssetRef(mat_id)) =
+            props.get("material")
+        {
+            if !mat_id.is_empty() {
+                *uses_time_materials = true;
+                let mat_shape = parsed_polygon.clone().unwrap_or(Shape::Rect {
+                    x: rect.x,
+                    y: rect.y,
+                    w: rect.w,
+                    h: rect.h,
+                    radius,
+                });
+                let mut uniforms = IndexMap::new();
+                uniforms.insert("time".into(), self.elapsed_time_s);
+                uniforms.insert(
+                    "intensity".into(),
+                    prop_f32(props, "material_intensity").unwrap_or(1.0),
+                );
+                uniforms.insert("hovered".into(), if hovered { 1.0 } else { 0.0 });
+                uniforms.insert("pressed".into(), if pressed { 1.0 } else { 0.0 });
+                if let Some(v) = props.get("value").and_then(TypedValue::as_f64) {
+                    uniforms.insert("value".into(), v as f32);
+                }
+                self_cmds.push(DisplayCmd::DrawMaterial {
+                    shape: mat_shape,
+                    material_id: mat_id.clone(),
+                    uniforms,
+                    textures: Vec::new(),
+                });
+            }
+        }
+
+        // 4. Declarative `SkinDef` (if attached via `node.skin` or `skin=...` prop)
+        let skin_name = node.skin.as_deref().or_else(|| {
+            props.get("skin").and_then(|v| match v {
+                TypedValue::String(s) if !s.is_empty() => Some(s.as_str()),
+                _ => None,
+            })
+        });
+        let mut rendered_by_skin = false;
+        if let Some(sname) = skin_name {
+            if let Some(skin_def) = self.skins.get(sname) {
+                if eval_skin_display_cmds(
+                    skin_def,
+                    rect,
+                    props,
+                    state,
+                    hovered,
+                    pressed,
+                    focused,
+                    &mut self_cmds,
+                )
+                .is_ok()
+                {
+                    rendered_by_skin = true;
+                }
+            }
+        }
+
+        // 5. Registered `WidgetPaintProvider` OR generic primitive rendering
+        if !rendered_by_skin {
+            if let Some(provider) = self.widget_registry.get(&node.kind) {
+                let hit_shape = parsed_polygon
+                    .clone()
+                    .unwrap_or_else(|| provider.hit_shape_with_state(rect, props, state));
+                self_hit_shape = Some(hit_shape);
+                let pctx = WidgetPaintCtx {
+                    author_id: &inst_id.author_id,
+                    kind: &node.kind,
+                    rect,
+                    props,
+                    state,
+                    hovered,
+                    pressed,
+                    focused,
+                    disabled,
+                    theme: &self.template.theme,
+                    elapsed_time_s: self.elapsed_time_s,
+                    ime_preedit: if focused { &self.ime_preedit } else { "" },
+                };
+                provider.emit_display_cmds_ctx(&pctx, &mut self_cmds);
+                if let Some(ov_shape) = provider.overlay_hit_shape(rect, props, state) {
+                    provider.emit_overlay_cmds_ctx(&pctx, overlay_cmds);
+                    overlay_hits.push(HitNode::new(inst_id.author_id.clone()).with_shape(ov_shape));
+                }
+            } else {
+                let bg = props.get("background").and_then(|v| match v {
+                    TypedValue::Color(c) => Some(PaintFill::Solid(*c)),
+                    TypedValue::Gradient(g) => Some(PaintFill::LinearGradient {
+                        rect,
+                        gradient: g.clone(),
+                    }),
+                    _ => None,
+                });
+                let stroke = props
+                    .get("border")
+                    .or_else(|| props.get("border_color"))
+                    .and_then(|v| match v {
+                        TypedValue::Color(c) => {
+                            let w = prop_f32(props, "stroke_width")
+                                .or_else(|| prop_f32(props, "border_width"))
+                                .unwrap_or(1.0);
+                            Some(StrokeStyle {
+                                color: *c,
+                                width: w,
+                            })
+                        }
+                        _ => None,
+                    });
+                let shadow_blur = prop_f32(props, "shadow_blur")
+                    .unwrap_or(0.0)
+                    .max(prop_f32(props, "glow").unwrap_or(0.0));
+                let shadow = if shadow_blur > 0.0 {
+                    let scol = props
+                        .get("shadow_color")
                         .and_then(|v| match v {
                             TypedValue::Color(c) => Some(*c),
                             _ => None,
                         })
-                        .unwrap_or(Color::rgba(232, 236, 244, 255));
-                    cmds.push(DisplayCmd::DrawGlyphRun {
-                        font_family: "sans".into(),
-                        text: label.clone(),
-                        x: rect.x + 8.0,
-                        y: rect.y + (rect.h + size * 0.72) * 0.5,
-                        size,
-                        weight: 500,
-                        color,
-                        align: TextAlign::Left,
-                        max_width: Some((rect.w - 16.0).max(8.0)),
-                        glyphs: Vec::new(),
+                        .unwrap_or(Color::rgba(0, 0, 0, 140));
+                    Some(DropShadow {
+                        blur: shadow_blur,
+                        color: scol,
+                        offset_x: prop_f32(props, "shadow_offset_x").unwrap_or(0.0),
+                        offset_y: prop_f32(props, "shadow_offset_y").unwrap_or(0.0),
+                    })
+                } else {
+                    None
+                };
+
+                let geom_shape = parsed_polygon.clone().unwrap_or(Shape::Rect {
+                    x: rect.x,
+                    y: rect.y,
+                    w: rect.w,
+                    h: rect.h,
+                    radius,
+                });
+
+                if bg.is_some() || stroke.is_some() || shadow.is_some() {
+                    self_cmds.push(DisplayCmd::DrawGeometry {
+                        shape: geom_shape.clone(),
+                        fill: bg,
+                        stroke,
+                        shadow,
+                        antialias: true,
                     });
                 }
-            }
 
-            let interactive = node.action.is_some()
-                || !node.handlers.is_empty()
-                || !node.behaviors.is_empty()
-                || node.bind.is_some()
-                || node.flags.iter().any(|f| f == "hit" || f == "focus");
-            if interactive {
-                hits.push(
-                    HitNode::new(inst_id.author_id.clone()).with_shape(Shape::Rect {
-                        x: rect.x,
-                        y: rect.y,
-                        w: rect.w,
-                        h: rect.h,
-                        radius,
-                    }),
-                );
+                if let Some(TypedValue::String(label)) = props.get("text") {
+                    if !label.is_empty() {
+                        let size = prop_f32(props, "font")
+                            .or_else(|| prop_f32(props, "font_size"))
+                            .unwrap_or(14.0);
+                        let font_family = props
+                            .get("font_family")
+                            .and_then(|v| match v {
+                                TypedValue::String(s) if !s.is_empty() => Some(s.clone()),
+                                _ => None,
+                            })
+                            .unwrap_or_else(|| "sans".into());
+                        let weight = props
+                            .get("weight")
+                            .and_then(TypedValue::as_f64)
+                            .map(|w| w.clamp(100.0, 900.0) as u16)
+                            .unwrap_or(400);
+                        let color = props
+                            .get("color")
+                            .and_then(|v| match v {
+                                TypedValue::Color(c) => Some(*c),
+                                _ => None,
+                            })
+                            .unwrap_or_else(|| default_text_color(&self.template.theme));
+                        let align = match props.get("text_align").and_then(|v| match v {
+                            TypedValue::Enum(s) | TypedValue::String(s) => Some(s.as_str()),
+                            _ => None,
+                        }) {
+                            Some("center") => TextAlign::Center,
+                            Some("right") => TextAlign::Right,
+                            _ => TextAlign::Left,
+                        };
+                        let text_x = match align {
+                            TextAlign::Center => rect.x + rect.w * 0.5,
+                            TextAlign::Right => rect.x + rect.w - 8.0,
+                            TextAlign::Left => rect.x + 8.0,
+                        };
+                        self_cmds.push(DisplayCmd::DrawGlyphRun {
+                            font_family,
+                            text: label.clone(),
+                            x: text_x,
+                            y: rect.y + (rect.h + size * 0.72) * 0.5,
+                            size,
+                            weight,
+                            color,
+                            align,
+                            max_width: Some((rect.w - 16.0).max(8.0)),
+                            glyphs: Vec::new(),
+                        });
+                    }
+                }
+
+                let interactive = node.action.is_some()
+                    || !node.handlers.is_empty()
+                    || !node.behaviors.is_empty()
+                    || node.bind.is_some()
+                    || parsed_polygon.is_some()
+                    || node.flags.iter().any(|f| f == "hit" || f == "focus");
+                if interactive {
+                    self_hit_shape = Some(geom_shape);
+                }
+            }
+        } else {
+            self_hit_shape = Some(parsed_polygon.unwrap_or(Shape::Rect {
+                x: rect.x,
+                y: rect.y,
+                w: rect.w,
+                h: rect.h,
+                radius,
+            }));
+        }
+
+        // Emit children recursively into child buffers
+        let mut child_cmds = Vec::new();
+        let mut child_hits = Vec::new();
+        for (i, ch) in node.children.iter().enumerate() {
+            path.push(i);
+            self.emit_node_paint_and_hit(
+                ch,
+                path,
+                color_profile,
+                &mut child_cmds,
+                &mut child_hits,
+                overlay_cmds,
+                overlay_hits,
+                uses_time_materials,
+            );
+            path.pop();
+        }
+
+        // Compose scroll + clip around children
+        let mut combined_cmds = self_cmds;
+        if !child_cmds.is_empty() {
+            let scrolled_children = if has_scroll {
+                vec![DisplayCmd::Group {
+                    matrix: Affine2D::translate(-scroll_x, -scroll_y),
+                    children: child_cmds,
+                }]
+            } else {
+                child_cmds
+            };
+            if let Some(ref cshape) = clip_shape {
+                combined_cmds.push(DisplayCmd::Clip {
+                    shape: cshape.clone(),
+                    rule: FillRule::EvenOdd,
+                    children: scrolled_children,
+                });
+            } else {
+                combined_cmds.extend(scrolled_children);
             }
         }
 
-        for (i, ch) in node.children.iter().enumerate() {
-            path.push(i);
-            self.emit_node_paint_and_hit(ch, path, cmds, hits);
-            path.pop();
+        // Wrap in Layer if needed
+        let layered_cmds = if needs_layer && !combined_cmds.is_empty() {
+            vec![DisplayCmd::Layer {
+                bounds: Some(rect),
+                opacity,
+                blend,
+                mask: mask_shape,
+                filters,
+                children: combined_cmds,
+            }]
+        } else {
+            combined_cmds
+        };
+
+        // Wrap in Transform Group if needed
+        if has_transform && !layered_cmds.is_empty() {
+            cmds.push(DisplayCmd::Group {
+                matrix: transform,
+                children: layered_cmds,
+            });
+        } else {
+            cmds.extend(layered_cmds);
+        }
+
+        // Build matching hierarchical HitNode!
+        let mut hit_node = HitNode::new(inst_id.author_id);
+        if has_transform {
+            hit_node.matrix = transform;
+        }
+        if let Some(cshape) = clip_shape {
+            hit_node.clip = Some((cshape, FillRule::EvenOdd));
+        }
+        if let Some(hshape) = self_hit_shape {
+            hit_node.hit_shape = Some((hshape, FillRule::EvenOdd));
+        }
+        if has_scroll && !child_hits.is_empty() {
+            let mut scroll_group = HitNode::new("__scroll_offset");
+            scroll_group.matrix = Affine2D::translate(-scroll_x, -scroll_y);
+            scroll_group.pointer_events = false;
+            scroll_group.children = child_hits;
+            hit_node.children = vec![scroll_group];
+        } else {
+            hit_node.children = child_hits;
+        }
+        if hit_node.hit_shape.is_some() || !hit_node.children.is_empty() || hit_node.clip.is_some()
+        {
+            hits.push(hit_node);
         }
     }
 }
@@ -787,6 +2283,7 @@ pub fn apply_resolved_props_to_layout_style(
             "center" => JustifyContent::Center,
             "end" => JustifyContent::End,
             "space_between" | "space-between" => JustifyContent::SpaceBetween,
+            "space_around" | "space-around" => JustifyContent::SpaceAround,
             _ => JustifyContent::Start,
         };
     }
@@ -807,11 +2304,128 @@ pub fn apply_resolved_props_to_layout_style(
         style.grid_cols = tracks.clone();
     }
     if let Some(TypedValue::String(s)) = props.get("text") {
-        let size = props
-            .get("font_size")
-            .and_then(TypedValue::as_f64)
-            .unwrap_or(14.0) as f32;
-        *text = Some((s.clone(), "sans".into(), size));
+        let size = prop_f32(props, "font")
+            .or_else(|| prop_f32(props, "font_size"))
+            .unwrap_or(14.0);
+        let fam = props
+            .get("font_family")
+            .and_then(|v| match v {
+                TypedValue::String(f) if !f.is_empty() => Some(f.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| "sans".into());
+        *text = Some((s.clone(), fam, size));
+    }
+}
+
+const LAYOUT_KEYS: &[&str] = &[
+    "layout",
+    "width",
+    "height",
+    "min_width",
+    "max_width",
+    "min_height",
+    "max_height",
+    "padding",
+    "margin",
+    "gap",
+    "flex_grow",
+    "visible",
+    "align",
+    "justify",
+    "anchor",
+    "offset_x",
+    "offset_y",
+    "x",
+    "y",
+    "cols",
+    "text",
+    "font",
+    "font_size",
+    "font_family",
+    "tabs",
+    "options",
+];
+
+fn layout_relevant_props_changed(
+    prev: &IndexMap<InstanceId, IndexMap<String, TypedValue>>,
+    next: &IndexMap<InstanceId, IndexMap<String, TypedValue>>,
+) -> bool {
+    for (id, nprops) in next {
+        let Some(pprops) = prev.get(id) else {
+            return true;
+        };
+        for &k in LAYOUT_KEYS {
+            if pprops.get(k) != nprops.get(k) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_node_disabled(node: &IrNode, resolved: Option<&IndexMap<String, TypedValue>>) -> bool {
+    node.flags.iter().any(|f| f == "disabled")
+        || matches!(
+            resolved.and_then(|p| p.get("disabled")),
+            Some(TypedValue::Bool(true))
+        )
+        || matches!(
+            node.props.get("disabled"),
+            Some(PropValue::Literal(TypedValue::Bool(true)))
+        )
+}
+
+fn prop_f32(props: &IndexMap<String, TypedValue>, key: &str) -> Option<f32> {
+    props.get(key).and_then(|v| match v {
+        TypedValue::Length(Length::Px(px)) => Some(*px),
+        TypedValue::Float(f) => Some(*f as f32),
+        TypedValue::Int(i) => Some(*i as f32),
+        _ => None,
+    })
+}
+
+fn parse_hit_polygon(raw: &str, rect: Rect) -> Option<Shape> {
+    let mut pts = Vec::new();
+    for tok in raw.split_whitespace() {
+        let (xs, ys) = tok.split_once(',')?;
+        let x: f32 = xs.parse().ok()?;
+        let y: f32 = ys.parse().ok()?;
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        pts.push([x, y]);
+    }
+    if pts.len() < 3 {
+        return None;
+    }
+    let normalized = pts
+        .iter()
+        .all(|[x, y]| (0.0..=1.0).contains(x) && (0.0..=1.0).contains(y));
+    let world_pts: Vec<[f32; 2]> = if normalized {
+        pts.into_iter()
+            .map(|[nx, ny]| [rect.x + nx * rect.w, rect.y + ny * rect.h])
+            .collect()
+    } else {
+        pts.into_iter()
+            .map(|[lx, ly]| [rect.x + lx, rect.y + ly])
+            .collect()
+    };
+    Some(Shape::polygon(world_pts))
+}
+
+fn canonical_cursor_name(s: &str) -> &'static str {
+    match s {
+        "pointer" | "hand" => "pointer",
+        "text" | "ibeam" => "text",
+        "ew-resize" | "col-resize" => "ew-resize",
+        "ns-resize" | "row-resize" => "ns-resize",
+        "grab" => "grab",
+        "grabbing" => "grabbing",
+        "crosshair" => "crosshair",
+        "not-allowed" => "not-allowed",
+        "move" => "move",
+        _ => "default",
     }
 }
 
@@ -837,9 +2451,18 @@ fn build_instance_spec(
     node: &IrNode,
     path: &mut Vec<usize>,
     id_map: &mut IndexMap<InstanceId, Vec<usize>>,
+    focus_order: &mut Vec<InstanceId>,
+    widget_registry: &WidgetPaintRegistry,
 ) -> InstanceSpec {
     let id = instance_id_for(doc_id, node, path);
     id_map.insert(id.clone(), path.clone());
+    let focusable = node.flags.iter().any(|f| f == "focus")
+        || widget_registry
+            .get(&node.kind)
+            .is_some_and(|p| p.is_focusable());
+    if focusable {
+        focus_order.push(id.clone());
+    }
     let mut spec = InstanceSpec::new(id, &node.kind);
     spec.hidden = node.flags.iter().any(|f| f == "hidden")
         || matches!(
@@ -848,8 +2471,14 @@ fn build_instance_spec(
         );
     for (i, c) in node.children.iter().enumerate() {
         path.push(i);
-        spec.children
-            .push(build_instance_spec(doc_id, c, path, id_map));
+        spec.children.push(build_instance_spec(
+            doc_id,
+            c,
+            path,
+            id_map,
+            focus_order,
+            widget_registry,
+        ));
         path.pop();
     }
     spec
@@ -863,8 +2492,71 @@ fn node_at_path<'a>(root: &'a IrNode, path: &[usize]) -> Option<&'a IrNode> {
     Some(cur)
 }
 
+fn eval_condition(
+    cond: &str,
+    bindings: &IndexMap<String, TypedValue>,
+    node_state: &IndexMap<String, ExprVal>,
+    budget: &mut ExecutionBudget,
+) -> Result<bool, UiError> {
+    let trimmed = cond.trim();
+    if let Some(neg) = trimmed.strip_prefix('!') {
+        return Ok(!eval_condition(neg, bindings, node_state, budget)?);
+    }
+    if let Some(bpath) = trimmed.strip_prefix('@') {
+        return Ok(typed_truthy(bindings.get(bpath)));
+    }
+    if let Some(tv) = bindings.get(trimmed) {
+        return Ok(typed_truthy(Some(tv)));
+    }
+    let ast = parse_expr(trimmed)?;
+    let env = build_expr_env(bindings, node_state);
+    let ev = eval_expr_budgeted(&ast, &env, &mut budget.remaining_expr_ops)?;
+    Ok(match ev {
+        ExprVal::Bool(b) => b,
+        ExprVal::Num(n) => n != 0.0,
+        ExprVal::Str(s) => !s.is_empty(),
+        ExprVal::List(l) => !l.is_empty(),
+        ExprVal::Map(m) => !m.is_empty(),
+    })
+}
+
+fn typed_truthy(tv: Option<&TypedValue>) -> bool {
+    match tv {
+        Some(TypedValue::Bool(b)) => *b,
+        Some(TypedValue::Int(i)) => *i != 0,
+        Some(TypedValue::Float(f)) => *f != 0.0,
+        Some(TypedValue::String(s)) => !s.is_empty(),
+        Some(TypedValue::List(l)) => !l.is_empty(),
+        _ => false,
+    }
+}
+
+fn build_expr_env(
+    bindings: &IndexMap<String, TypedValue>,
+    node_state: &IndexMap<String, ExprVal>,
+) -> ExprEnv {
+    let mut env = ExprEnv::new();
+    env.insert("s", ExprVal::Map(node_state.clone()));
+    let mut bmap = IndexMap::new();
+    for (k, v) in bindings {
+        bmap.insert(
+            k.clone(),
+            match v {
+                TypedValue::Bool(b) => ExprVal::Bool(*b),
+                TypedValue::Int(i) => ExprVal::Num(*i as f64),
+                TypedValue::Float(f) => ExprVal::Num(*f),
+                TypedValue::String(s) => ExprVal::Str(s.clone()),
+                _ => ExprVal::Str(String::new()),
+            },
+        );
+    }
+    env.insert("b", ExprVal::Map(bmap));
+    env
+}
+
 fn eval_prop_value(
     pv: &PropValue,
+    theme: &str,
     bindings: &IndexMap<String, TypedValue>,
     node_state: &IndexMap<String, ExprVal>,
     budget: &mut ExecutionBudget,
@@ -872,41 +2564,83 @@ fn eval_prop_value(
     match pv {
         PropValue::Literal(tv) => Ok(Some(tv.clone())),
         PropValue::Binding(p) | PropValue::WritableBinding(p) => Ok(bindings.get(p).cloned()),
-        PropValue::ThemeToken(tok) => Ok(Some(resolve_standard_theme_token(tok))),
+        PropValue::ThemeToken(tok) => Ok(Some(resolve_theme_token(theme, tok))),
         PropValue::Expr(src) => {
             let ast = parse_expr(src)?;
-            let mut env = ExprEnv::new();
-            env.insert("s", ExprVal::Map(node_state.clone()));
-            let mut bmap = IndexMap::new();
-            for (k, v) in bindings {
-                bmap.insert(
-                    k.clone(),
-                    match v {
-                        TypedValue::Bool(b) => ExprVal::Bool(*b),
-                        TypedValue::Int(i) => ExprVal::Num(*i as f64),
-                        TypedValue::Float(f) => ExprVal::Num(*f),
-                        TypedValue::String(s) => ExprVal::Str(s.clone()),
-                        _ => ExprVal::Str(String::new()),
-                    },
-                );
-            }
-            env.insert("b", ExprVal::Map(bmap));
+            let env = build_expr_env(bindings, node_state);
             let ev = eval_expr_budgeted(&ast, &env, &mut budget.remaining_expr_ops)?;
             Ok(Some(expr_val_to_typed(&ev)))
         }
     }
 }
 
-fn resolve_standard_theme_token(tok: &str) -> TypedValue {
-    match tok {
-        "accent" | "accent.primary" => TypedValue::Color(Color::rgb(85, 145, 207)),
-        "accentHover" => TypedValue::Color(Color::rgb(110, 170, 232)),
-        "bg" | "bg.canvas" => TypedValue::Color(Color::rgb(20, 23, 29)),
-        "bg.panel" | "surface" | "panel" => TypedValue::Color(Color::rgb(30, 34, 42)),
-        "border" => TypedValue::Color(Color::rgb(57, 64, 77)),
-        "text" | "text.primary" => TypedValue::Color(Color::rgb(226, 230, 239)),
-        "muted" | "text.muted" => TypedValue::Color(Color::rgb(154, 165, 184)),
-        _ => TypedValue::Color(Color::rgb(120, 140, 170)),
+fn default_text_color(theme: &str) -> Color {
+    match theme {
+        "Classic" => Color::rgb(28, 34, 44),
+        "Arcane" => Color::rgb(242, 232, 210),
+        _ => Color::rgb(228, 232, 240),
+    }
+}
+
+/// Resolve standard `$theme` tokens across the 5 built-in theme palettes (`Studio`, `Classic`, `Modern`, `Arcane`, `Graphic`).
+pub fn resolve_theme_token(theme: &str, tok: &str) -> TypedValue {
+    match theme {
+        "Classic" => match tok {
+            "accent" | "accent.primary" => TypedValue::Color(Color::rgb(29, 108, 206)),
+            "accentHover" => TypedValue::Color(Color::rgb(46, 128, 228)),
+            "bg" | "bg.canvas" => TypedValue::Color(Color::rgb(242, 244, 248)),
+            "bg.panel" | "surface" | "panel" => TypedValue::Color(Color::rgb(255, 255, 255)),
+            "surface.alt" | "surface2" => TypedValue::Color(Color::rgb(232, 236, 242)),
+            "border" => TypedValue::Color(Color::rgb(198, 206, 218)),
+            "text" | "text.primary" => TypedValue::Color(Color::rgb(24, 30, 40)),
+            "muted" | "text.muted" => TypedValue::Color(Color::rgb(96, 108, 126)),
+            "danger" => TypedValue::Color(Color::rgb(208, 54, 60)),
+            "success" => TypedValue::Color(Color::rgb(34, 152, 92)),
+            "warning" => TypedValue::Color(Color::rgb(212, 138, 24)),
+            _ => TypedValue::Color(Color::rgb(82, 114, 156)),
+        },
+        "Arcane" => match tok {
+            "accent" | "accent.primary" => TypedValue::Color(Color::rgb(218, 168, 72)),
+            "accentHover" => TypedValue::Color(Color::rgb(242, 196, 98)),
+            "bg" | "bg.canvas" => TypedValue::Color(Color::rgb(14, 12, 22)),
+            "bg.panel" | "surface" | "panel" => TypedValue::Color(Color::rgb(24, 21, 38)),
+            "surface.alt" | "surface2" => TypedValue::Color(Color::rgb(36, 31, 56)),
+            "border" => TypedValue::Color(Color::rgb(112, 88, 52)),
+            "text" | "text.primary" => TypedValue::Color(Color::rgb(244, 235, 214)),
+            "muted" | "text.muted" => TypedValue::Color(Color::rgb(164, 152, 184)),
+            "danger" => TypedValue::Color(Color::rgb(214, 62, 74)),
+            "success" => TypedValue::Color(Color::rgb(78, 196, 140)),
+            "warning" => TypedValue::Color(Color::rgb(235, 168, 56)),
+            _ => TypedValue::Color(Color::rgb(166, 124, 212)),
+        },
+        "Graphic" => match tok {
+            "accent" | "accent.primary" => TypedValue::Color(Color::rgb(46, 196, 182)),
+            "accentHover" => TypedValue::Color(Color::rgb(72, 220, 206)),
+            "bg" | "bg.canvas" => TypedValue::Color(Color::rgb(15, 20, 26)),
+            "bg.panel" | "surface" | "panel" => TypedValue::Color(Color::rgb(23, 30, 39)),
+            "surface.alt" | "surface2" => TypedValue::Color(Color::rgb(32, 42, 54)),
+            "border" => TypedValue::Color(Color::rgb(52, 68, 86)),
+            "text" | "text.primary" => TypedValue::Color(Color::rgb(234, 242, 248)),
+            "muted" | "text.muted" => TypedValue::Color(Color::rgb(140, 162, 182)),
+            "danger" => TypedValue::Color(Color::rgb(238, 76, 86)),
+            "success" => TypedValue::Color(Color::rgb(52, 211, 153)),
+            "warning" => TypedValue::Color(Color::rgb(245, 180, 56)),
+            _ => TypedValue::Color(Color::rgb(82, 174, 216)),
+        },
+        _ => match tok {
+            "accent" | "accent.primary" => TypedValue::Color(Color::rgb(85, 145, 207)),
+            "accentHover" => TypedValue::Color(Color::rgb(110, 170, 232)),
+            "bg" | "bg.canvas" => TypedValue::Color(Color::rgb(20, 23, 29)),
+            "bg.panel" | "surface" | "panel" => TypedValue::Color(Color::rgb(30, 34, 42)),
+            "surface.alt" | "surface2" => TypedValue::Color(Color::rgb(38, 44, 55)),
+            "border" => TypedValue::Color(Color::rgb(57, 64, 77)),
+            "text" | "text.primary" => TypedValue::Color(Color::rgb(226, 230, 239)),
+            "muted" | "text.muted" => TypedValue::Color(Color::rgb(154, 165, 184)),
+            "danger" => TypedValue::Color(Color::rgb(224, 76, 84)),
+            "success" => TypedValue::Color(Color::rgb(64, 196, 128)),
+            "warning" => TypedValue::Color(Color::rgb(232, 166, 52)),
+            _ => TypedValue::Color(Color::rgb(120, 140, 170)),
+        },
     }
 }
 

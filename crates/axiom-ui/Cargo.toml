@@ -1,0 +1,17 @@
+[package]
+name = "axiom-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Axiom UI Framework — Unified AI-first, retained-mode, GPU-accelerated UI SDK (Standalone, Embedded wgpu, and Headless modes)"
+
+[dependencies]
+axiom-ui-core.workspace = true
+axiom-ui-authoring.workspace = true
+axiom-ui-render.workspace = true
+axiom-ui-platform.workspace = true
+axiom-ui-widgets.workspace = true
+anyhow.workspace = true
+indexmap.workspace = true
+serde_json.workspace = true
+wgpu.workspace = true
