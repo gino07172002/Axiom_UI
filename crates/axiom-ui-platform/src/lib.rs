@@ -6,6 +6,7 @@ pub use accesskit;
 use accesskit::{
     Node as AkNode, NodeId as AkNodeId, Rect as AkRect, Role as AkRole, Tree as AkTree, TreeUpdate,
 };
+pub use accesskit_winit;
 use axiom_ui_core::{
     Color, CoreAccessibleNode, DisplayList, KeyModifiers, PointerButton, Rect, UiKeyEvent,
 };
@@ -13,12 +14,12 @@ use axiom_ui_render::{AxiomWgpuRenderer, FontSystem, UiViewport};
 use indexmap::IndexMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 pub use winit;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
 
@@ -264,6 +265,31 @@ pub fn build_accesskit_update(
         });
         if info.disabled {
             node.set_disabled();
+        } else {
+            match role {
+                AkRole::Button
+                | AkRole::CheckBox
+                | AkRole::RadioButton
+                | AkRole::Tab
+                | AkRole::MenuItem
+                | AkRole::TreeItem
+                | AkRole::ListBoxOption
+                | AkRole::Cell => {
+                    node.add_action(accesskit::Action::Focus);
+                    node.add_action(accesskit::Action::Click);
+                }
+                AkRole::TextInput | AkRole::MultilineTextInput | AkRole::ComboBox => {
+                    node.add_action(accesskit::Action::Focus);
+                    node.add_action(accesskit::Action::SetValue);
+                }
+                AkRole::Slider => {
+                    node.add_action(accesskit::Action::Focus);
+                    node.add_action(accesskit::Action::Increment);
+                    node.add_action(accesskit::Action::Decrement);
+                    node.add_action(accesskit::Action::SetValue);
+                }
+                _ => {}
+            }
         }
         if let Some(v) = info.value_num {
             node.set_numeric_value(v);
@@ -635,12 +661,35 @@ pub trait StandaloneUiApp {
     fn on_ime_enabled(&mut self, _surface_id: u64, _enabled: bool) {}
     fn on_ime_preedit(&mut self, _surface_id: u64, _text: &str, _cursor: Option<(usize, usize)>) {}
     fn on_ime_commit(&mut self, _text: &str) {}
+    /// Multi-window surface-aware IME commit (`M8.5`); defaults to `on_ime_commit` for backward compatibility.
+    fn on_ime_commit_on_surface(&mut self, _surface_id: u64, text: &str) {
+        self.on_ime_commit(text);
+    }
     /// Optional logical caret/input rect used to position OS IME candidate windows (`P1.12`).
     fn ime_cursor_area(&self, _surface_id: u64) -> Option<Rect> {
         None
     }
-    /// Optional AccessKit action handler wired for OS accessibility clients (`P1.12`).
+    /// Optional AccessKit action handler wired to native `accesskit_winit::Adapter` (`DESK-03`, `M8.5`).
     fn on_accesskit_action(&mut self, _surface_id: u64, _req: accesskit::ActionRequest) {}
+    /// Export the current AccessKit semantic tree for `surface_id` (queried lazily only when an OS client attaches, `M8.5`).
+    fn build_accessibility_tree(&self, _surface_id: u64) -> TreeUpdate {
+        let root_id = AkNodeId(1);
+        let mut root = AkNode::new(AkRole::Window);
+        root.set_label(self.title().to_string());
+        TreeUpdate {
+            nodes: vec![(root_id, root)],
+            tree: Some(AkTree::new(root_id)),
+            focus: root_id,
+        }
+    }
+    /// Optional scheduled wake interval (e.g. throttled `on_tick_hz`) so apps sleep via `ControlFlow::WaitUntil` instead of polling (`M8.5`).
+    fn next_redraw_after(&self) -> Option<Duration> {
+        None
+    }
+    /// Non-silent error hook invoked whenever native `wgpu` rendering fails (`M8.5`).
+    fn on_render_error(&mut self, surface_id: u64, message: &str) {
+        eprintln!("[axiom-ui-platform] render error on surface {surface_id}: {message}");
+    }
     /// Optional hook called when a window's `AxiomWgpuRenderer` is initialized or recreated (`M8.2`).
     /// Allows registering custom WGSL materials or external `RenderTexture`s on live desktop windows.
     fn on_renderer_ready(
@@ -665,6 +714,7 @@ pub trait StandaloneUiApp {
 struct WindowGpu {
     surface_id: u64,
     window: Arc<Window>,
+    accesskit: accesskit_winit::Adapter,
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -684,30 +734,38 @@ struct WindowGpu {
 
 struct WinitRunner<A: StandaloneUiApp> {
     app: A,
+    proxy: EventLoopProxy<accesskit_winit::Event>,
     windows: IndexMap<WindowId, WindowGpu>,
     next_surface_id: u64,
     smoke_frames: Option<u32>,
     frames_rendered: u32,
+    next_wake_at: Option<Instant>,
 }
 
 impl<A: StandaloneUiApp> WinitRunner<A> {
     fn create_window_gpu(
         event_loop: &ActiveEventLoop,
+        proxy: &EventLoopProxy<accesskit_winit::Event>,
         title: &str,
         w: u32,
         h: u32,
         visible: bool,
         surface_id: u64,
     ) -> (WindowId, WindowGpu) {
+        // AccessKit requires creating the adapter while the window is initially hidden, then showing it.
         let attrs = WindowAttributes::default()
             .with_title(title)
             .with_inner_size(LogicalSize::new(w as f64, h as f64))
-            .with_visible(visible);
+            .with_visible(false);
         let window = Arc::new(
             event_loop
                 .create_window(attrs)
                 .expect("create winit window"),
         );
+        let accesskit = accesskit_winit::Adapter::with_event_loop_proxy(&window, proxy.clone());
+        if visible {
+            window.set_visible(true);
+        }
         let win_id = window.id();
         let dpi = window.scale_factor() as f32;
         window.set_ime_allowed(true);
@@ -761,6 +819,7 @@ impl<A: StandaloneUiApp> WinitRunner<A> {
             WindowGpu {
                 surface_id,
                 window,
+                accesskit,
                 surface,
                 device,
                 queue,
@@ -781,7 +840,7 @@ impl<A: StandaloneUiApp> WinitRunner<A> {
     }
 }
 
-impl<A: StandaloneUiApp> ApplicationHandler for WinitRunner<A> {
+impl<A: StandaloneUiApp> ApplicationHandler<accesskit_winit::Event> for WinitRunner<A> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if !self.windows.is_empty() {
             return;
@@ -790,8 +849,15 @@ impl<A: StandaloneUiApp> ApplicationHandler for WinitRunner<A> {
         let (w, h) = self.app.initial_size();
         let sid = self.next_surface_id;
         self.next_surface_id += 1;
-        let (wid, mut gpu) =
-            Self::create_window_gpu(event_loop, self.app.title(), w, h, visible, sid);
+        let (wid, mut gpu) = Self::create_window_gpu(
+            event_loop,
+            &self.proxy,
+            self.app.title(),
+            w,
+            h,
+            visible,
+            sid,
+        );
         self.app
             .on_renderer_ready(sid, &gpu.device, &gpu.queue, &mut gpu.renderer);
         gpu.window.request_redraw();
@@ -801,7 +867,7 @@ impl<A: StandaloneUiApp> ApplicationHandler for WinitRunner<A> {
             let sid2 = self.next_surface_id;
             self.next_surface_id += 1;
             let (wid2, mut gpu2) =
-                Self::create_window_gpu(event_loop, &stitle, sw, sh, visible, sid2);
+                Self::create_window_gpu(event_loop, &self.proxy, &stitle, sw, sh, visible, sid2);
             self.app
                 .on_renderer_ready(sid2, &gpu2.device, &gpu2.queue, &mut gpu2.renderer);
             gpu2.window.request_redraw();
@@ -809,7 +875,28 @@ impl<A: StandaloneUiApp> ApplicationHandler for WinitRunner<A> {
         }
     }
 
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: accesskit_winit::Event) {
+        let Some(win) = self.windows.get_mut(&event.window_id) else {
+            return;
+        };
+        let sid = win.surface_id;
+        match event.window_event {
+            accesskit_winit::WindowEvent::InitialTreeRequested => {
+                win.accesskit
+                    .update_if_active(|| self.app.build_accessibility_tree(sid));
+            }
+            accesskit_winit::WindowEvent::ActionRequested(req) => {
+                self.app.on_accesskit_action(sid, req);
+                win.window.request_redraw();
+            }
+            accesskit_winit::WindowEvent::AccessibilityDeactivated => {}
+        }
+    }
+
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if let Some(win) = self.windows.get_mut(&id) {
+            win.accesskit.process_event(&win.window, &event);
+        }
         let mut request_redraw = false;
         match event {
             WindowEvent::CloseRequested => {
@@ -942,7 +1029,7 @@ impl<A: StandaloneUiApp> ApplicationHandler for WinitRunner<A> {
                         }
                         Ime::Commit(_) => {
                             if let Some(c) = committed {
-                                self.app.on_ime_commit(&c);
+                                self.app.on_ime_commit_on_surface(sid, &c);
                             }
                         }
                     }
@@ -999,7 +1086,8 @@ impl<A: StandaloneUiApp> ApplicationHandler for WinitRunner<A> {
         for (title, w, h) in self.app.take_pending_windows() {
             let sid = self.next_surface_id;
             self.next_surface_id += 1;
-            let (wid, mut gpu) = Self::create_window_gpu(event_loop, &title, w, h, visible, sid);
+            let (wid, mut gpu) =
+                Self::create_window_gpu(event_loop, &self.proxy, &title, w, h, visible, sid);
             self.app
                 .on_renderer_ready(sid, &gpu.device, &gpu.queue, &mut gpu.renderer);
             gpu.window.request_redraw();
@@ -1022,11 +1110,23 @@ impl<A: StandaloneUiApp> ApplicationHandler for WinitRunner<A> {
                 self.render_window(event_loop, wid);
             }
         } else if self.app.needs_redraw() {
+            self.next_wake_at = None;
             event_loop.set_control_flow(ControlFlow::Poll);
             for win in self.windows.values() {
                 win.window.request_redraw();
             }
+        } else if let Some(interval) = self.app.next_redraw_after() {
+            let now = Instant::now();
+            let due = self.next_wake_at.get_or_insert(now + interval);
+            if now >= *due {
+                *due = now + interval;
+                for win in self.windows.values() {
+                    win.window.request_redraw();
+                }
+            }
+            event_loop.set_control_flow(ControlFlow::WaitUntil(*due));
         } else {
+            self.next_wake_at = None;
             // Idle desktop efficiency: sleep until OS input/event arrives (`M8.1`)!
             event_loop.set_control_flow(ControlFlow::Wait);
         }
@@ -1069,17 +1169,24 @@ impl<A: StandaloneUiApp> WinitRunner<A> {
         match win.surface.get_current_texture() {
             Ok(frame) => {
                 let vp = UiViewport::full(win.config.width, win.config.height, win.dpi);
-                let _ = win.renderer.render_to_texture(
+                let sid = win.surface_id;
+                let render_res = win.renderer.render_to_texture(
                     &win.device,
                     &win.queue,
                     &frame.texture,
                     vp,
                     &dl,
                     &win.fonts,
-                    Some(Color::rgb(20, 22, 26)),
+                    Some(Color::rgb(16, 19, 25)),
                 );
-                frame.present();
-                self.frames_rendered += 1;
+                if let Err(err) = render_res {
+                    self.app.on_render_error(sid, &err.to_string());
+                } else {
+                    frame.present();
+                    self.frames_rendered += 1;
+                    win.accesskit
+                        .update_if_active(|| self.app.build_accessibility_tree(sid));
+                }
                 if let Some(limit) = self.smoke_frames {
                     if self.frames_rendered >= limit {
                         event_loop.exit();
@@ -1108,7 +1215,8 @@ pub fn run_standalone_window<A: StandaloneUiApp>(
     app: A,
     smoke_frames: Option<u32>,
 ) -> anyhow::Result<()> {
-    let event_loop = EventLoop::new()?;
+    let event_loop = EventLoop::<accesskit_winit::Event>::with_user_event().build()?;
+    let proxy = event_loop.create_proxy();
     event_loop.set_control_flow(if smoke_frames.is_some() {
         ControlFlow::Poll
     } else {
@@ -1116,10 +1224,12 @@ pub fn run_standalone_window<A: StandaloneUiApp>(
     });
     let mut runner = WinitRunner {
         app,
+        proxy,
         windows: IndexMap::new(),
         next_surface_id: 1,
         smoke_frames,
         frames_rendered: 0,
+        next_wake_at: None,
     };
     event_loop.run_app(&mut runner)?;
     Ok(())

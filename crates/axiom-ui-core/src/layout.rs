@@ -161,6 +161,55 @@ pub trait TextMeasurer: Send + Sync {
         font_size: f32,
         max_width: Option<f32>,
     ) -> (f32, f32);
+
+    /// Compute logical caret X offset for a UTF-8 byte offset on a single line (`M8.5`).
+    fn cursor_x_for_byte(
+        &self,
+        text: &str,
+        byte_offset: usize,
+        font_family: &str,
+        font_size: f32,
+        _weight: u16,
+    ) -> f32 {
+        let mut idx = byte_offset.min(text.len());
+        while idx > 0 && !text.is_char_boundary(idx) {
+            idx -= 1;
+        }
+        if idx == 0 {
+            return 0.0;
+        }
+        self.measure_text(&text[..idx], font_family, font_size, None)
+            .0
+    }
+
+    /// Hit-test a logical X offset on a single line, returning the nearest UTF-8 byte boundary (`M8.5`).
+    fn byte_offset_for_x(
+        &self,
+        text: &str,
+        x: f32,
+        font_family: &str,
+        font_size: f32,
+        weight: u16,
+    ) -> usize {
+        if x <= 0.0 || text.is_empty() {
+            return 0;
+        }
+        let mut best_idx = 0usize;
+        let mut best_dist = x.abs();
+        for (idx, ch) in text.char_indices() {
+            let next_idx = idx + ch.len_utf8();
+            let cx = self.cursor_x_for_byte(text, next_idx, font_family, font_size, weight);
+            let dist = (cx - x).abs();
+            if dist < best_dist {
+                best_dist = dist;
+                best_idx = next_idx;
+            }
+            if cx > x + font_size * 2.0 {
+                break;
+            }
+        }
+        best_idx
+    }
 }
 
 /// Deterministic heuristic fallback text measurer when no native font is injected.

@@ -705,6 +705,7 @@ pub struct ReactiveGraph {
     pending_writes: Vec<HostWriteCommand>,
     in_flight_writes: IndexMap<String, TypedValue>,
     in_write_commit: bool,
+    revision: u64,
 }
 
 impl Default for ReactiveGraph {
@@ -722,14 +723,24 @@ impl ReactiveGraph {
             pending_writes: Vec::new(),
             in_flight_writes: IndexMap::new(),
             in_write_commit: false,
+            revision: 0,
         }
+    }
+
+    /// Monotonic input/computed revision counter for O(1) dirty-skip checks (`M8.5`).
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn set_input(&mut self, key: impl Into<String>, value: TypedValue) -> Result<(), UiError> {
         value
             .validate_finite()
             .map_err(|e| UiError::code("invalid_value", e))?;
-        self.inputs.insert(key.into(), value);
+        let k = key.into();
+        if self.inputs.get(&k) != Some(&value) {
+            self.inputs.insert(k, value);
+            self.revision = self.revision.wrapping_add(1);
+        }
         Ok(())
     }
 
@@ -753,6 +764,7 @@ impl ReactiveGraph {
                 compute: Box::new(compute),
             },
         );
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Evaluate all computed nodes strictly in topological order; reject cycles & unknown deps.

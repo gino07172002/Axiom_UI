@@ -350,7 +350,8 @@ impl FontSystem {
         }
     }
 
-    /// Measure caret X position (in logical px) for a UTF-8 byte offset within a single line (`M8.1b`).
+    /// Measure caret X position (in logical px) for a UTF-8 byte offset within a single line (`M8.1b`, `M8.5`).
+    /// Never re-locks `self.state` on fallback paths (`P0` deadlock fix).
     pub fn cursor_x_for_byte(
         &self,
         text: &str,
@@ -364,10 +365,10 @@ impl FontSystem {
             return 0.0;
         }
         let Ok(mut eng) = self.state.lock() else {
-            return clamped as f32 * logical_size * 0.56;
+            return fallback_cursor_x(text, clamped, logical_size);
         };
         if eng.fs.db().faces().next().is_none() {
-            return clamped as f32 * logical_size * 0.56;
+            return fallback_cursor_x(text, clamped, logical_size);
         }
         let fam = map_family(font_family);
         let attrs = Attrs::new().family(fam).weight(Weight(weight));
@@ -377,16 +378,33 @@ impl FontSystem {
         buffer.set_text(text, &attrs, Shaping::Advanced, None);
         buffer.shape_until_scroll(&mut eng.fs, false);
         let cursor = cosmic_text::Cursor::new(0, clamped);
+        let mut line_width: Option<f32> = None;
         for run in buffer.layout_runs() {
             if let Some(x) = run.cursor_position(&cursor) {
                 return x;
             }
+            line_width.get_or_insert(run.line_w);
         }
-        self.shape_line(&text[..clamped], font_family, logical_size, 1.0)
-            .width
+        if clamped >= text.len() {
+            if let Some(w) = line_width {
+                return w;
+            }
+        }
+        // Shape the prefix using the already-locked `eng.fs` — zero nested Mutex locking!
+        let mut prefix_buf = CosmicBuffer::new(&mut eng.fs, metrics);
+        prefix_buf.set_wrap(Wrap::None);
+        prefix_buf.set_text(&text[..clamped], &attrs, Shaping::Advanced, None);
+        prefix_buf.shape_until_scroll(&mut eng.fs, false);
+        prefix_buf
+            .layout_runs()
+            .next()
+            .map(|r| r.line_w)
+            .unwrap_or_else(|| {
+                line_width.unwrap_or_else(|| fallback_cursor_x(text, clamped, logical_size))
+            })
     }
 
-    /// Hit-test a logical `(x, y)` click point inside multi-line text, returning `(line_idx, byte_offset)` (`M8.1b`).
+    /// Hit-test a logical `(x, y)` click point inside multi-line text, returning `(line_idx, byte_offset)` (`M8.1b`, `M8.5`).
     #[allow(clippy::too_many_arguments)]
     pub fn hit_test_text(
         &self,
@@ -398,6 +416,12 @@ impl FontSystem {
         weight: u16,
         max_width_logical: Option<f32>,
     ) -> (usize, usize) {
+        if text.is_empty() || (x <= 0.0 && y <= 0.0) {
+            return (0, 0);
+        }
+        if x <= 0.0 && max_width_logical.is_none() && !text.contains('\n') {
+            return (0, 0);
+        }
         let Ok(mut eng) = self.state.lock() else {
             return (0, 0);
         };
@@ -416,10 +440,15 @@ impl FontSystem {
         buffer.set_size(max_width_logical, None);
         buffer.set_text(text, &attrs, Shaping::Advanced, None);
         buffer.shape_until_scroll(&mut eng.fs, false);
-        if let Some(c) = buffer.hit(x, y) {
+        if let Some(c) = buffer.hit(x.max(0.0), y.max(0.0)) {
             (c.line, c.index)
+        } else if x <= 0.0 {
+            (0, 0)
         } else {
-            (0, text.len())
+            let line_count = text.split('\n').count();
+            let last_line = line_count.saturating_sub(1);
+            let last_len = text.rsplit('\n').next().map(str::len).unwrap_or(0);
+            (last_line, last_len)
         }
     }
 
@@ -435,6 +464,19 @@ fn map_family(font_family: &str) -> Family<'_> {
         "serif" => Family::Serif,
         other => Family::Name(other),
     }
+}
+
+fn fallback_cursor_x(text: &str, clamped: usize, logical_size: f32) -> f32 {
+    text[..clamped]
+        .chars()
+        .map(|c| {
+            if c as u32 > 0x2E7F {
+                logical_size
+            } else {
+                logical_size * 0.56
+            }
+        })
+        .sum()
 }
 
 fn clamp_char_boundary(s: &str, mut idx: usize) -> usize {
@@ -580,5 +622,40 @@ impl TextMeasurer for FontSystem {
     ) -> (f32, f32) {
         let shaped = self.shape_text_styled(text, font_family, font_size, 400, max_width, 1.0);
         (shaped.width.ceil(), shaped.height.ceil())
+    }
+
+    fn cursor_x_for_byte(
+        &self,
+        text: &str,
+        byte_offset: usize,
+        font_family: &str,
+        font_size: f32,
+        weight: u16,
+    ) -> f32 {
+        FontSystem::cursor_x_for_byte(self, text, byte_offset, font_family, font_size, weight)
+    }
+
+    fn byte_offset_for_x(
+        &self,
+        text: &str,
+        x: f32,
+        font_family: &str,
+        font_size: f32,
+        weight: u16,
+    ) -> usize {
+        if x <= 0.0 || text.is_empty() {
+            return 0;
+        }
+        let (_, byte_idx) = FontSystem::hit_test_text(
+            self,
+            text,
+            x,
+            font_size * 0.5,
+            font_family,
+            font_size,
+            weight,
+            None,
+        );
+        clamp_char_boundary(text, byte_idx)
     }
 }

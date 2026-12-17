@@ -13,13 +13,16 @@
 
 use axiom_ui_core::{
     fixed_visible_range, ActionRef, Color, DisplayCmd, DropShadow, FileDialogRequest, FillRule,
-    GradientStop, Length, LinearGradient, PaintFill, PointerButton, Rect, Shape, StrokeStyle,
-    TextAlign, TypedValue, UiKeyEvent, WidgetEventCtx, WidgetPaintCtx, WidgetPaintProvider,
-    WidgetPaintRegistry,
+    GradientStop, HeuristicTextMeasurer, Length, LinearGradient, PaintFill, PointerButton, Rect,
+    Shape, StrokeStyle, TextAlign, TextMeasurer, TypedValue, UiKeyEvent, WidgetEventCtx,
+    WidgetPaintCtx, WidgetPaintProvider, WidgetPaintRegistry,
 };
 use indexmap::IndexMap;
+use std::borrow::Cow;
 use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
+
+static FALLBACK_MEASURER: HeuristicTextMeasurer = HeuristicTextMeasurer;
 
 /// Register the complete standard desktop/game/HMI widget catalog on a `WidgetPaintRegistry` (`M8.2`).
 pub fn register_standard_widgets(reg: &mut WidgetPaintRegistry) {
@@ -143,23 +146,23 @@ impl WidgetPalette {
                 danger: Color::rgb(238, 76, 86),
             },
             _ => Self {
-                // Studio / Modern sleek dark desktop palette
-                bg: Color::rgb(20, 23, 29),
-                surface: Color::rgb(32, 37, 46),
-                surface_alt: Color::rgb(39, 45, 56),
-                surface_hover: Color::rgb(48, 56, 70),
-                surface_pressed: Color::rgb(26, 30, 38),
-                input_bg: Color::rgb(18, 21, 27),
-                border: Color::rgb(58, 66, 80),
-                border_strong: Color::rgb(86, 98, 118),
-                accent: Color::rgb(66, 134, 214),
-                accent_hover: Color::rgb(88, 156, 234),
-                accent_pressed: Color::rgb(48, 110, 186),
-                text: Color::rgb(230, 234, 242),
-                text_muted: Color::rgb(150, 162, 182),
-                success: Color::rgb(62, 196, 128),
-                warning: Color::rgb(234, 168, 52),
-                danger: Color::rgb(224, 76, 84),
+                // Studio / Modern sleek dark desktop palette with stronger surface hierarchy (`M8.5`)
+                bg: Color::rgb(16, 19, 25),
+                surface: Color::rgb(28, 33, 42),
+                surface_alt: Color::rgb(37, 43, 55),
+                surface_hover: Color::rgb(47, 56, 72),
+                surface_pressed: Color::rgb(22, 26, 34),
+                input_bg: Color::rgb(13, 16, 22),
+                border: Color::rgb(58, 68, 84),
+                border_strong: Color::rgb(92, 108, 132),
+                accent: Color::rgb(62, 136, 224),
+                accent_hover: Color::rgb(88, 158, 242),
+                accent_pressed: Color::rgb(44, 110, 192),
+                text: Color::rgb(236, 240, 248),
+                text_muted: Color::rgb(154, 166, 186),
+                success: Color::rgb(58, 200, 132),
+                warning: Color::rgb(238, 174, 54),
+                danger: Color::rgb(228, 76, 86),
             },
         }
     }
@@ -194,6 +197,36 @@ fn prop_bool(props: &IndexMap<String, TypedValue>, key: &str) -> Option<bool> {
         TypedValue::Bool(b) => Some(*b),
         _ => None,
     })
+}
+
+/// Zero-allocation list length helper (`M8.5`, avoids cloning 100k rows on wheel/paint).
+fn prop_list_len(props: &IndexMap<String, TypedValue>, key: &str) -> usize {
+    match props.get(key) {
+        Some(TypedValue::List(items)) => items.len(),
+        Some(TypedValue::String(s)) if !s.is_empty() => s.split('|').count(),
+        _ => 0,
+    }
+}
+
+/// Borrow a single list item by index without cloning the full list (`M8.5`).
+fn prop_list_item_str<'a>(
+    props: &'a IndexMap<String, TypedValue>,
+    key: &str,
+    idx: usize,
+) -> Option<Cow<'a, str>> {
+    match props.get(key) {
+        Some(TypedValue::List(items)) => items.get(idx).map(|item| match item {
+            TypedValue::String(s) | TypedValue::Enum(s) => Cow::Borrowed(s.as_str()),
+            TypedValue::Int(i) => Cow::Owned(i.to_string()),
+            TypedValue::Float(f) => Cow::Owned(format!("{f:.2}")),
+            TypedValue::Bool(b) => Cow::Borrowed(if *b { "true" } else { "false" }),
+            _ => Cow::Borrowed(""),
+        }),
+        Some(TypedValue::String(s)) if !s.is_empty() => {
+            s.split('|').nth(idx).map(|p| Cow::Borrowed(p.trim()))
+        }
+        _ => None,
+    }
 }
 
 fn prop_string_list(props: &IndexMap<String, TypedValue>, key: &str) -> Vec<String> {
@@ -305,17 +338,38 @@ fn prop_label(props: &IndexMap<String, TypedValue>) -> &str {
         .unwrap_or("")
 }
 
-fn truncate_for_width(s: &str, max_px: f32, font_size: f32) -> String {
-    let char_w = (font_size * 0.58).max(4.0);
-    let max_chars = (max_px / char_w).floor().max(3.0) as usize;
-    let count = s.chars().count();
-    if count <= max_chars {
-        s.to_string()
-    } else {
-        let mut out: String = s.chars().take(max_chars.saturating_sub(2)).collect();
-        out.push_str("..");
-        out
+fn truncate_for_width_measured(
+    s: &str,
+    max_px: f32,
+    font_size: f32,
+    weight: u16,
+    font_family: &str,
+    measurer: &dyn TextMeasurer,
+) -> String {
+    if s.is_empty() || max_px <= 8.0 {
+        return String::new();
     }
+    let full_w = measurer.cursor_x_for_byte(s, s.len(), font_family, font_size, weight);
+    if full_w <= max_px {
+        return s.to_string();
+    }
+    let ellipsis = "…";
+    let ell_w =
+        measurer.cursor_x_for_byte(ellipsis, ellipsis.len(), font_family, font_size, weight);
+    let avail = (max_px - ell_w).max(4.0);
+    let mut cut = measurer.byte_offset_for_x(s, avail, font_family, font_size, weight);
+    while cut > 0 && measurer.cursor_x_for_byte(s, cut, font_family, font_size, weight) > avail {
+        cut -= 1;
+        while cut > 0 && !s.is_char_boundary(cut) {
+            cut -= 1;
+        }
+    }
+    if cut == 0 {
+        return ellipsis.to_string();
+    }
+    let mut out = s[..cut].trim_end().to_string();
+    out.push_str(ellipsis);
+    out
 }
 
 fn parse_widget_polygon(raw: &str, rect: Rect) -> Option<Shape> {
@@ -430,6 +484,7 @@ impl WidgetPaintProvider for ButtonWidget {
             theme: "Studio",
             elapsed_time_s: 0.0,
             ime_preedit: "",
+            text_measurer: &FALLBACK_MEASURER,
         };
         self.emit_display_cmds_ctx(&ctx, out);
     }
@@ -501,7 +556,7 @@ impl WidgetPaintProvider for ButtonWidget {
             out,
             label,
             r.x + r.w * 0.5,
-            r.y + (r.h + size * 0.72) * 0.5,
+            r.y + r.h * 0.5,
             size,
             weight,
             color,
@@ -516,18 +571,27 @@ impl WidgetPaintProvider for ButtonWidget {
         ctx: &mut WidgetEventCtx<'_>,
         kind: &str,
         button: PointerButton,
-        x: f32,
-        y: f32,
+        _x: f32,
+        _y: f32,
     ) -> bool {
         if button != PointerButton::Left {
             return false;
         }
-        if kind == "pointerup" && ctx.rect.contains(x, y) {
-            ctx.emit_node_action();
+        if kind == "pointerdown" {
+            ctx.request_capture = Some(true);
             ctx.dirty_paint = true;
             return true;
         }
-        kind == "pointerdown"
+        if kind == "pointerup" {
+            ctx.request_capture = Some(false);
+            ctx.dirty_paint = true;
+            if ctx.press_matched {
+                ctx.emit_node_action();
+                return true;
+            }
+            return true;
+        }
+        false
     }
 
     fn on_key(&self, ctx: &mut WidgetEventCtx<'_>, key: &UiKeyEvent) -> bool {
@@ -622,6 +686,7 @@ impl WidgetPaintProvider for CheckboxWidget {
             theme: "Studio",
             elapsed_time_s: 0.0,
             ime_preedit: "",
+            text_measurer: &FALLBACK_MEASURER,
         };
         self.emit_display_cmds_ctx(&ctx, out);
     }
@@ -686,7 +751,7 @@ impl WidgetPaintProvider for CheckboxWidget {
                     out,
                     label,
                     track.right() + 10.0,
-                    cy + size * 0.35,
+                    cy,
                     size,
                     400,
                     text_col,
@@ -744,7 +809,7 @@ impl WidgetPaintProvider for CheckboxWidget {
                     out,
                     label,
                     bx.right() + 8.0,
-                    cy + size * 0.35,
+                    cy,
                     size,
                     400,
                     text_col,
@@ -761,14 +826,14 @@ impl WidgetPaintProvider for CheckboxWidget {
         ctx: &mut WidgetEventCtx<'_>,
         kind: &str,
         button: PointerButton,
-        x: f32,
-        y: f32,
+        _x: f32,
+        _y: f32,
     ) -> bool {
-        if button == PointerButton::Left && kind == "pointerup" && ctx.rect.contains(x, y) {
+        if button == PointerButton::Left && kind == "pointerup" && ctx.press_matched {
             self.toggle(ctx);
             return true;
         }
-        kind == "pointerdown"
+        button == PointerButton::Left && kind == "pointerdown"
     }
 
     fn on_key(&self, ctx: &mut WidgetEventCtx<'_>, key: &UiKeyEvent) -> bool {
@@ -847,6 +912,7 @@ impl WidgetPaintProvider for RadioButtonWidget {
             theme: "Studio",
             elapsed_time_s: 0.0,
             ime_preedit: "",
+            text_measurer: &FALLBACK_MEASURER,
         };
         self.emit_display_cmds_ctx(&ctx, out);
     }
@@ -885,7 +951,7 @@ impl WidgetPaintProvider for RadioButtonWidget {
             out,
             label,
             cx + 16.0,
-            cy + size * 0.35,
+            cy,
             size,
             400,
             prop_color(ctx.props, "color").unwrap_or(pal.text),
@@ -900,10 +966,10 @@ impl WidgetPaintProvider for RadioButtonWidget {
         ctx: &mut WidgetEventCtx<'_>,
         kind: &str,
         button: PointerButton,
-        x: f32,
-        y: f32,
+        _x: f32,
+        _y: f32,
     ) -> bool {
-        if button == PointerButton::Left && kind == "pointerup" && ctx.rect.contains(x, y) {
+        if button == PointerButton::Left && kind == "pointerup" && ctx.press_matched {
             let label = prop_str(ctx.props, "text")
                 .unwrap_or("selected")
                 .to_string();
@@ -914,7 +980,7 @@ impl WidgetPaintProvider for RadioButtonWidget {
             ctx.dirty_paint = true;
             return true;
         }
-        kind == "pointerdown"
+        button == PointerButton::Left && kind == "pointerdown"
     }
 }
 
@@ -1004,6 +1070,7 @@ impl WidgetPaintProvider for SliderWidget {
             theme: "Studio",
             elapsed_time_s: 0.0,
             ime_preedit: "",
+            text_measurer: &FALLBACK_MEASURER,
         };
         self.emit_display_cmds_ctx(&ctx, out);
     }
@@ -1071,7 +1138,7 @@ impl WidgetPaintProvider for SliderWidget {
             out,
             readout,
             ctx.rect.right() - 4.0,
-            cy + 4.5,
+            cy,
             12.0,
             500,
             pal.text_muted,
@@ -1228,7 +1295,9 @@ impl InputWidget {
             .insert("caret".into(), TypedValue::Int(caret as i64));
         ctx.state
             .insert("sel_anchor".into(), TypedValue::Int(anchor as i64));
-        ctx.propose_bind_write(TypedValue::String(new_text));
+        if prev != new_text {
+            ctx.propose_bind_write(TypedValue::String(new_text));
+        }
         ctx.dirty_paint = true;
     }
 
@@ -1295,6 +1364,31 @@ impl WidgetPaintProvider for InputWidget {
         ))
     }
 
+    fn ime_cursor_area_measured(
+        &self,
+        rect: Rect,
+        props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+        measurer: &dyn TextMeasurer,
+    ) -> Option<Rect> {
+        let text = Self::current_text(props, state);
+        let caret = clamp_boundary(
+            &text,
+            state
+                .get("caret")
+                .and_then(TypedValue::as_f64)
+                .map(|n| n as usize)
+                .unwrap_or(text.len()),
+        );
+        let cx = rect.x + 8.0 + measurer.cursor_x_for_byte(&text, caret, "sans", 13.0, 400);
+        Some(Rect::new(
+            cx.min(rect.right() - 4.0),
+            rect.y + 4.0,
+            2.0,
+            rect.h - 8.0,
+        ))
+    }
+
     fn emit_display_cmds(
         &self,
         rect: Rect,
@@ -1315,6 +1409,7 @@ impl WidgetPaintProvider for InputWidget {
             theme: "Studio",
             elapsed_time_s: 0.0,
             ime_preedit: "",
+            text_measurer: &FALLBACK_MEASURER,
         };
         self.emit_display_cmds_ctx(&ctx, out);
     }
@@ -1364,14 +1459,19 @@ impl WidgetPaintProvider for InputWidget {
         );
 
         let mut inner = Vec::new();
-        let char_w = size * 0.56;
-        let baseline_y = ctx.rect.y + (ctx.rect.h + size * 0.72) * 0.5;
+        let baseline_y = ctx.rect.y + ctx.rect.h * 0.5;
         let tx = ctx.rect.x + 8.0;
 
         if ctx.focused && caret != anchor {
             let (lo, hi) = (caret.min(anchor), caret.max(anchor));
-            let x0 = tx + text[..lo].chars().count() as f32 * char_w;
-            let x1 = tx + text[..hi].chars().count() as f32 * char_w;
+            let x0 = tx
+                + ctx
+                    .text_measurer
+                    .cursor_x_for_byte(&text, lo, fam, size, 400);
+            let x1 = tx
+                + ctx
+                    .text_measurer
+                    .cursor_x_for_byte(&text, hi, fam, size, 400);
             push_rect(
                 &mut inner,
                 Rect::new(x0, ctx.rect.y + 4.0, (x1 - x0).max(2.0), ctx.rect.h - 8.0),
@@ -1404,7 +1504,7 @@ impl WidgetPaintProvider for InputWidget {
         } else {
             push_text(
                 &mut inner,
-                display_str,
+                display_str.clone(),
                 tx,
                 baseline_y,
                 size,
@@ -1417,15 +1517,26 @@ impl WidgetPaintProvider for InputWidget {
         }
 
         if ctx.focused {
-            let pre_chars = ctx.ime_preedit.chars().count();
-            let caret_x = tx + (text[..caret].chars().count() + pre_chars) as f32 * char_w;
+            let caret_byte_in_display = caret + ctx.ime_preedit.len();
+            let caret_x = tx
+                + ctx.text_measurer.cursor_x_for_byte(
+                    &display_str,
+                    caret_byte_in_display,
+                    fam,
+                    size,
+                    400,
+                );
             if !ctx.ime_preedit.is_empty() {
-                let px0 = tx + text[..caret].chars().count() as f32 * char_w;
+                let px0 = tx
+                    + ctx
+                        .text_measurer
+                        .cursor_x_for_byte(&display_str, caret, fam, size, 400);
+                let ul_y = baseline_y + size * 0.48;
                 inner.push(DisplayCmd::DrawLine {
                     x1: px0,
-                    y1: baseline_y + 2.0,
+                    y1: ul_y,
                     x2: caret_x,
-                    y2: baseline_y + 2.0,
+                    y2: ul_y,
                     stroke: StrokeStyle {
                         color: pal.accent_hover,
                         width: 1.5,
@@ -1467,12 +1578,11 @@ impl WidgetPaintProvider for InputWidget {
         if button == PointerButton::Left && kind == "pointerdown" {
             let (text, _, _) = Self::sync_from_props(ctx);
             let size = prop_f32(ctx.props, "font").unwrap_or(13.0);
-            let char_idx = (((x - (ctx.rect.x + 8.0)).max(0.0)) / (size * 0.56)).round() as usize;
-            let byte_idx = text
-                .char_indices()
-                .nth(char_idx)
-                .map(|(i, _)| i)
-                .unwrap_or(text.len());
+            let fam = prop_str(ctx.props, "font_family").unwrap_or("sans");
+            let rel_x = (x - (ctx.rect.x + 8.0)).max(0.0);
+            let byte_idx = ctx
+                .text_measurer
+                .byte_offset_for_x(&text, rel_x, fam, size, 400);
             ctx.state
                 .insert("caret".into(), TypedValue::Int(byte_idx as i64));
             ctx.state
@@ -1620,10 +1730,59 @@ impl WidgetPaintProvider for InputWidget {
 struct TextAreaWidget;
 
 impl TextAreaWidget {
+    fn doc_key(props: &IndexMap<String, TypedValue>) -> Option<&str> {
+        prop_str(props, "doc_id").filter(|s| !s.is_empty())
+    }
+
+    fn undo_key(props: &IndexMap<String, TypedValue>) -> String {
+        match Self::doc_key(props) {
+            Some(id) => format!("__undo:{id}"),
+            None => "undo_stack".to_string(),
+        }
+    }
+
+    fn redo_key(props: &IndexMap<String, TypedValue>) -> String {
+        match Self::doc_key(props) {
+            Some(id) => format!("__redo:{id}"),
+            None => "redo_stack".to_string(),
+        }
+    }
+
+    fn caret_key(props: &IndexMap<String, TypedValue>) -> String {
+        match Self::doc_key(props) {
+            Some(id) => format!("__caret:{id}"),
+            None => "caret".to_string(),
+        }
+    }
+
+    fn anchor_key(props: &IndexMap<String, TypedValue>) -> String {
+        match Self::doc_key(props) {
+            Some(id) => format!("__anchor:{id}"),
+            None => "sel_anchor".to_string(),
+        }
+    }
+
+    fn scroll_key(props: &IndexMap<String, TypedValue>) -> String {
+        match Self::doc_key(props) {
+            Some(id) => format!("__scroll:{id}"),
+            None => "scroll_y".to_string(),
+        }
+    }
+
     fn current_text(
         props: &IndexMap<String, TypedValue>,
         state: &IndexMap<String, TypedValue>,
     ) -> String {
+        let cur_doc = Self::doc_key(props);
+        let last_doc = state.get("__last_doc_id").and_then(|v| match v {
+            TypedValue::String(s) => Some(s.as_str()),
+            _ => None,
+        });
+        if cur_doc != last_doc {
+            if let Some(TypedValue::String(pv)) = props.get("value") {
+                return pv.clone();
+            }
+        }
         if let Some(TypedValue::String(pv)) = props.get("value") {
             let last_prop = state.get("__last_prop").and_then(|v| match v {
                 TypedValue::String(s) => Some(s.as_str()),
@@ -1643,6 +1802,12 @@ impl TextAreaWidget {
     }
 
     fn sync_from_props(ctx: &mut WidgetEventCtx<'_>) -> (String, usize, usize) {
+        let cur_doc = Self::doc_key(ctx.props).map(String::from);
+        let last_doc = ctx.state.get("__last_doc_id").and_then(|v| match v {
+            TypedValue::String(s) => Some(s.clone()),
+            _ => None,
+        });
+        let doc_switched = cur_doc != last_doc;
         let prop_val = ctx.props.get("value").and_then(|v| match v {
             TypedValue::String(s) => Some(s.clone()),
             _ => None,
@@ -1652,19 +1817,43 @@ impl TextAreaWidget {
             _ => None,
         });
         let mut text = Self::current_text(ctx.props, ctx.state);
-        if let Some(pv) = prop_val {
+        if doc_switched {
+            if let Some(ref did) = cur_doc {
+                ctx.state
+                    .insert("__last_doc_id".into(), TypedValue::String(did.clone()));
+            } else {
+                ctx.state.shift_remove("__last_doc_id");
+            }
+            if let Some(ref pv) = prop_val {
+                text = pv.clone();
+                ctx.state
+                    .insert("text".into(), TypedValue::String(pv.clone()));
+                ctx.state
+                    .insert("__last_prop".into(), TypedValue::String(pv.clone()));
+            }
+        } else if let Some(pv) = prop_val {
             if last_prop.as_deref() != Some(pv.as_str()) {
                 text = pv.clone();
                 ctx.state
                     .insert("text".into(), TypedValue::String(pv.clone()));
                 ctx.state
                     .insert("__last_prop".into(), TypedValue::String(pv));
+                // Without `doc_id`, an external replacement of `value` resets undo/redo so
+                // snapshots from a previous buffer can NEVER leak into the new buffer (`P0` fix)!
+                if cur_doc.is_none() {
+                    ctx.state
+                        .insert("undo_stack".into(), TypedValue::List(Vec::new()));
+                    ctx.state
+                        .insert("redo_stack".into(), TypedValue::List(Vec::new()));
+                }
             }
         }
+        let ck = Self::caret_key(ctx.props);
+        let ak = Self::anchor_key(ctx.props);
         let caret = clamp_boundary(
             &text,
             ctx.state
-                .get("caret")
+                .get(&ck)
                 .and_then(TypedValue::as_f64)
                 .map(|n| n as usize)
                 .unwrap_or(text.len()),
@@ -1672,7 +1861,7 @@ impl TextAreaWidget {
         let anchor = clamp_boundary(
             &text,
             ctx.state
-                .get("sel_anchor")
+                .get(&ak)
                 .and_then(TypedValue::as_f64)
                 .map(|n| n as usize)
                 .unwrap_or(caret),
@@ -1712,6 +1901,108 @@ impl TextAreaWidget {
         line_start + byte_off
     }
 
+    /// Build visual wrapped rows `(logical_line_idx, byte_start_in_text, byte_end_in_text, is_first_wrap)`
+    /// using the SAME `TextMeasurer` as rendering (`M8.5`).
+    fn build_visual_lines(
+        text: &str,
+        wrap_width: Option<f32>,
+        fam: &str,
+        size: f32,
+        measurer: &dyn TextMeasurer,
+    ) -> Vec<(usize, usize, usize, bool)> {
+        let mut out = Vec::new();
+        let mut byte_cursor = 0usize;
+        for (li, line) in text.split('\n').enumerate() {
+            let line_start = byte_cursor;
+            let line_end = line_start + line.len();
+            byte_cursor = line_end + 1;
+
+            let Some(max_w) = wrap_width.filter(|&w| w > size * 2.0) else {
+                out.push((li, line_start, line_end, true));
+                continue;
+            };
+            if line.is_empty()
+                || measurer.cursor_x_for_byte(line, line.len(), fam, size, 400) <= max_w
+            {
+                out.push((li, line_start, line_end, true));
+                continue;
+            }
+            let mut seg_start = 0usize;
+            let mut first = true;
+            while seg_start < line.len() {
+                let rem = &line[seg_start..];
+                if measurer.cursor_x_for_byte(rem, rem.len(), fam, size, 400) <= max_w {
+                    out.push((li, line_start + seg_start, line_end, first));
+                    break;
+                }
+                let mut cut = measurer.byte_offset_for_x(rem, max_w, fam, size, 400);
+                while cut > 0 && measurer.cursor_x_for_byte(rem, cut, fam, size, 400) > max_w {
+                    cut -= 1;
+                    while cut > 0 && !rem.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                }
+                if cut == 0 {
+                    cut = rem.chars().next().map(char::len_utf8).unwrap_or(1);
+                } else if let Some(sp) = rem[..cut].rfind(' ') {
+                    if sp > 0 {
+                        cut = sp + 1;
+                    }
+                }
+                out.push((
+                    li,
+                    line_start + seg_start,
+                    line_start + seg_start + cut,
+                    first,
+                ));
+                seg_start += cut;
+                first = false;
+            }
+        }
+        if out.is_empty() {
+            out.push((0, 0, 0, true));
+        }
+        out
+    }
+
+    fn syntax_line_color(line: &str, syntax: &str, default_col: Color) -> Color {
+        let trimmed = line.trim_start();
+        if syntax.is_empty() || syntax == "plain" {
+            return default_col;
+        }
+        if trimmed.starts_with("//") || trimmed.starts_with('#') {
+            return Color::rgb(112, 168, 128);
+        }
+        if syntax == "rust" {
+            if trimmed.starts_with("fn ")
+                || trimmed.starts_with("pub ")
+                || trimmed.starts_with("struct ")
+                || trimmed.starts_with("impl ")
+                || trimmed.starts_with("use ")
+                || trimmed.starts_with("let ")
+                || trimmed.starts_with("return ")
+                || trimmed.starts_with("if ")
+                || trimmed.starts_with("for ")
+            {
+                return Color::rgb(138, 186, 255);
+            }
+        } else if syntax == "aul" {
+            if trimmed.starts_with("use ")
+                || trimmed.starts_with("style ")
+                || trimmed.starts_with("component ")
+                || trimmed.starts_with("behavior ")
+            {
+                return Color::rgb(214, 158, 255);
+            }
+            if trimmed.contains("->") || trimmed.contains("<->") {
+                return Color::rgb(136, 214, 232);
+            }
+        } else if syntax == "markdown" && trimmed.starts_with("- ") {
+            return Color::rgb(154, 216, 184);
+        }
+        default_col
+    }
+
     fn commit(
         ctx: &mut WidgetEventCtx<'_>,
         prev: &str,
@@ -1720,8 +2011,12 @@ impl TextAreaWidget {
         anchor: usize,
         push_undo: bool,
     ) {
+        let uk = Self::undo_key(ctx.props);
+        let rk = Self::redo_key(ctx.props);
+        let ck = Self::caret_key(ctx.props);
+        let ak = Self::anchor_key(ctx.props);
         if push_undo && prev != new_text {
-            let mut undo = match ctx.state.get("undo_stack") {
+            let mut undo = match ctx.state.get(&uk) {
                 Some(TypedValue::List(l)) => l.clone(),
                 _ => Vec::new(),
             };
@@ -1729,10 +2024,8 @@ impl TextAreaWidget {
             if undo.len() > 128 {
                 undo.remove(0);
             }
-            ctx.state
-                .insert("undo_stack".into(), TypedValue::List(undo));
-            ctx.state
-                .insert("redo_stack".into(), TypedValue::List(Vec::new()));
+            ctx.state.insert(uk, TypedValue::List(undo));
+            ctx.state.insert(rk, TypedValue::List(Vec::new()));
         }
         let (ln, col) = Self::line_col_for_byte(&new_text, caret);
         let line_count = new_text.split('\n').count();
@@ -1746,11 +2039,15 @@ impl TextAreaWidget {
             .insert("text".into(), TypedValue::String(new_text.clone()));
         ctx.state
             .insert("__last_prop".into(), TypedValue::String(new_text.clone()));
+        ctx.state.insert(ck, TypedValue::Int(caret as i64));
+        ctx.state.insert(ak, TypedValue::Int(anchor as i64));
         ctx.state
             .insert("caret".into(), TypedValue::Int(caret as i64));
         ctx.state
             .insert("sel_anchor".into(), TypedValue::Int(anchor as i64));
-        ctx.propose_bind_write(TypedValue::String(new_text));
+        if prev != new_text {
+            ctx.propose_bind_write(TypedValue::String(new_text));
+        }
         ctx.dirty_paint = true;
     }
 
@@ -1809,6 +2106,7 @@ impl WidgetPaintProvider for TextAreaWidget {
             theme: "Studio",
             elapsed_time_s: 0.0,
             ime_preedit: "",
+            text_measurer: &FALLBACK_MEASURER,
         };
         self.emit_display_cmds_ctx(&ctx, out);
     }
@@ -1834,20 +2132,27 @@ impl WidgetPaintProvider for TextAreaWidget {
         );
 
         let text = Self::current_text(ctx.props, ctx.state);
-        let size = prop_f32(ctx.props, "font").unwrap_or(13.0);
-        let line_h = (size * 1.5).ceil();
+        let size = prop_f32(ctx.props, "font").unwrap_or(13.0).clamp(9.0, 32.0);
+        let line_h = (size * 1.54).ceil();
         let fam = prop_str(ctx.props, "font_family").unwrap_or("monospace");
-        let char_w = size * 0.60;
-        let gutter_w = 42.0;
+        let syntax = prop_str(ctx.props, "syntax").unwrap_or("");
+        let find_q = prop_str(ctx.props, "find_query").unwrap_or("");
+        let find_q_lower = find_q.to_ascii_lowercase();
+        let wrap = prop_bool(ctx.props, "wrap").unwrap_or(false);
+        let gutter_w = 44.0;
+        let sk = Self::scroll_key(ctx.props);
+        let ck = Self::caret_key(ctx.props);
+        let ak = Self::anchor_key(ctx.props);
         let scroll_y = ctx
             .state
-            .get("scroll_y")
+            .get(&sk)
+            .or_else(|| ctx.state.get("scroll_y"))
             .and_then(TypedValue::as_f64)
             .unwrap_or(0.0) as f32;
         let caret = clamp_boundary(
             &text,
             ctx.state
-                .get("caret")
+                .get(&ck)
                 .and_then(TypedValue::as_f64)
                 .map(|n| n as usize)
                 .unwrap_or(text.len()),
@@ -1855,13 +2160,22 @@ impl WidgetPaintProvider for TextAreaWidget {
         let anchor = clamp_boundary(
             &text,
             ctx.state
-                .get("sel_anchor")
+                .get(&ak)
                 .and_then(TypedValue::as_f64)
                 .map(|n| n as usize)
                 .unwrap_or(caret),
         );
-        let (caret_line, caret_col) = Self::line_col_for_byte(&text, caret);
         let (sel_lo, sel_hi) = (caret.min(anchor), caret.max(anchor));
+        let wrap_w = if wrap {
+            Some((ctx.rect.w - gutter_w - 24.0).max(80.0))
+        } else {
+            None
+        };
+        let visual_lines = Self::build_visual_lines(&text, wrap_w, fam, size, ctx.text_measurer);
+        let caret_vis_idx = visual_lines
+            .iter()
+            .position(|&(_, s, e, _)| caret >= s && caret <= e)
+            .unwrap_or(visual_lines.len().saturating_sub(1));
 
         let mut inner = Vec::new();
         // Gutter background
@@ -1885,18 +2199,15 @@ impl WidgetPaintProvider for TextAreaWidget {
         });
 
         let text_x = ctx.rect.x + gutter_w + 10.0;
-        let mut byte_cursor = 0usize;
-        let lines: Vec<&str> = text.split('\n').collect();
-        for (li, line) in lines.iter().enumerate() {
-            let ly = ctx.rect.y + 8.0 + li as f32 * line_h - scroll_y;
-            let line_start = byte_cursor;
-            let line_end = line_start + line.len();
-            byte_cursor = line_end + 1;
-
+        let base_text_col = prop_color(ctx.props, "color").unwrap_or(pal.text);
+        for (vi, &(li, line_start, line_end, is_first_wrap)) in visual_lines.iter().enumerate() {
+            let ly = ctx.rect.y + 8.0 + vi as f32 * line_h - scroll_y;
             if ly + line_h < ctx.rect.y || ly > ctx.rect.bottom() {
                 continue;
             }
-            if ctx.focused && li == caret_line {
+            let line = &text[line_start..line_end];
+            let is_caret_row = ctx.focused && vi == caret_vis_idx;
+            if is_caret_row {
                 push_rect(
                     &mut inner,
                     Rect::new(
@@ -1906,17 +2217,57 @@ impl WidgetPaintProvider for TextAreaWidget {
                         line_h,
                     ),
                     0.0,
-                    Some(PaintFill::Solid(with_alpha(pal.accent, 24))),
+                    Some(PaintFill::Solid(with_alpha(pal.accent, 26))),
                     None,
                     None,
                 );
             }
-            // Selection highlight on this line
+            // Find-query highlights on this visual line
+            if !find_q_lower.is_empty() {
+                let line_lower = line.to_ascii_lowercase();
+                let mut search_from = 0usize;
+                while let Some(pos) = line_lower[search_from..].find(&find_q_lower) {
+                    let m0 = search_from + pos;
+                    let m1 = (m0 + find_q_lower.len()).min(line.len());
+                    if line.is_char_boundary(m0) && line.is_char_boundary(m1) {
+                        let hx0 = text_x
+                            + ctx
+                                .text_measurer
+                                .cursor_x_for_byte(line, m0, fam, size, 400);
+                        let hx1 = text_x
+                            + ctx
+                                .text_measurer
+                                .cursor_x_for_byte(line, m1, fam, size, 400);
+                        push_rect(
+                            &mut inner,
+                            Rect::new(hx0, ly + 2.0, (hx1 - hx0).max(4.0), line_h - 4.0),
+                            2.0,
+                            Some(PaintFill::Solid(with_alpha(pal.warning, 95))),
+                            Some(StrokeStyle {
+                                color: with_alpha(pal.warning, 190),
+                                width: 1.0,
+                            }),
+                            None,
+                        );
+                    }
+                    search_from = m1.max(search_from + 1);
+                    if search_from >= line_lower.len() {
+                        break;
+                    }
+                }
+            }
+            // Selection highlight on this visual line using REAL shaped glyph offsets!
             if ctx.focused && sel_lo != sel_hi && sel_hi > line_start && sel_lo <= line_end {
-                let s0 = sel_lo.max(line_start) - line_start;
-                let s1 = sel_hi.min(line_end) - line_start;
-                let x0 = text_x + line[..clamp_boundary(line, s0)].chars().count() as f32 * char_w;
-                let x1 = text_x + line[..clamp_boundary(line, s1)].chars().count() as f32 * char_w;
+                let s0 = clamp_boundary(line, sel_lo.max(line_start) - line_start);
+                let s1 = clamp_boundary(line, sel_hi.min(line_end) - line_start);
+                let x0 = text_x
+                    + ctx
+                        .text_measurer
+                        .cursor_x_for_byte(line, s0, fam, size, 400);
+                let x1 = text_x
+                    + ctx
+                        .text_measurer
+                        .cursor_x_for_byte(line, s1, fam, size, 400);
                 push_rect(
                     &mut inner,
                     Rect::new(x0, ly + 1.0, (x1 - x0).max(4.0), line_h - 2.0),
@@ -1926,36 +2277,79 @@ impl WidgetPaintProvider for TextAreaWidget {
                     None,
                 );
             }
+            if is_first_wrap {
+                push_text(
+                    &mut inner,
+                    format!("{}", li + 1),
+                    ctx.rect.x + gutter_w - 8.0,
+                    ly + line_h * 0.5,
+                    size * 0.86,
+                    400,
+                    if is_caret_row {
+                        pal.text
+                    } else {
+                        pal.text_muted
+                    },
+                    TextAlign::Right,
+                    Some(gutter_w - 8.0),
+                    "monospace",
+                );
+            }
+            let display_line: Cow<'_, str> = if is_caret_row && !ctx.ime_preedit.is_empty() {
+                let rel = clamp_boundary(line, caret.saturating_sub(line_start));
+                Cow::Owned(format!(
+                    "{}{}{}",
+                    &line[..rel],
+                    ctx.ime_preedit,
+                    &line[rel..]
+                ))
+            } else {
+                Cow::Borrowed(line)
+            };
+            let line_col = Self::syntax_line_color(line, syntax, base_text_col);
             push_text(
                 &mut inner,
-                format!("{}", li + 1),
-                ctx.rect.x + gutter_w - 8.0,
-                ly + size * 1.02,
-                size * 0.88,
-                400,
-                if li == caret_line && ctx.focused {
-                    pal.text
-                } else {
-                    pal.text_muted
-                },
-                TextAlign::Right,
-                Some(gutter_w - 8.0),
-                "monospace",
-            );
-            push_text(
-                &mut inner,
-                *line,
+                display_line.as_ref(),
                 text_x,
-                ly + size * 1.02,
+                ly + line_h * 0.5,
                 size,
                 400,
-                prop_color(ctx.props, "color").unwrap_or(pal.text),
+                line_col,
                 TextAlign::Left,
                 None,
                 fam,
             );
-            if ctx.focused && li == caret_line {
-                let cx = text_x + caret_col as f32 * char_w;
+            if is_caret_row {
+                let rel = clamp_boundary(line, caret.saturating_sub(line_start));
+                let caret_byte = rel + ctx.ime_preedit.len();
+                let cx = text_x
+                    + ctx.text_measurer.cursor_x_for_byte(
+                        display_line.as_ref(),
+                        caret_byte,
+                        fam,
+                        size,
+                        400,
+                    );
+                if !ctx.ime_preedit.is_empty() {
+                    let px0 = text_x
+                        + ctx.text_measurer.cursor_x_for_byte(
+                            display_line.as_ref(),
+                            rel,
+                            fam,
+                            size,
+                            400,
+                        );
+                    inner.push(DisplayCmd::DrawLine {
+                        x1: px0,
+                        y1: ly + line_h - 3.0,
+                        x2: cx,
+                        y2: ly + line_h - 3.0,
+                        stroke: StrokeStyle {
+                            color: pal.accent_hover,
+                            width: 1.5,
+                        },
+                    });
+                }
                 inner.push(DisplayCmd::DrawLine {
                     x1: cx,
                     y1: ly + 2.0,
@@ -1970,7 +2364,7 @@ impl WidgetPaintProvider for TextAreaWidget {
         }
 
         // Scrollbar thumb when content overflows
-        let content_h = lines.len() as f32 * line_h + 16.0;
+        let content_h = visual_lines.len() as f32 * line_h + 16.0;
         if content_h > ctx.rect.h {
             let thumb_h = (ctx.rect.h * (ctx.rect.h / content_h)).clamp(24.0, ctx.rect.h - 8.0);
             let max_scroll = (content_h - ctx.rect.h).max(1.0);
@@ -1979,9 +2373,9 @@ impl WidgetPaintProvider for TextAreaWidget {
                 + (scroll_y / max_scroll).clamp(0.0, 1.0) * (ctx.rect.h - thumb_h - 8.0);
             push_rect(
                 &mut inner,
-                Rect::new(ctx.rect.right() - 7.0, ty, 5.0, thumb_h),
-                2.5,
-                Some(PaintFill::Solid(with_alpha(pal.border_strong, 180))),
+                Rect::new(ctx.rect.right() - 8.0, ty, 6.0, thumb_h),
+                3.0,
+                Some(PaintFill::Solid(with_alpha(pal.border_strong, 200))),
                 None,
                 None,
             );
@@ -2009,18 +2403,40 @@ impl WidgetPaintProvider for TextAreaWidget {
     ) -> bool {
         if button == PointerButton::Left && kind == "pointerdown" {
             let (text, _, _) = Self::sync_from_props(ctx);
-            let size = prop_f32(ctx.props, "font").unwrap_or(13.0);
-            let line_h = (size * 1.5).ceil();
+            let size = prop_f32(ctx.props, "font").unwrap_or(13.0).clamp(9.0, 32.0);
+            let line_h = (size * 1.54).ceil();
+            let fam = prop_str(ctx.props, "font_family").unwrap_or("monospace");
+            let wrap = prop_bool(ctx.props, "wrap").unwrap_or(false);
+            let gutter_w = 44.0;
+            let wrap_w = if wrap {
+                Some((ctx.rect.w - gutter_w - 24.0).max(80.0))
+            } else {
+                None
+            };
+            let sk = Self::scroll_key(ctx.props);
             let scroll_y = ctx
                 .state
-                .get("scroll_y")
+                .get(&sk)
+                .or_else(|| ctx.state.get("scroll_y"))
                 .and_then(TypedValue::as_f64)
                 .unwrap_or(0.0) as f32;
-            let line_idx =
+            let visual_lines =
+                Self::build_visual_lines(&text, wrap_w, fam, size, ctx.text_measurer);
+            let vis_idx =
                 (((y - (ctx.rect.y + 8.0) + scroll_y).max(0.0)) / line_h).floor() as usize;
-            let col_idx = (((x - (ctx.rect.x + 52.0)).max(0.0)) / (size * 0.60)).round() as usize;
-            let byte_idx = Self::byte_for_line_col(&text, line_idx, col_idx);
+            let vis_idx = vis_idx.min(visual_lines.len().saturating_sub(1));
+            let (_, seg_start, seg_end, _) = visual_lines[vis_idx];
+            let seg = &text[seg_start..seg_end];
+            let rel_x = (x - (ctx.rect.x + gutter_w + 10.0)).max(0.0);
+            let rel_byte = ctx
+                .text_measurer
+                .byte_offset_for_x(seg, rel_x, fam, size, 400);
+            let byte_idx = (seg_start + rel_byte).min(text.len());
             let (ln, col) = Self::line_col_for_byte(&text, byte_idx);
+            let ck = Self::caret_key(ctx.props);
+            let ak = Self::anchor_key(ctx.props);
+            ctx.state.insert(ck, TypedValue::Int(byte_idx as i64));
+            ctx.state.insert(ak, TypedValue::Int(byte_idx as i64));
             ctx.state
                 .insert("caret".into(), TypedValue::Int(byte_idx as i64));
             ctx.state
@@ -2036,12 +2452,15 @@ impl WidgetPaintProvider for TextAreaWidget {
     }
 
     fn on_wheel(&self, ctx: &mut WidgetEventCtx<'_>, _dx: f32, dy: f32) -> bool {
+        let sk = Self::scroll_key(ctx.props);
         let cur = ctx
             .state
-            .get("scroll_y")
+            .get(&sk)
+            .or_else(|| ctx.state.get("scroll_y"))
             .and_then(TypedValue::as_f64)
             .unwrap_or(0.0);
         let next = (cur - dy as f64).max(0.0);
+        ctx.state.insert(sk, TypedValue::Float(next));
         ctx.state.insert("scroll_y".into(), TypedValue::Float(next));
         ctx.dirty_paint = true;
         true
@@ -2056,10 +2475,16 @@ impl WidgetPaintProvider for TextAreaWidget {
         let (mut text, caret, anchor) = Self::sync_from_props(ctx);
         let prev = text.clone();
         let (lo, hi) = (caret.min(anchor), caret.max(anchor));
+        let uk = Self::undo_key(ctx.props);
+        let rk = Self::redo_key(ctx.props);
+        let ck = Self::caret_key(ctx.props);
+        let ak = Self::anchor_key(ctx.props);
 
         if key.modifiers.ctrl {
             match key.key.to_ascii_lowercase().as_str() {
                 "a" => {
+                    ctx.state.insert(ak, TypedValue::Int(0));
+                    ctx.state.insert(ck, TypedValue::Int(text.len() as i64));
                     ctx.state.insert("sel_anchor".into(), TypedValue::Int(0));
                     ctx.state
                         .insert("caret".into(), TypedValue::Int(text.len() as i64));
@@ -2086,17 +2511,15 @@ impl WidgetPaintProvider for TextAreaWidget {
                     return true;
                 }
                 "z" => {
-                    if let Some(TypedValue::List(mut undo)) = ctx.state.get("undo_stack").cloned() {
+                    if let Some(TypedValue::List(mut undo)) = ctx.state.get(&uk).cloned() {
                         if let Some(TypedValue::String(old)) = undo.pop() {
-                            let mut redo = match ctx.state.get("redo_stack") {
+                            let mut redo = match ctx.state.get(&rk) {
                                 Some(TypedValue::List(l)) => l.clone(),
                                 _ => Vec::new(),
                             };
                             redo.push(TypedValue::String(prev.clone()));
-                            ctx.state
-                                .insert("undo_stack".into(), TypedValue::List(undo));
-                            ctx.state
-                                .insert("redo_stack".into(), TypedValue::List(redo));
+                            ctx.state.insert(uk, TypedValue::List(undo));
+                            ctx.state.insert(rk, TypedValue::List(redo));
                             let len = old.len();
                             Self::commit(ctx, &prev, old, len, len, false);
                         }
@@ -2104,17 +2527,15 @@ impl WidgetPaintProvider for TextAreaWidget {
                     return true;
                 }
                 "y" => {
-                    if let Some(TypedValue::List(mut redo)) = ctx.state.get("redo_stack").cloned() {
+                    if let Some(TypedValue::List(mut redo)) = ctx.state.get(&rk).cloned() {
                         if let Some(TypedValue::String(next)) = redo.pop() {
-                            let mut undo = match ctx.state.get("undo_stack") {
+                            let mut undo = match ctx.state.get(&uk) {
                                 Some(TypedValue::List(l)) => l.clone(),
                                 _ => Vec::new(),
                             };
                             undo.push(TypedValue::String(prev.clone()));
-                            ctx.state
-                                .insert("undo_stack".into(), TypedValue::List(undo));
-                            ctx.state
-                                .insert("redo_stack".into(), TypedValue::List(redo));
+                            ctx.state.insert(uk, TypedValue::List(undo));
+                            ctx.state.insert(rk, TypedValue::List(redo));
                             let len = next.len();
                             Self::commit(ctx, &prev, next, len, len, false);
                         }
@@ -2373,7 +2794,7 @@ impl WidgetPaintProvider for ComboBoxWidget {
                 out,
                 opt,
                 rr.x + 8.0,
-                rr.y + 17.0,
+                rr.y + row_h * 0.5,
                 12.5,
                 if active { 600 } else { 400 },
                 pal.text,
@@ -2404,6 +2825,7 @@ impl WidgetPaintProvider for ComboBoxWidget {
             theme: "Studio",
             elapsed_time_s: 0.0,
             ime_preedit: "",
+            text_measurer: &FALLBACK_MEASURER,
         };
         self.emit_display_cmds_ctx(&ctx, out);
     }
@@ -2437,7 +2859,7 @@ impl WidgetPaintProvider for ComboBoxWidget {
             out,
             &cur,
             ctx.rect.x + 10.0,
-            ctx.rect.y + (ctx.rect.h + 9.0) * 0.5,
+            ctx.rect.y + ctx.rect.h * 0.5,
             13.0,
             400,
             pal.text,
@@ -2449,7 +2871,7 @@ impl WidgetPaintProvider for ComboBoxWidget {
             out,
             if open { "^" } else { "v" },
             ctx.rect.right() - 12.0,
-            ctx.rect.y + (ctx.rect.h + 8.0) * 0.5,
+            ctx.rect.y + ctx.rect.h * 0.5,
             11.0,
             700,
             pal.text_muted,
@@ -2467,8 +2889,8 @@ impl WidgetPaintProvider for ComboBoxWidget {
         _x: f32,
         y: f32,
     ) -> bool {
-        if button != PointerButton::Left || kind != "pointerup" {
-            return kind == "pointerdown";
+        if button != PointerButton::Left || kind != "pointerup" || !ctx.press_matched {
+            return button == PointerButton::Left && kind == "pointerdown";
         }
         let opts = prop_string_list(ctx.props, "options");
         let open = Self::is_open(ctx.state);
@@ -2576,6 +2998,7 @@ impl WidgetPaintProvider for ListBoxWidget {
             theme: "Studio",
             elapsed_time_s: 0.0,
             ime_preedit: "",
+            text_measurer: &FALLBACK_MEASURER,
         };
         self.emit_display_cmds_ctx(&ctx, out);
     }
@@ -2644,7 +3067,7 @@ impl WidgetPaintProvider for ListBoxWidget {
                     &mut inner,
                     item,
                     rr.x + 10.0,
-                    rr.y + row_h * 0.66,
+                    rr.y + row_h * 0.5,
                     12.5,
                     if active { 600 } else { 400 },
                     pal.text,
@@ -2674,7 +3097,7 @@ impl WidgetPaintProvider for ListBoxWidget {
         _x: f32,
         y: f32,
     ) -> bool {
-        if button == PointerButton::Left && kind == "pointerup" {
+        if button == PointerButton::Left && kind == "pointerup" && ctx.press_matched {
             let items = prop_string_list(ctx.props, "options");
             let row_h = prop_f32(ctx.props, "row").unwrap_or(26.0).max(18.0);
             let scroll_y = ctx
@@ -2737,6 +3160,7 @@ impl WidgetPaintProvider for ScrollViewWidget {
             theme: "Studio",
             elapsed_time_s: 0.0,
             ime_preedit: "",
+            text_measurer: &FALLBACK_MEASURER,
         };
         self.emit_display_cmds_ctx(&ctx, out);
     }
@@ -2876,6 +3300,7 @@ impl WidgetPaintProvider for TreeViewWidget {
             theme: "Studio",
             elapsed_time_s: 0.0,
             ime_preedit: "",
+            text_measurer: &FALLBACK_MEASURER,
         };
         self.emit_display_cmds_ctx(&ctx, out);
     }
@@ -2925,11 +3350,29 @@ impl WidgetPaintProvider for TreeViewWidget {
                 let rr = Rect::new(ctx.rect.x + 2.0, y, ctx.rect.w - 4.0, row_h);
                 let active = label == selected;
                 if active {
+                    // Distinguish focused selection vs inactive current folder (`M8.5`)
+                    let sel_bg = if ctx.focused {
+                        with_alpha(pal.accent, 115)
+                    } else {
+                        with_alpha(pal.surface_alt, 220)
+                    };
                     push_rect(
                         &mut inner,
                         rr,
                         3.0,
-                        Some(PaintFill::Solid(with_alpha(pal.accent, 140))),
+                        Some(PaintFill::Solid(sel_bg)),
+                        None,
+                        None,
+                    );
+                    push_rect(
+                        &mut inner,
+                        Rect::new(rr.x + 1.0, rr.y + 3.0, 3.0, (rr.h - 6.0).max(4.0)),
+                        1.5,
+                        Some(PaintFill::Solid(if ctx.focused {
+                            pal.accent_hover
+                        } else {
+                            with_alpha(pal.accent, 190)
+                        })),
                         None,
                         None,
                     );
@@ -2952,7 +3395,7 @@ impl WidgetPaintProvider for TreeViewWidget {
                     &mut inner,
                     glyph,
                     rr.x + indent,
-                    rr.y + row_h * 0.68,
+                    rr.y + row_h * 0.5,
                     11.0,
                     700,
                     glyph_col,
@@ -2964,7 +3407,7 @@ impl WidgetPaintProvider for TreeViewWidget {
                     &mut inner,
                     label,
                     rr.x + indent + 14.0,
-                    rr.y + row_h * 0.68,
+                    rr.y + row_h * 0.5,
                     12.5,
                     if active { 600 } else { 400 },
                     pal.text,
@@ -2994,7 +3437,7 @@ impl WidgetPaintProvider for TreeViewWidget {
         _x: f32,
         y: f32,
     ) -> bool {
-        if kind != "pointerup" {
+        if kind != "pointerup" || !ctx.press_matched {
             return kind == "pointerdown";
         }
         let rows = Self::parse_rows(ctx.props);
@@ -3075,6 +3518,264 @@ impl WidgetPaintProvider for TreeViewWidget {
 
 struct TableViewWidget;
 
+impl TableViewWidget {
+    /// Resolve column pixel widths from `col_widths` (e.g. `"68,90,1*"`) or smart column-name defaults (`M8.5`).
+    fn compute_col_widths(
+        cols: &[String],
+        props: &IndexMap<String, TypedValue>,
+        total_w: f32,
+    ) -> Vec<f32> {
+        let n = cols.len().max(1);
+        let avail = total_w.max(40.0);
+        if let Some(spec) = prop_str(props, "col_widths").filter(|s| !s.is_empty()) {
+            let tokens: Vec<&str> = spec.split([',', '|']).map(str::trim).collect();
+            let mut fixed = vec![0.0f32; n];
+            let mut weights = vec![0.0f32; n];
+            let mut fixed_sum = 0.0f32;
+            let mut weight_sum = 0.0f32;
+            for i in 0..n {
+                let tok = tokens.get(i).copied().unwrap_or("1*");
+                if let Some(w_str) = tok.strip_suffix('*') {
+                    let wt = w_str.trim().parse::<f32>().unwrap_or(1.0).max(0.1);
+                    weights[i] = wt;
+                    weight_sum += wt;
+                } else if let Ok(px) = tok.trim_end_matches("px").parse::<f32>() {
+                    let px = px.max(24.0);
+                    fixed[i] = px;
+                    fixed_sum += px;
+                } else {
+                    weights[i] = 1.0;
+                    weight_sum += 1.0;
+                }
+            }
+            let rem = (avail - fixed_sum).max(0.0);
+            return (0..n)
+                .map(|i| {
+                    if weights[i] > 0.0 && weight_sum > 0.0 {
+                        (rem * (weights[i] / weight_sum)).max(36.0)
+                    } else if fixed[i] > 0.0 {
+                        fixed[i]
+                    } else {
+                        avail / n as f32
+                    }
+                })
+                .collect();
+        }
+        // Smart proportional defaults keyed on common column semantics (Message/Name stretch; Size/Level/Time compact)
+        let mut weights = Vec::with_capacity(n);
+        for c in cols {
+            let lc = c.to_ascii_lowercase();
+            let wt = if lc.contains("message") || lc.contains("description") || lc.contains("path")
+            {
+                2.8
+            } else if lc == "name" || lc == "file" || lc == "service" {
+                2.2
+            } else if lc == "size"
+                || lc == "level"
+                || lc == "severity"
+                || lc == "state"
+                || lc == "code"
+                || lc == "status"
+            {
+                0.78
+            } else if lc == "time" || lc == "p95" || lc == "cpu" || lc == "type" || lc == "kind" {
+                0.85
+            } else {
+                1.1
+            };
+            weights.push(wt);
+        }
+        if weights.is_empty() {
+            return vec![avail];
+        }
+        let sum: f32 = weights.iter().sum();
+        weights.into_iter().map(|w| avail * (w / sum)).collect()
+    }
+
+    fn col_alignments(cols: &[String], props: &IndexMap<String, TypedValue>) -> Vec<TextAlign> {
+        let n = cols.len().max(1);
+        if let Some(spec) = prop_str(props, "col_align").filter(|s| !s.is_empty()) {
+            let toks: Vec<&str> = spec.split([',', '|']).map(str::trim).collect();
+            return (0..n)
+                .map(|i| match toks.get(i).copied().unwrap_or("left") {
+                    "right" => TextAlign::Right,
+                    "center" => TextAlign::Center,
+                    _ => TextAlign::Left,
+                })
+                .collect();
+        }
+        cols.iter()
+            .map(|c| {
+                let lc = c.to_ascii_lowercase();
+                if lc == "size" || lc == "bytes" || lc == "count" || lc == "p95" || lc == "cpu" {
+                    TextAlign::Right
+                } else {
+                    TextAlign::Left
+                }
+            })
+            .collect()
+    }
+
+    /// Split optional explicit stable row ID (`id::c0|c1|...`) from display cells (`M8.5`).
+    fn split_row_id(row: &str) -> (&str, &str) {
+        if let Some((id, rest)) = row.split_once("::") {
+            (id.trim(), rest)
+        } else {
+            let first = row.split('|').next().unwrap_or(row).trim();
+            (first, row)
+        }
+    }
+
+    fn parse_sortable_number(cell: &str) -> Option<f64> {
+        let s = cell.trim().replace(',', "");
+        let lower = s.to_ascii_lowercase();
+        if let Some(v) = lower
+            .strip_suffix("gb")
+            .and_then(|n| n.trim().parse::<f64>().ok())
+        {
+            return Some(v * 1_000_000_000.0);
+        }
+        if let Some(v) = lower
+            .strip_suffix("mb")
+            .and_then(|n| n.trim().parse::<f64>().ok())
+        {
+            return Some(v * 1_000_000.0);
+        }
+        if let Some(v) = lower
+            .strip_suffix("kb")
+            .and_then(|n| n.trim().parse::<f64>().ok())
+        {
+            return Some(v * 1_000.0);
+        }
+        if let Some(v) = lower
+            .strip_suffix("ms")
+            .and_then(|n| n.trim().parse::<f64>().ok())
+        {
+            return Some(v);
+        }
+        if let Some(v) = lower
+            .strip_suffix('%')
+            .and_then(|n| n.trim().parse::<f64>().ok())
+        {
+            return Some(v);
+        }
+        if let Some(v) = lower
+            .strip_suffix('b')
+            .and_then(|n| n.trim().parse::<f64>().ok())
+        {
+            return Some(v);
+        }
+        lower.parse::<f64>().ok()
+    }
+
+    /// Compute a lightweight O(1) content fingerprint for sort-cache invalidation (`M8.5`).
+    fn rows_fingerprint(props: &IndexMap<String, TypedValue>, row_count: usize) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        row_count.hash(&mut h);
+        if row_count > 0 {
+            for idx in [0usize, row_count / 3, (row_count * 2) / 3, row_count - 1] {
+                if let Some(s) = prop_list_item_str(props, "rows", idx) {
+                    s.as_ref().hash(&mut h);
+                }
+            }
+        }
+        h.finish()
+    }
+
+    /// Build or fetch cached sorted row-index permutation ONLY when sorting is active (`M8.5`).
+    /// Amortizes sorting 100k rows to O(1) cache lookup across scrolling, selection, and repaints!
+    fn sorted_indices(
+        author_id: &str,
+        props: &IndexMap<String, TypedValue>,
+        row_count: usize,
+        sort_col: Option<usize>,
+        sort_asc: bool,
+    ) -> Option<Arc<Vec<usize>>> {
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+        #[derive(Clone)]
+        struct CachedSort {
+            sort_col: usize,
+            sort_asc: bool,
+            row_count: usize,
+            fingerprint: u64,
+            perm: Arc<Vec<usize>>,
+        }
+        static CACHE: OnceLock<Mutex<HashMap<String, CachedSort>>> = OnceLock::new();
+
+        let sc = sort_col?;
+        let fp = Self::rows_fingerprint(props, row_count);
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = cache.lock() {
+            if let Some(hit) = guard.get(author_id) {
+                if hit.sort_col == sc
+                    && hit.sort_asc == sort_asc
+                    && hit.row_count == row_count
+                    && hit.fingerprint == fp
+                {
+                    return Some(Arc::clone(&hit.perm));
+                }
+            }
+        }
+
+        let mut idxs: Vec<usize> = (0..row_count).collect();
+        idxs.sort_by(|&a, &b| {
+            let ra = prop_list_item_str(props, "rows", a).unwrap_or(Cow::Borrowed(""));
+            let rb = prop_list_item_str(props, "rows", b).unwrap_or(Cow::Borrowed(""));
+            let (_, ca_row) = Self::split_row_id(&ra);
+            let (_, cb_row) = Self::split_row_id(&rb);
+            let ca = ca_row.split('|').nth(sc).unwrap_or("").trim();
+            let cb = cb_row.split('|').nth(sc).unwrap_or("").trim();
+            let ord = match (
+                Self::parse_sortable_number(ca),
+                Self::parse_sortable_number(cb),
+            ) {
+                (Some(na), Some(nb)) => na.partial_cmp(&nb).unwrap_or(std::cmp::Ordering::Equal),
+                _ => ca.to_ascii_lowercase().cmp(&cb.to_ascii_lowercase()),
+            };
+            if sort_asc {
+                ord
+            } else {
+                ord.reverse()
+            }
+        });
+        let perm = Arc::new(idxs);
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() > 64 {
+                guard.clear();
+            }
+            guard.insert(
+                author_id.to_string(),
+                CachedSort {
+                    sort_col: sc,
+                    sort_asc,
+                    row_count,
+                    fingerprint: fp,
+                    perm: Arc::clone(&perm),
+                },
+            );
+        }
+        Some(perm)
+    }
+
+    fn severity_badge_style(cell: &str, pal: &WidgetPalette) -> Option<(Color, Color)> {
+        match cell.to_ascii_uppercase().as_str() {
+            "CRIT" | "CRITICAL" | "FAULT" | "ERR" | "ERROR" | "FAIL" | "DEGRADED" => {
+                Some((with_alpha(pal.danger, 56), brighten(pal.danger, 28)))
+            }
+            "WARN" | "WARNING" | "HIGH" => {
+                Some((with_alpha(pal.warning, 52), brighten(pal.warning, 16)))
+            }
+            "OK" | "PASS" | "HEALTHY" | "ONLINE" | "ACK" | "CLEARED" => {
+                Some((with_alpha(pal.success, 48), brighten(pal.success, 18)))
+            }
+            "INFO" | "ACTIVE" => Some((with_alpha(pal.accent, 52), pal.accent_hover)),
+            _ => None,
+        }
+    }
+}
+
 impl WidgetPaintProvider for TableViewWidget {
     fn preferred_size(
         &self,
@@ -3120,6 +3821,7 @@ impl WidgetPaintProvider for TableViewWidget {
             theme: "Studio",
             elapsed_time_s: 0.0,
             ime_preedit: "",
+            text_measurer: &FALLBACK_MEASURER,
         };
         self.emit_display_cmds_ctx(&ctx, out);
     }
@@ -3127,7 +3829,7 @@ impl WidgetPaintProvider for TableViewWidget {
     fn emit_display_cmds_ctx(&self, ctx: &WidgetPaintCtx<'_>, out: &mut Vec<DisplayCmd>) {
         let pal = WidgetPalette::for_theme(ctx.theme);
         let cols = prop_string_list(ctx.props, "columns");
-        let rows = prop_string_list(ctx.props, "rows");
+        let row_count = prop_list_len(ctx.props, "rows");
         let header_h = 28.0;
         let row_h = prop_f32(ctx.props, "row").unwrap_or(26.0).max(18.0);
         let scroll_y = ctx
@@ -3176,8 +3878,19 @@ impl WidgetPaintProvider for TableViewWidget {
             None,
         );
 
-        let col_count = cols.len().max(1);
-        let col_w = (ctx.rect.w - 10.0) / col_count as f32;
+        let body_y = ctx.rect.y + header_h;
+        let body_h = (ctx.rect.h - header_h).max(1.0);
+        let total_h = row_count as f32 * row_h;
+        let sb_w = if total_h > body_h { 12.0 } else { 2.0 };
+        let col_widths = Self::compute_col_widths(&cols, ctx.props, ctx.rect.w - sb_w - 2.0);
+        let col_aligns = Self::col_alignments(&cols, ctx.props);
+        let col_count = col_widths.len().max(1);
+        let mut col_xs = Vec::with_capacity(col_count);
+        let mut acc_x = ctx.rect.x + 1.0;
+        for &w in &col_widths {
+            col_xs.push(acc_x);
+            acc_x += w;
+        }
 
         // Sticky Header
         push_rect(
@@ -3204,42 +3917,75 @@ impl WidgetPaintProvider for TableViewWidget {
             },
         });
         for (ci, cname) in cols.iter().enumerate() {
+            let cw = col_widths[ci];
+            let cx = col_xs[ci];
+            let align = col_aligns.get(ci).copied().unwrap_or(TextAlign::Left);
             let label = if sort_col == Some(ci) {
-                format!("{cname} {}", if sort_asc { "^" } else { "v" })
+                format!("{cname} {}", if sort_asc { "▲" } else { "▼" })
             } else {
                 cname.clone()
+            };
+            let tx = match align {
+                TextAlign::Right => cx + cw - 10.0,
+                TextAlign::Center => cx + cw * 0.5,
+                TextAlign::Left => cx + 10.0,
             };
             push_text(
                 out,
                 label,
-                ctx.rect.x + 10.0 + ci as f32 * col_w,
-                ctx.rect.y + 18.0,
-                12.0,
+                tx,
+                ctx.rect.y + header_h * 0.5,
+                11.5,
                 600,
-                pal.text_muted,
-                TextAlign::Left,
-                Some((col_w - 10.0).max(8.0)),
+                if sort_col == Some(ci) {
+                    pal.accent_hover
+                } else {
+                    pal.text_muted
+                },
+                align,
+                Some((cw - 14.0).max(8.0)),
                 "sans",
             );
         }
 
-        // Virtualized body clip (`VIRT-01`: O(visible) commands even for 100k rows!)
-        let body_y = ctx.rect.y + header_h;
-        let body_h = (ctx.rect.h - header_h).max(1.0);
+        // Virtualized body clip (`VIRT-01`: ZERO full-list clone when unsorted; O(visible) commands!)
+        let sorted_perm =
+            Self::sorted_indices(ctx.author_id, ctx.props, row_count, sort_col, sort_asc);
         let mut body_cmds = Vec::new();
-        if let Ok(vis) = fixed_visible_range(rows.len(), row_h, scroll_y, body_h, 1) {
-            for (off, row_str) in rows[vis.start..vis.end].iter().enumerate() {
-                let ri = vis.start + off;
+        if let Ok(vis) = fixed_visible_range(row_count, row_h, scroll_y, body_h, 1) {
+            for ri in vis.start..vis.end {
+                let src_idx = sorted_perm.as_ref().map(|p| p[ri]).unwrap_or(ri);
+                let Some(row_cow) = prop_list_item_str(ctx.props, "rows", src_idx) else {
+                    continue;
+                };
+                let row_str = row_cow.as_ref();
+                let (row_id, cells_str) = Self::split_row_id(row_str);
                 let y = body_y + ri as f32 * row_h - scroll_y;
-                let first_cell = row_str.split('|').next().unwrap_or(row_str).trim();
-                let active = first_cell == selected || row_str == selected;
-                let rr = Rect::new(ctx.rect.x + 1.0, y, (ctx.rect.w - 2.0).max(1.0), row_h);
+                let active = !selected.is_empty() && (row_id == selected || row_str == selected);
+                let rr = Rect::new(
+                    ctx.rect.x + 1.0,
+                    y,
+                    (ctx.rect.w - sb_w - 2.0).max(1.0),
+                    row_h,
+                );
                 if active {
+                    // Subtle accent tint + left indicator bar (never washes out severity badges, `M8.5`)
                     push_rect(
                         &mut body_cmds,
                         rr,
                         0.0,
-                        Some(PaintFill::Solid(with_alpha(pal.accent, 130))),
+                        Some(PaintFill::Solid(with_alpha(
+                            pal.accent,
+                            if ctx.focused { 66 } else { 42 },
+                        ))),
+                        None,
+                        None,
+                    );
+                    push_rect(
+                        &mut body_cmds,
+                        Rect::new(rr.x, rr.y + 1.0, 3.0, (rr.h - 2.0).max(4.0)),
+                        0.0,
+                        Some(PaintFill::Solid(pal.accent_hover)),
                         None,
                         None,
                     );
@@ -3248,41 +3994,128 @@ impl WidgetPaintProvider for TableViewWidget {
                         &mut body_cmds,
                         rr,
                         0.0,
-                        Some(PaintFill::Solid(with_alpha(pal.bg, 110))),
+                        Some(PaintFill::Solid(with_alpha(pal.bg, 72))),
                         None,
                         None,
                     );
                 }
-                for (ci, cell) in row_str.split('|').take(col_count).enumerate() {
-                    let display_cell =
-                        truncate_for_width(cell.trim(), (col_w - 14.0).max(16.0), 12.5);
+                body_cmds.push(DisplayCmd::DrawLine {
+                    x1: rr.x,
+                    y1: rr.bottom(),
+                    x2: rr.right(),
+                    y2: rr.bottom(),
+                    stroke: StrokeStyle {
+                        color: with_alpha(pal.border, 65),
+                        width: 1.0,
+                    },
+                });
+                for (ci, raw_cell) in cells_str.split('|').take(col_count).enumerate() {
+                    let cell = raw_cell.trim();
+                    let cw = col_widths[ci];
+                    let cx = col_xs[ci];
+                    let align = col_aligns.get(ci).copied().unwrap_or(TextAlign::Left);
+                    if let Some((badge_bg, badge_fg)) = Self::severity_badge_style(cell, &pal) {
+                        let bw = (ctx.text_measurer.cursor_x_for_byte(
+                            cell,
+                            cell.len(),
+                            "sans",
+                            10.5,
+                            700,
+                        ) + 14.0)
+                            .min(cw - 10.0)
+                            .max(36.0);
+                        let bh = (row_h - 8.0).clamp(15.0, 20.0);
+                        let bx = cx + 8.0;
+                        let by = y + (row_h - bh) * 0.5;
+                        push_rect(
+                            &mut body_cmds,
+                            Rect::new(bx, by, bw, bh),
+                            bh * 0.5,
+                            Some(PaintFill::Solid(badge_bg)),
+                            Some(StrokeStyle {
+                                color: with_alpha(badge_fg, 145),
+                                width: 1.0,
+                            }),
+                            None,
+                        );
+                        push_text(
+                            &mut body_cmds,
+                            cell,
+                            bx + bw * 0.5,
+                            y + row_h * 0.5,
+                            10.5,
+                            700,
+                            badge_fg,
+                            TextAlign::Center,
+                            Some((bw - 6.0).max(8.0)),
+                            "sans",
+                        );
+                        continue;
+                    }
+                    let col_name_lc = cols
+                        .get(ci)
+                        .map(|c| c.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let is_mono = col_name_lc == "size"
+                        || col_name_lc == "time"
+                        || col_name_lc == "code"
+                        || col_name_lc == "p95"
+                        || col_name_lc == "cpu";
+                    let fam = if is_mono { "monospace" } else { "sans" };
+                    let weight = if ci == 0 && active { 600 } else { 400 };
+                    let display_cell = truncate_for_width_measured(
+                        cell,
+                        (cw - 18.0).max(16.0),
+                        12.0,
+                        weight,
+                        fam,
+                        ctx.text_measurer,
+                    );
+                    let tx = match align {
+                        TextAlign::Right => cx + cw - 10.0,
+                        TextAlign::Center => cx + cw * 0.5,
+                        TextAlign::Left => cx + 10.0,
+                    };
+                    let cell_col = if ci == 0 || col_name_lc.contains("message") {
+                        pal.text
+                    } else {
+                        pal.text_muted
+                    };
                     push_text(
                         &mut body_cmds,
                         display_cell,
-                        ctx.rect.x + 10.0 + ci as f32 * col_w,
-                        y + row_h * 0.68,
-                        12.5,
-                        if ci == 0 && active { 600 } else { 400 },
-                        if ci == 0 { pal.text } else { pal.text_muted },
-                        TextAlign::Left,
+                        tx,
+                        y + row_h * 0.5,
+                        12.0,
+                        weight,
+                        cell_col,
+                        align,
                         None,
-                        if ci > 1 { "monospace" } else { "sans" },
+                        fam,
                     );
                 }
             }
         }
 
-        // Virtual scrollbar indicator
-        let total_h = rows.len() as f32 * row_h;
+        // Virtual scrollbar track + wider grabbable thumb (`M8.5`)
         if total_h > body_h {
-            let thumb_h = (body_h * (body_h / total_h)).clamp(20.0, body_h - 8.0);
+            let track_x = ctx.rect.right() - 10.0;
+            push_rect(
+                &mut body_cmds,
+                Rect::new(track_x, body_y, 9.0, body_h),
+                0.0,
+                Some(PaintFill::Solid(with_alpha(pal.bg, 140))),
+                None,
+                None,
+            );
+            let thumb_h = (body_h * (body_h / total_h)).clamp(24.0, body_h - 8.0);
             let max_s = (total_h - body_h).max(1.0);
             let ty = body_y + 4.0 + (scroll_y / max_s).clamp(0.0, 1.0) * (body_h - thumb_h - 8.0);
             push_rect(
                 &mut body_cmds,
-                Rect::new(ctx.rect.right() - 7.0, ty, 5.0, thumb_h),
-                2.5,
-                Some(PaintFill::Solid(with_alpha(pal.border_strong, 190))),
+                Rect::new(track_x + 1.5, ty, 6.0, thumb_h),
+                3.0,
+                Some(PaintFill::Solid(with_alpha(pal.border_strong, 225))),
                 None,
                 None,
             );
@@ -3308,16 +4141,23 @@ impl WidgetPaintProvider for TableViewWidget {
         x: f32,
         y: f32,
     ) -> bool {
-        if kind != "pointerup" {
+        if kind != "pointerup" || !ctx.press_matched {
             return kind == "pointerdown";
         }
         let cols = prop_string_list(ctx.props, "columns");
-        let rows = prop_string_list(ctx.props, "rows");
+        let row_count = prop_list_len(ctx.props, "rows");
         let header_h = 28.0;
         if y < ctx.rect.y + header_h && button == PointerButton::Left && !cols.is_empty() {
-            let col_w = (ctx.rect.w - 10.0) / cols.len() as f32;
-            let ci = (((x - ctx.rect.x).max(0.0)) / col_w).floor() as usize;
-            let ci = ci.min(cols.len() - 1);
+            let col_widths = Self::compute_col_widths(&cols, ctx.props, ctx.rect.w - 14.0);
+            let mut acc_x = ctx.rect.x + 1.0;
+            let mut ci = cols.len() - 1;
+            for (idx, &w) in col_widths.iter().enumerate() {
+                if x < acc_x + w {
+                    ci = idx;
+                    break;
+                }
+                acc_x += w;
+            }
             let prev_col = ctx
                 .state
                 .get("sort_col")
@@ -3352,26 +4192,41 @@ impl WidgetPaintProvider for TableViewWidget {
             .get("scroll_y")
             .and_then(TypedValue::as_f64)
             .unwrap_or(0.0) as f32;
+        let sort_col = ctx
+            .state
+            .get("sort_col")
+            .and_then(TypedValue::as_f64)
+            .map(|v| v as usize);
+        let sort_asc = ctx
+            .state
+            .get("sort_asc")
+            .and_then(|v| match v {
+                TypedValue::Bool(b) => Some(*b),
+                _ => None,
+            })
+            .unwrap_or(true);
         let ri = (((y - (ctx.rect.y + header_h) + scroll_y).max(0.0)) / row_h).floor() as usize;
-        if let Some(row_str) = rows.get(ri) {
-            let first_cell = row_str
-                .split('|')
-                .next()
-                .unwrap_or(row_str)
-                .trim()
-                .to_string();
-            ctx.state
-                .insert("value".into(), TypedValue::String(first_cell.clone()));
-            ctx.propose_bind_write(TypedValue::String(first_cell));
-            if button == PointerButton::Right {
-                if let Ok(act) = ActionRef::parse("context_menu") {
-                    ctx.emitted_actions.push(act);
+        if ri < row_count {
+            let src_idx =
+                Self::sorted_indices(ctx.author_id, ctx.props, row_count, sort_col, sort_asc)
+                    .map(|p| p[ri])
+                    .unwrap_or(ri);
+            if let Some(row_cow) = prop_list_item_str(ctx.props, "rows", src_idx) {
+                let (row_id, _) = Self::split_row_id(&row_cow);
+                let id_owned = row_id.to_string();
+                ctx.state
+                    .insert("value".into(), TypedValue::String(id_owned.clone()));
+                ctx.propose_bind_write(TypedValue::String(id_owned));
+                if button == PointerButton::Right {
+                    if let Ok(act) = ActionRef::parse("context_menu") {
+                        ctx.emitted_actions.push(act);
+                    }
+                } else {
+                    ctx.emit_node_action();
                 }
-            } else {
-                ctx.emit_node_action();
+                ctx.dirty_paint = true;
+                return true;
             }
-            ctx.dirty_paint = true;
-            return true;
         }
         false
     }
@@ -3382,7 +4237,7 @@ impl WidgetPaintProvider for TableViewWidget {
             .get("scroll_y")
             .and_then(TypedValue::as_f64)
             .unwrap_or(0.0);
-        let rows_len = prop_string_list(ctx.props, "rows").len();
+        let rows_len = prop_list_len(ctx.props, "rows");
         let row_h = prop_f32(ctx.props, "row").unwrap_or(26.0).max(18.0) as f64;
         let max_s = ((rows_len as f64 * row_h) - (ctx.rect.h as f64 - 28.0)).max(0.0);
         let next = (cur - dy as f64).clamp(0.0, max_s);
@@ -3443,6 +4298,7 @@ impl WidgetPaintProvider for PropertyGridWidget {
             theme: "Studio",
             elapsed_time_s: 0.0,
             ime_preedit: "",
+            text_measurer: &FALLBACK_MEASURER,
         };
         self.emit_display_cmds_ctx(&ctx, out);
     }
@@ -3463,6 +4319,7 @@ impl WidgetPaintProvider for PropertyGridWidget {
             None,
         );
         let rows = prop_string_list(ctx.props, "rows");
+        let readonly = prop_bool(ctx.props, "readonly").unwrap_or(false);
         let row_h = 28.0;
         let split_x = ctx.rect.x + ctx.rect.w * 0.44;
         let selected_idx = ctx
@@ -3470,6 +4327,15 @@ impl WidgetPaintProvider for PropertyGridWidget {
             .get("selected_row")
             .and_then(TypedValue::as_f64)
             .map(|v| v as usize);
+        let editing_idx = ctx
+            .state
+            .get("editing_row")
+            .and_then(TypedValue::as_f64)
+            .map(|v| v as usize);
+        let edit_buf = ctx.state.get("edit_buf").and_then(|v| match v {
+            TypedValue::String(s) => Some(s.as_str()),
+            _ => None,
+        });
 
         let mut inner = Vec::new();
         for (idx, row) in rows.iter().enumerate() {
@@ -3479,7 +4345,18 @@ impl WidgetPaintProvider for PropertyGridWidget {
             }
             let parts: Vec<&str> = row.split('|').collect();
             let key = parts.first().copied().unwrap_or("").trim();
-            let val = parts.get(1).copied().unwrap_or("").trim();
+            let override_key = format!("__ov:{key}");
+            let val_cow: Cow<'_, str> =
+                if let Some(TypedValue::String(ov)) = ctx.state.get(&override_key) {
+                    Cow::Borrowed(ov.as_str())
+                } else {
+                    Cow::Borrowed(parts.get(1).copied().unwrap_or("").trim())
+                };
+            let val = if editing_idx == Some(idx) {
+                edit_buf.unwrap_or(val_cow.as_ref())
+            } else {
+                val_cow.as_ref()
+            };
             let ty = parts.get(2).copied().unwrap_or("str").trim();
 
             let rr = Rect::new(ctx.rect.x + 2.0, y, ctx.rect.w - 4.0, row_h);
@@ -3488,7 +4365,7 @@ impl WidgetPaintProvider for PropertyGridWidget {
                     &mut inner,
                     rr,
                     3.0,
-                    Some(PaintFill::Solid(with_alpha(pal.accent, 60))),
+                    Some(PaintFill::Solid(with_alpha(pal.accent, 52))),
                     None,
                     None,
                 );
@@ -3497,7 +4374,7 @@ impl WidgetPaintProvider for PropertyGridWidget {
                     &mut inner,
                     rr,
                     0.0,
-                    Some(PaintFill::Solid(with_alpha(pal.bg, 80))),
+                    Some(PaintFill::Solid(with_alpha(pal.bg, 72))),
                     None,
                     None,
                 );
@@ -3506,7 +4383,7 @@ impl WidgetPaintProvider for PropertyGridWidget {
                 &mut inner,
                 key,
                 ctx.rect.x + 10.0,
-                y + 18.0,
+                y + row_h * 0.5,
                 12.0,
                 500,
                 pal.text_muted,
@@ -3537,7 +4414,7 @@ impl WidgetPaintProvider for PropertyGridWidget {
                     &mut inner,
                     val,
                     val_rect.x + 24.0,
-                    y + 18.0,
+                    y + row_h * 0.5,
                     11.5,
                     400,
                     pal.text,
@@ -3574,15 +4451,34 @@ impl WidgetPaintProvider for PropertyGridWidget {
                     shadow: None,
                     antialias: true,
                 });
+            } else if readonly || ty == "ro" {
+                // Clean telemetry readout style without fake editable border (`M8.5`)
+                push_text(
+                    &mut inner,
+                    val,
+                    val_rect.right() - 4.0,
+                    y + row_h * 0.5,
+                    12.0,
+                    500,
+                    pal.text,
+                    TextAlign::Right,
+                    Some((val_rect.w - 6.0).max(8.0)),
+                    "monospace",
+                );
             } else {
+                let is_editing = ctx.focused && editing_idx == Some(idx);
                 push_rect(
                     &mut inner,
                     val_rect,
                     3.0,
                     Some(PaintFill::Solid(pal.input_bg)),
                     Some(StrokeStyle {
-                        color: pal.border,
-                        width: 1.0,
+                        color: if is_editing {
+                            pal.accent_hover
+                        } else {
+                            pal.border
+                        },
+                        width: if is_editing { 1.5 } else { 1.0 },
                     }),
                     None,
                 );
@@ -3590,7 +4486,7 @@ impl WidgetPaintProvider for PropertyGridWidget {
                     &mut inner,
                     val,
                     val_rect.x + 6.0,
-                    y + 17.5,
+                    y + row_h * 0.5,
                     12.0,
                     400,
                     pal.text,
@@ -3598,6 +4494,27 @@ impl WidgetPaintProvider for PropertyGridWidget {
                     Some((val_rect.w - 10.0).max(8.0)),
                     "monospace",
                 );
+                if is_editing {
+                    let cx = val_rect.x
+                        + 6.0
+                        + ctx.text_measurer.cursor_x_for_byte(
+                            val,
+                            val.len(),
+                            "monospace",
+                            12.0,
+                            400,
+                        );
+                    inner.push(DisplayCmd::DrawLine {
+                        x1: cx.min(val_rect.right() - 4.0),
+                        y1: val_rect.y + 3.0,
+                        x2: cx.min(val_rect.right() - 4.0),
+                        y2: val_rect.bottom() - 3.0,
+                        stroke: StrokeStyle {
+                            color: pal.accent_hover,
+                            width: 1.5,
+                        },
+                    });
+                }
             }
         }
         out.push(DisplayCmd::Clip {
@@ -3617,22 +4534,157 @@ impl WidgetPaintProvider for PropertyGridWidget {
         ctx: &mut WidgetEventCtx<'_>,
         kind: &str,
         button: PointerButton,
-        _x: f32,
+        x: f32,
         y: f32,
     ) -> bool {
-        if button == PointerButton::Left && kind == "pointerup" {
+        if button == PointerButton::Left && kind == "pointerup" && ctx.press_matched {
             let rows = prop_string_list(ctx.props, "rows");
+            let readonly = prop_bool(ctx.props, "readonly").unwrap_or(false);
+            let split_x = ctx.rect.x + ctx.rect.w * 0.44;
             let idx = (((y - ctx.rect.y - 4.0).max(0.0)) / 28.0).floor() as usize;
             if let Some(row) = rows.get(idx) {
                 ctx.state
                     .insert("selected_row".into(), TypedValue::Int(idx as i64));
+                let parts: Vec<&str> = row.split('|').collect();
+                let key = parts.first().copied().unwrap_or("").trim();
+                let ty = parts.get(2).copied().unwrap_or("str").trim();
+                let override_key = format!("__ov:{key}");
+                let cur_val = ctx
+                    .state
+                    .get(&override_key)
+                    .and_then(|v| match v {
+                        TypedValue::String(s) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| parts.get(1).copied().unwrap_or("").trim().to_string());
+
+                if !readonly && ty != "ro" && x >= split_x {
+                    if ty == "bool" {
+                        let next_val = if cur_val == "true" { "false" } else { "true" };
+                        ctx.state
+                            .insert(override_key, TypedValue::String(next_val.into()));
+                        ctx.state.shift_remove("editing_row");
+                        let updated = format!("{key}|{next_val}|bool");
+                        ctx.propose_bind_write(TypedValue::String(updated));
+                        ctx.emit_node_action();
+                        ctx.dirty_paint = true;
+                        return true;
+                    } else if ty != "color" {
+                        ctx.state
+                            .insert("editing_row".into(), TypedValue::Int(idx as i64));
+                        ctx.state
+                            .insert("edit_buf".into(), TypedValue::String(cur_val));
+                        ctx.state
+                            .insert("edit_key".into(), TypedValue::String(key.to_string()));
+                        ctx.state
+                            .insert("edit_ty".into(), TypedValue::String(ty.to_string()));
+                        ctx.dirty_paint = true;
+                        return true;
+                    }
+                }
+                ctx.state.shift_remove("editing_row");
                 ctx.propose_bind_write(TypedValue::String(row.clone()));
                 ctx.emit_node_action();
                 ctx.dirty_paint = true;
                 return true;
             }
         }
-        kind == "pointerdown"
+        button == PointerButton::Left && kind == "pointerdown"
+    }
+
+    fn on_text_input(&self, ctx: &mut WidgetEventCtx<'_>, text: &str) -> bool {
+        if ctx.state.get("editing_row").is_none() {
+            return false;
+        }
+        let mut buf = ctx
+            .state
+            .get("edit_buf")
+            .and_then(|v| match v {
+                TypedValue::String(s) => Some(s.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        buf.push_str(text);
+        ctx.state.insert("edit_buf".into(), TypedValue::String(buf));
+        ctx.dirty_paint = true;
+        true
+    }
+
+    fn on_key(&self, ctx: &mut WidgetEventCtx<'_>, key: &UiKeyEvent) -> bool {
+        if ctx.state.get("editing_row").is_none() {
+            return false;
+        }
+        match key.key.as_str() {
+            "Backspace" => {
+                let mut buf = ctx
+                    .state
+                    .get("edit_buf")
+                    .and_then(|v| match v {
+                        TypedValue::String(s) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                buf.pop();
+                ctx.state.insert("edit_buf".into(), TypedValue::String(buf));
+                ctx.dirty_paint = true;
+                true
+            }
+            "Enter" => {
+                let k = ctx
+                    .state
+                    .get("edit_key")
+                    .and_then(|v| match v {
+                        TypedValue::String(s) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                let ty = ctx
+                    .state
+                    .get("edit_ty")
+                    .and_then(|v| match v {
+                        TypedValue::String(s) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| "str".into());
+                let val = ctx
+                    .state
+                    .get("edit_buf")
+                    .and_then(|v| match v {
+                        TypedValue::String(s) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                ctx.state
+                    .insert(format!("__ov:{k}"), TypedValue::String(val.clone()));
+                ctx.state.shift_remove("editing_row");
+                ctx.propose_bind_write(TypedValue::String(format!("{k}|{val}|{ty}")));
+                ctx.emit_node_action();
+                ctx.dirty_paint = true;
+                true
+            }
+            "Escape" => {
+                ctx.state.shift_remove("editing_row");
+                ctx.dirty_paint = true;
+                true
+            }
+            _ => {
+                if let Some(ref t) = key.text {
+                    let mut buf = ctx
+                        .state
+                        .get("edit_buf")
+                        .and_then(|v| match v {
+                            TypedValue::String(s) => Some(s.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    buf.push_str(t);
+                    ctx.state.insert("edit_buf".into(), TypedValue::String(buf));
+                    ctx.dirty_paint = true;
+                    return true;
+                }
+                false
+            }
+        }
     }
 }
 
@@ -3683,6 +4735,7 @@ impl WidgetPaintProvider for MenuBarWidget {
             theme: "Studio",
             elapsed_time_s: 0.0,
             ime_preedit: "",
+            text_measurer: &FALLBACK_MEASURER,
         };
         self.emit_display_cmds_ctx(&ctx, out);
     }
@@ -3733,7 +4786,7 @@ impl WidgetPaintProvider for MenuBarWidget {
                 out,
                 item,
                 ir.x + ir.w * 0.5,
-                ir.y + (ir.h + 8.5) * 0.5,
+                ir.y + ir.h * 0.5,
                 12.5,
                 500,
                 pal.text,
@@ -3753,7 +4806,7 @@ impl WidgetPaintProvider for MenuBarWidget {
         x: f32,
         _y: f32,
     ) -> bool {
-        if button == PointerButton::Left && kind == "pointerup" {
+        if button == PointerButton::Left && kind == "pointerup" && ctx.press_matched {
             let items = prop_string_list(ctx.props, "options");
             let mut cur_x = ctx.rect.x + 8.0;
             for (idx, item) in items.iter().enumerate() {
@@ -3826,6 +4879,7 @@ impl WidgetPaintProvider for ContextMenuWidget {
             theme: "Studio",
             elapsed_time_s: 0.0,
             ime_preedit: "",
+            text_measurer: &FALLBACK_MEASURER,
         };
         self.emit_display_cmds_ctx(&ctx, out);
     }
@@ -3855,7 +4909,7 @@ impl WidgetPaintProvider for ContextMenuWidget {
                 out,
                 item,
                 ctx.rect.x + 14.0,
-                y + 18.0,
+                y + 14.0,
                 12.5,
                 400,
                 pal.text,
@@ -3874,7 +4928,7 @@ impl WidgetPaintProvider for ContextMenuWidget {
         _x: f32,
         y: f32,
     ) -> bool {
-        if button == PointerButton::Left && kind == "pointerup" {
+        if button == PointerButton::Left && kind == "pointerup" && ctx.press_matched {
             let items = prop_string_list(ctx.props, "options");
             let idx = (((y - ctx.rect.y - 5.0).max(0.0)) / 28.0).floor() as usize;
             if let Some(chosen) = items.get(idx) {
@@ -3972,6 +5026,7 @@ impl WidgetPaintProvider for TabGroupWidget {
             theme: "Studio",
             elapsed_time_s: 0.0,
             ime_preedit: "",
+            text_measurer: &FALLBACK_MEASURER,
         };
         self.emit_display_cmds_ctx(&ctx, out);
     }
@@ -4011,7 +5066,11 @@ impl WidgetPaintProvider for TabGroupWidget {
 
         let mut x = ctx.rect.x + 4.0;
         for tab in &tabs {
-            let tw = (tab.chars().count() as f32 * 8.0 + 24.0).max(74.0);
+            let tw = (ctx
+                .text_measurer
+                .cursor_x_for_byte(tab, tab.len(), "sans", 12.0, 600)
+                + 28.0)
+                .max(74.0);
             let is_act = *tab == active;
             let tr = Rect::new(x, ctx.rect.y + 3.0, tw, (strip_h - 3.0).max(16.0));
             if is_act {
@@ -4036,7 +5095,7 @@ impl WidgetPaintProvider for TabGroupWidget {
                 out,
                 tab,
                 tr.x + tr.w * 0.5,
-                tr.y + (tr.h + 8.5) * 0.5,
+                tr.y + tr.h * 0.5,
                 12.0,
                 if is_act { 600 } else { 400 },
                 if is_act { pal.text } else { pal.text_muted },
@@ -4056,11 +5115,19 @@ impl WidgetPaintProvider for TabGroupWidget {
         x: f32,
         y: f32,
     ) -> bool {
-        if button == PointerButton::Left && kind == "pointerup" && y <= ctx.rect.y + 32.0 {
+        if button == PointerButton::Left
+            && kind == "pointerup"
+            && ctx.press_matched
+            && y <= ctx.rect.y + 32.0
+        {
             let tabs = Self::tab_list(ctx.props);
             let mut cur_x = ctx.rect.x + 4.0;
             for tab in &tabs {
-                let tw = (tab.chars().count() as f32 * 8.0 + 24.0).max(74.0);
+                let tw = (ctx
+                    .text_measurer
+                    .cursor_x_for_byte(tab, tab.len(), "sans", 12.0, 600)
+                    + 28.0)
+                    .max(74.0);
                 if x >= cur_x && x <= cur_x + tw {
                     ctx.state
                         .insert("active_tab".into(), TypedValue::String(tab.clone()));
@@ -4121,6 +5188,7 @@ impl WidgetPaintProvider for SplitterWidget {
             theme: "Studio",
             elapsed_time_s: 0.0,
             ime_preedit: "",
+            text_measurer: &FALLBACK_MEASURER,
         };
         self.emit_display_cmds_ctx(&ctx, out);
     }
@@ -4204,6 +5272,7 @@ impl WidgetPaintProvider for DialogWidget {
             theme: "Studio",
             elapsed_time_s: 0.0,
             ime_preedit: "",
+            text_measurer: &FALLBACK_MEASURER,
         };
         self.emit_display_cmds_ctx(&ctx, out);
     }
@@ -4257,7 +5326,7 @@ impl WidgetPaintProvider for DialogWidget {
                 out,
                 title,
                 ctx.rect.x + 14.0,
-                ctx.rect.y + 22.0,
+                ctx.rect.y + 18.0,
                 13.5,
                 600,
                 pal.text,
@@ -4267,15 +5336,15 @@ impl WidgetPaintProvider for DialogWidget {
             );
             push_text(
                 out,
-                "x",
+                "×",
                 ctx.rect.right() - 18.0,
-                ctx.rect.y + 22.0,
-                13.0,
+                ctx.rect.y + 18.0,
+                14.0,
                 700,
                 pal.text_muted,
                 TextAlign::Center,
                 None,
-                "monospace",
+                "sans",
             );
         }
     }
@@ -4290,6 +5359,7 @@ impl WidgetPaintProvider for DialogWidget {
     ) -> bool {
         if button == PointerButton::Left
             && kind == "pointerup"
+            && ctx.press_matched
             && x >= ctx.rect.right() - 32.0
             && y <= ctx.rect.y + 34.0
         {
@@ -4357,6 +5427,7 @@ impl WidgetPaintProvider for ChromeBarWidget {
             theme: "Studio",
             elapsed_time_s: 0.0,
             ime_preedit: "",
+            text_measurer: &FALLBACK_MEASURER,
         };
         self.emit_display_cmds_ctx(&ctx, out);
     }
@@ -4390,7 +5461,7 @@ impl WidgetPaintProvider for ChromeBarWidget {
                 out,
                 txt,
                 ctx.rect.x + 12.0,
-                ctx.rect.y + (ctx.rect.h + size * 0.72) * 0.5,
+                ctx.rect.y + ctx.rect.h * 0.5,
                 size,
                 400,
                 prop_color(ctx.props, "color").unwrap_or(pal.text_muted),
@@ -4441,6 +5512,7 @@ impl WidgetPaintProvider for ProgressWidget {
             theme: "Studio",
             elapsed_time_s: 0.0,
             ime_preedit: "",
+            text_measurer: &FALLBACK_MEASURER,
         };
         self.emit_display_cmds_ctx(&ctx, out);
     }
@@ -4525,6 +5597,7 @@ impl WidgetPaintProvider for BadgeWidget {
             theme: "Studio",
             elapsed_time_s: 0.0,
             ime_preedit: "",
+            text_measurer: &FALLBACK_MEASURER,
         };
         self.emit_display_cmds_ctx(&ctx, out);
     }
@@ -4548,7 +5621,7 @@ impl WidgetPaintProvider for BadgeWidget {
             out,
             prop_str(ctx.props, "text").unwrap_or(""),
             ctx.rect.x + ctx.rect.w * 0.5,
-            ctx.rect.y + (ctx.rect.h + 8.0) * 0.5,
+            ctx.rect.y + ctx.rect.h * 0.5,
             prop_f32(ctx.props, "font").unwrap_or(11.0),
             600,
             txt_col,
@@ -4590,6 +5663,7 @@ impl WidgetPaintProvider for DividerWidget {
             theme: "Studio",
             elapsed_time_s: 0.0,
             ime_preedit: "",
+            text_measurer: &FALLBACK_MEASURER,
         };
         self.emit_display_cmds_ctx(&ctx, out);
     }
@@ -4678,6 +5752,7 @@ impl WidgetPaintProvider for ColorPickerWidget {
             theme: "Studio",
             elapsed_time_s: 0.0,
             ime_preedit: "",
+            text_measurer: &FALLBACK_MEASURER,
         };
         self.emit_display_cmds_ctx(&ctx, out);
     }
@@ -4750,7 +5825,7 @@ impl WidgetPaintProvider for ColorPickerWidget {
             out,
             cur_hex,
             ctx.rect.right() - 6.0,
-            ctx.rect.y + (ctx.rect.h + 8.0) * 0.5,
+            ctx.rect.y + ctx.rect.h * 0.5,
             11.0,
             500,
             pal.text_muted,
@@ -4768,7 +5843,7 @@ impl WidgetPaintProvider for ColorPickerWidget {
         x: f32,
         _y: f32,
     ) -> bool {
-        if button == PointerButton::Left && kind == "pointerup" {
+        if button == PointerButton::Left && kind == "pointerup" && ctx.press_matched {
             let sw_size = (ctx.rect.h - 10.0).clamp(14.0, 22.0);
             let idx = (((x - ctx.rect.x - 6.0).max(0.0)) / (sw_size + 4.0)).floor() as usize;
             if let Some(&hex) = COLOR_SWATCHES.get(idx) {
@@ -4831,6 +5906,7 @@ impl WidgetPaintProvider for FilePickerWidget {
             theme: "Studio",
             elapsed_time_s: 0.0,
             ime_preedit: "",
+            text_measurer: &FALLBACK_MEASURER,
         };
         self.emit_display_cmds_ctx(&ctx, out);
     }
@@ -4865,16 +5941,45 @@ impl WidgetPaintProvider for FilePickerWidget {
                 _ => None,
             })
             .unwrap_or("");
-        let display = if cur_path.is_empty() {
+        let display_raw = if cur_path.is_empty() {
             prop_str(ctx.props, "placeholder").unwrap_or("Select file...")
         } else {
             cur_path
         };
+        let avail_w = (field_r.w - 16.0).max(16.0);
+        let display_fit = if ctx.text_measurer.cursor_x_for_byte(
+            display_raw,
+            display_raw.len(),
+            "monospace",
+            12.0,
+            400,
+        ) <= avail_w
+        {
+            display_raw.to_string()
+        } else {
+            // Single-line tail-preserving path truncation (keeps filename legible, never wraps!)
+            let chars: Vec<char> = display_raw.chars().collect();
+            let mut best = String::from("...");
+            for start in (0..chars.len()).rev() {
+                let cand = format!("...{}", chars[start..].iter().collect::<String>());
+                if ctx
+                    .text_measurer
+                    .cursor_x_for_byte(&cand, cand.len(), "monospace", 12.0, 400)
+                    <= avail_w
+                {
+                    best = cand;
+                } else {
+                    break;
+                }
+            }
+            best
+        };
+        let mut field_cmds = Vec::with_capacity(1);
         push_text(
-            out,
-            display,
+            &mut field_cmds,
+            &display_fit,
             field_r.x + 8.0,
-            field_r.y + (field_r.h + 8.5) * 0.5,
+            field_r.y + field_r.h * 0.5,
             12.0,
             400,
             if cur_path.is_empty() {
@@ -4883,29 +5988,42 @@ impl WidgetPaintProvider for FilePickerWidget {
                 pal.text
             },
             TextAlign::Left,
-            Some((field_r.w - 14.0).max(8.0)),
+            None,
             "monospace",
         );
+        out.push(DisplayCmd::Clip {
+            shape: Shape::rect(
+                field_r.x + 1.0,
+                field_r.y + 1.0,
+                (field_r.w - 2.0).max(1.0),
+                (field_r.h - 2.0).max(1.0),
+            ),
+            rule: FillRule::EvenOdd,
+            children: field_cmds,
+        });
         push_rect(
             out,
             btn_r,
             4.0,
             Some(PaintFill::Solid(if ctx.hovered {
-                pal.accent_hover
+                pal.surface
             } else {
-                pal.accent
+                pal.surface_alt
             })),
-            None,
+            Some(StrokeStyle {
+                color: if ctx.hovered { pal.accent } else { pal.border },
+                width: 1.0,
+            }),
             None,
         );
         push_text(
             out,
             prop_str(ctx.props, "text").unwrap_or("Browse"),
             btn_r.x + btn_r.w * 0.5,
-            btn_r.y + (btn_r.h + 8.5) * 0.5,
+            btn_r.y + btn_r.h * 0.5,
             12.0,
             600,
-            Color::WHITE,
+            pal.text,
             TextAlign::Center,
             None,
             "sans",
@@ -4917,10 +6035,10 @@ impl WidgetPaintProvider for FilePickerWidget {
         ctx: &mut WidgetEventCtx<'_>,
         kind: &str,
         button: PointerButton,
-        x: f32,
-        y: f32,
+        _x: f32,
+        _y: f32,
     ) -> bool {
-        if button == PointerButton::Left && kind == "pointerup" && ctx.rect.contains(x, y) {
+        if button == PointerButton::Left && kind == "pointerup" && ctx.press_matched {
             ctx.request_file_dialog = Some(FileDialogRequest {
                 author_id: ctx.author_id.to_string(),
                 bind_path: ctx.bind_path.map(String::from),
@@ -4973,6 +6091,7 @@ impl WidgetPaintProvider for ChartWidget {
             theme: "Studio",
             elapsed_time_s: 0.0,
             ime_preedit: "",
+            text_measurer: &FALLBACK_MEASURER,
         };
         self.emit_display_cmds_ctx(&ctx, out);
     }
@@ -4993,66 +6112,123 @@ impl WidgetPaintProvider for ChartWidget {
             None,
         );
         let title = prop_str(ctx.props, "text").unwrap_or("Telemetry");
+        let unit = prop_str(ctx.props, "unit").unwrap_or("");
         let stroke_col = prop_color(ctx.props, "color").unwrap_or(pal.accent_hover);
         let data = prop_f32_list(ctx.props, "series");
         let latest = data.last().copied().unwrap_or(0.0);
+        let readout = if unit.is_empty() {
+            format!("{latest:.1}")
+        } else {
+            format!("{latest:.1} {unit}")
+        };
 
         push_text(
             out,
             title,
             ctx.rect.x + 12.0,
-            ctx.rect.y + 20.0,
-            12.5,
+            ctx.rect.y + 16.0,
+            12.0,
             600,
             pal.text,
             TextAlign::Left,
-            Some((ctx.rect.w - 90.0).max(20.0)),
+            Some((ctx.rect.w - 110.0).max(20.0)),
             "sans",
         );
         push_text(
             out,
-            format!("{latest:.1}"),
+            readout,
             ctx.rect.right() - 12.0,
-            ctx.rect.y + 20.0,
-            12.5,
+            ctx.rect.y + 16.0,
+            12.0,
             600,
             stroke_col,
             TextAlign::Right,
-            Some(70.0),
+            Some(96.0),
             "monospace",
         );
 
+        let y_axis_w = 38.0;
+        let x_axis_h = 20.0;
         let plot = Rect::new(
-            ctx.rect.x + 14.0,
-            ctx.rect.y + 32.0,
-            (ctx.rect.w - 28.0).max(16.0),
-            (ctx.rect.h - 46.0).max(16.0),
+            ctx.rect.x + y_axis_w + 6.0,
+            ctx.rect.y + 30.0,
+            (ctx.rect.w - y_axis_w - 18.0).max(16.0),
+            (ctx.rect.h - 30.0 - x_axis_h - 6.0).max(16.0),
         );
-        // Subtle horizontal gridlines
-        for i in 0..=3 {
-            let gy = plot.y + plot.h * (i as f32 / 3.0);
+
+        let min_v = prop_f32(ctx.props, "min")
+            .unwrap_or_else(|| data.iter().copied().fold(f32::INFINITY, f32::min).min(0.0));
+        let max_v = prop_f32(ctx.props, "max").unwrap_or_else(|| {
+            data.iter()
+                .copied()
+                .fold(f32::NEG_INFINITY, f32::max)
+                .max(min_v + 1.0)
+        });
+        let span = (max_v - min_v).max(1e-3);
+
+        // Horizontal gridlines + Y-axis tick values (`M8.5`)
+        for i in 0..=2 {
+            let frac = i as f32 / 2.0;
+            let gy = plot.y + plot.h * frac;
+            let tick_val = max_v - frac * span;
             out.push(DisplayCmd::DrawLine {
                 x1: plot.x,
                 y1: gy,
                 x2: plot.right(),
                 y2: gy,
                 stroke: StrokeStyle {
-                    color: with_alpha(pal.border, 120),
+                    color: with_alpha(pal.border, 115),
                     width: 1.0,
                 },
             });
+            push_text(
+                out,
+                format!("{tick_val:.0}"),
+                plot.x - 5.0,
+                gy,
+                10.0,
+                400,
+                pal.text_muted,
+                TextAlign::Right,
+                Some(y_axis_w),
+                "monospace",
+            );
+        }
+
+        // Optional warning & critical threshold lines (`warn_line`, `crit_line`, `M8.5`)
+        for (prop_k, line_col, tag) in [
+            ("warn_line", pal.warning, "WARN"),
+            ("crit_line", pal.danger, "LIMIT"),
+        ] {
+            if let Some(lim) = prop_f32(ctx.props, prop_k) {
+                let norm = ((lim - min_v) / span).clamp(0.0, 1.0);
+                let ly = plot.bottom() - norm * plot.h;
+                out.push(DisplayCmd::DrawLine {
+                    x1: plot.x,
+                    y1: ly,
+                    x2: plot.right(),
+                    y2: ly,
+                    stroke: StrokeStyle {
+                        color: with_alpha(line_col, 195),
+                        width: 1.2,
+                    },
+                });
+                push_text(
+                    out,
+                    format!("{tag} {lim:.0}"),
+                    plot.right() - 4.0,
+                    (ly - 8.0).max(plot.y + 6.0),
+                    9.5,
+                    600,
+                    line_col,
+                    TextAlign::Right,
+                    Some(68.0),
+                    "monospace",
+                );
+            }
         }
 
         if data.len() >= 2 {
-            let min_v = prop_f32(ctx.props, "min")
-                .unwrap_or_else(|| data.iter().copied().fold(f32::INFINITY, f32::min).min(0.0));
-            let max_v = prop_f32(ctx.props, "max").unwrap_or_else(|| {
-                data.iter()
-                    .copied()
-                    .fold(f32::NEG_INFINITY, f32::max)
-                    .max(min_v + 1.0)
-            });
-            let span = (max_v - min_v).max(1e-3);
             let step_x = plot.w / (data.len() - 1) as f32;
 
             let mut poly = Vec::with_capacity(data.len() + 2);
@@ -5098,6 +6274,39 @@ impl WidgetPaintProvider for ChartWidget {
                 });
             }
         }
+
+        // X-axis time labels (`x_labels` or default `-60s | -30s | now`, `M8.5`)
+        let x_spec = prop_str(ctx.props, "x_labels").unwrap_or("-60s|-30s|now");
+        let x_ticks: Vec<&str> = x_spec
+            .split('|')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !x_ticks.is_empty() {
+            let last_i = x_ticks.len().saturating_sub(1).max(1);
+            for (i, lbl) in x_ticks.iter().enumerate() {
+                let align = if i == 0 {
+                    TextAlign::Left
+                } else if i + 1 == x_ticks.len() {
+                    TextAlign::Right
+                } else {
+                    TextAlign::Center
+                };
+                let tx = plot.x + plot.w * (i as f32 / last_i as f32);
+                push_text(
+                    out,
+                    *lbl,
+                    tx,
+                    ctx.rect.bottom() - 10.0,
+                    10.0,
+                    400,
+                    pal.text_muted,
+                    align,
+                    Some(56.0),
+                    "monospace",
+                );
+            }
+        }
     }
 }
 
@@ -5136,6 +6345,7 @@ impl WidgetPaintProvider for DonutWidget {
             theme: "Studio",
             elapsed_time_s: 0.0,
             ime_preedit: "",
+            text_measurer: &FALLBACK_MEASURER,
         };
         self.emit_display_cmds_ctx(&ctx, out);
     }
@@ -5162,15 +6372,22 @@ impl WidgetPaintProvider for DonutWidget {
             None,
         );
         let cx = ctx.rect.x + ctx.rect.w * 0.5;
-        let cy = ctx.rect.y + ctx.rect.h * 0.5 - 4.0;
-        let r = (ctx.rect.w.min(ctx.rect.h) * 0.34).max(16.0);
-        let sw = (r * 0.22).clamp(5.0, 12.0);
+        let has_lbl = prop_str(ctx.props, "text").is_some_and(|s| !s.is_empty());
+        let cy = ctx.rect.y + ctx.rect.h * 0.5 - if has_lbl { 10.0 } else { 0.0 };
+        let r = (ctx
+            .rect
+            .w
+            .min(ctx.rect.h - if has_lbl { 22.0 } else { 0.0 })
+            * 0.34)
+            .max(16.0);
+        let sw = (r * 0.22).clamp(5.0, 11.0);
+        // Closed seamless track ring (`M8.5` — no 0.5-deg gap!)
         out.push(DisplayCmd::DrawArc {
             cx,
             cy,
             r,
             start_deg: -90.0,
-            end_deg: 269.5,
+            end_deg: 272.0,
             stroke: StrokeStyle {
                 color: pal.input_bg,
                 width: sw,
@@ -5182,7 +6399,7 @@ impl WidgetPaintProvider for DonutWidget {
                 cy,
                 r,
                 start_deg: -90.0,
-                end_deg: -90.0 + frac * 359.0,
+                end_deg: -90.0 + frac * 360.0,
                 stroke: StrokeStyle {
                     color: ring_col,
                     width: sw,
@@ -5194,7 +6411,7 @@ impl WidgetPaintProvider for DonutWidget {
             out,
             pct_str,
             cx,
-            cy + 5.0,
+            cy,
             (r * 0.44).clamp(12.0, 22.0),
             700,
             pal.text,
@@ -5207,7 +6424,7 @@ impl WidgetPaintProvider for DonutWidget {
                 out,
                 lbl,
                 cx,
-                ctx.rect.bottom() - 10.0,
+                ctx.rect.bottom() - 16.0,
                 11.5,
                 500,
                 pal.text_muted,

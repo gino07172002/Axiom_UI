@@ -27,8 +27,8 @@ use crate::expr::{eval_expr_budgeted, parse_expr, ExprEnv, ExprVal};
 use crate::hit::{hit_test, HitNode};
 use crate::ir::{CompiledTemplate, InteractionState, IrNode, PropValue, SkinDef};
 use crate::layout::{
-    compute_layout, AlignItems, Anchor, JustifyContent, LayoutNode, LayoutOutput, LayoutRegistry,
-    LayoutStyle, TextMeasurer,
+    compute_layout, AlignItems, Anchor, HeuristicTextMeasurer, JustifyContent, LayoutNode,
+    LayoutOutput, LayoutRegistry, LayoutStyle, TextMeasurer,
 };
 use crate::runtime::{
     dispatch_event_on_surface, resolve_property, AnimComposeMode, CascadeInput, EventPhase,
@@ -55,7 +55,7 @@ pub struct FileDialogRequest {
     pub title: String,
 }
 
-/// Read-only paint context delivered to `WidgetPaintProvider::emit_display_cmds_ctx` (`M8.1`).
+/// Read-only paint context delivered to `WidgetPaintProvider::emit_display_cmds_ctx` (`M8.1`, `M8.5`).
 pub struct WidgetPaintCtx<'a> {
     pub author_id: &'a str,
     pub kind: &'a str,
@@ -69,9 +69,10 @@ pub struct WidgetPaintCtx<'a> {
     pub theme: &'a str,
     pub elapsed_time_s: f32,
     pub ime_preedit: &'a str,
+    pub text_measurer: &'a dyn TextMeasurer,
 }
 
-/// Mutable interaction context delivered to `WidgetPaintProvider` event hooks (`M8.1`).
+/// Mutable interaction context delivered to `WidgetPaintProvider` event hooks (`M8.1`, `M8.5`).
 pub struct WidgetEventCtx<'a> {
     pub author_id: &'a str,
     pub kind: &'a str,
@@ -82,9 +83,13 @@ pub struct WidgetEventCtx<'a> {
     pub pressed: bool,
     pub focused: bool,
     pub disabled: bool,
+    /// True on `pointerup` ONLY when the same `(surface_id, pointer_id, button)` pressed
+    /// on this widget (or a descendant) AND released while still over this widget's hit shape (`M8.5`).
+    pub press_matched: bool,
     pub bind_path: Option<&'a str>,
     pub action: Option<&'a ActionRef>,
     pub clipboard_text: &'a str,
+    pub text_measurer: &'a dyn TextMeasurer,
     pub emitted_actions: Vec<ActionRef>,
     pub write_proposals: Vec<(String, TypedValue)>,
     pub request_capture: Option<bool>,
@@ -202,6 +207,17 @@ pub trait WidgetPaintProvider: Send + Sync {
         None
     }
 
+    /// Measured IME candidate rect hook receiving the active `TextMeasurer` (`M8.5`).
+    fn ime_cursor_area_measured(
+        &self,
+        rect: Rect,
+        props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+        _measurer: &dyn TextMeasurer,
+    ) -> Option<Rect> {
+        self.ime_cursor_area(rect, props, state)
+    }
+
     /// Interactive pointer hook (`"pointerdown"`, `"pointermove"`, `"pointerup"`, `"pointercancel"`).
     /// Return `true` if handled.
     fn on_pointer_event(
@@ -283,6 +299,8 @@ pub struct FrameInputOutcome {
     pub consumed: bool,
     pub clipboard_write: Option<String>,
     pub file_dialog_requests: Vec<FileDialogRequest>,
+    /// Rejected reactive binding writes (never silently dropped, `M8.5`).
+    pub rejected_writes: Vec<(String, String)>,
 }
 
 /// One unified retained UI runtime driven strictly by canonical `CompiledTemplate`s (`P1.1`, `M8.1`).
@@ -311,6 +329,8 @@ pub struct UnifiedUiEngine {
     pub pending_file_dialogs: Vec<FileDialogRequest>,
     pub ime_preedit: String,
     pub ime_preedit_cursor: Option<(usize, usize)>,
+    text_measurer: Arc<dyn TextMeasurer>,
+    active_press_chains: IndexMap<(u64, u32, PointerButton), Vec<InstanceId>>,
     id_to_node_index: IndexMap<InstanceId, Vec<usize>>,
     focus_order: Vec<InstanceId>,
     dirty_layout: bool,
@@ -318,6 +338,10 @@ pub struct UnifiedUiEngine {
     has_time_materials: bool,
     last_viewport: Option<Rect>,
     last_color_profile: Option<ColorProfile>,
+    last_reactive_rev: u64,
+    last_hovered: IndexSet<InstanceId>,
+    last_pressed: IndexSet<InstanceId>,
+    last_focus: Option<InstanceId>,
     last_bindings: IndexMap<String, TypedValue>,
     last_overrides: IndexMap<String, IndexMap<String, PropValue>>,
     cached_display_list: Option<DisplayList>,
@@ -356,6 +380,8 @@ impl UnifiedUiEngine {
             pending_file_dialogs: Vec::new(),
             ime_preedit: String::new(),
             ime_preedit_cursor: None,
+            text_measurer: Arc::new(HeuristicTextMeasurer),
+            active_press_chains: IndexMap::new(),
             id_to_node_index: IndexMap::new(),
             focus_order: Vec::new(),
             dirty_layout: true,
@@ -363,12 +389,50 @@ impl UnifiedUiEngine {
             has_time_materials: false,
             last_viewport: None,
             last_color_profile: None,
+            last_reactive_rev: u64::MAX,
+            last_hovered: IndexSet::new(),
+            last_pressed: IndexSet::new(),
+            last_focus: None,
             last_bindings: IndexMap::new(),
             last_overrides: IndexMap::new(),
             cached_display_list: None,
         };
         eng.sync_template_reconcile()?;
         Ok(eng)
+    }
+
+    /// Inject a native shaped `TextMeasurer` (e.g. `FontSystem`) so widgets share identical
+    /// HarfBuzz caret/selection/hit coordinates with the renderer (`M8.5`).
+    pub fn set_text_measurer(&mut self, measurer: Arc<dyn TextMeasurer>) {
+        self.text_measurer = measurer;
+        self.dirty_layout = true;
+        self.dirty_paint = true;
+    }
+
+    /// Cancel all active presses, pointer captures, gestures, and IME preedit for a surface
+    /// (called on OS focus loss or window blur, `M8.5`).
+    pub fn cancel_surface_interactions(&mut self, surface_id: u64) {
+        self.active_press_chains
+            .retain(|(sid, _, _), _| *sid != surface_id);
+        if !self.pressed.is_empty() {
+            self.pressed.clear();
+            self.dirty_paint = true;
+        }
+        let stale_ptrs: Vec<u32> = self
+            .instances
+            .surface_capture
+            .keys()
+            .filter_map(|(sid, pid)| (*sid == surface_id).then_some(*pid))
+            .collect();
+        for pid in stale_ptrs {
+            self.instances.release_capture_on_surface(surface_id, pid);
+            self.gestures.cancel_pointer(pid);
+        }
+        if !self.ime_preedit.is_empty() || self.ime_preedit_cursor.is_some() {
+            self.ime_preedit.clear();
+            self.ime_preedit_cursor = None;
+            self.dirty_paint = true;
+        }
     }
 
     /// Register or override a declarative `SkinDef` by name (`SKIN-01`, `M8.1`).
@@ -470,19 +534,23 @@ impl UnifiedUiEngine {
         let anim_now_active = self.animations.active_count() > 0;
         let anim_changed = anim_was_active || anim_now_active;
 
-        let binding_vals = self.reactive.evaluate_all()?;
-        let bindings_changed = binding_vals != self.last_bindings;
+        let reactive_rev = self.reactive.revision();
+        let bindings_changed = reactive_rev != self.last_reactive_rev;
         let vp_changed =
             self.last_viewport != Some(viewport) || self.last_color_profile != Some(color_profile);
         let overrides_changed = self.instance_overrides != self.last_overrides;
+        let pseudo_changed = self.hovered != self.last_hovered
+            || self.pressed != self.last_pressed
+            || self.instances.focus != self.last_focus;
 
-        // Idle fast-path: ZERO resolve, ZERO layout, ZERO paint!
+        // Idle fast-path: ZERO evaluate_all, ZERO resolve, ZERO layout, ZERO paint!
         if !self.dirty_layout
             && !self.dirty_paint
             && !vp_changed
             && !bindings_changed
             && !anim_changed
             && !overrides_changed
+            && !pseudo_changed
             && !self.has_time_materials
         {
             if let Some(ref cached) = self.cached_display_list {
@@ -491,22 +559,41 @@ impl UnifiedUiEngine {
             }
         }
 
-        let prev_resolved = std::mem::take(&mut self.resolved_props);
-        let mut budget = ExecutionBudget::default();
-        let root_clone = self.template.root.clone();
-        self.resolve_node_recursive(
-            &root_clone,
-            &mut Vec::new(),
-            &binding_vals,
-            &prev_resolved,
-            &mut budget,
-        )?;
+        if bindings_changed {
+            self.last_bindings = self.reactive.evaluate_all()?;
+            self.last_reactive_rev = reactive_rev;
+        }
 
-        // Determine if layout can be skipped (paint-only fast path)!
-        let layout_props_changed = self.dirty_layout
-            || vp_changed
-            || prev_resolved.len() != self.resolved_props.len()
-            || layout_relevant_props_changed(&prev_resolved, &self.resolved_props);
+        // Paint-only fast-path (e.g. scrolling a 100k-row TableView or blinking a caret):
+        // skip property re-resolution & layout entirely when only widget state / paint changed (`M8.5`)!
+        let need_resolve = self.dirty_layout
+            || bindings_changed
+            || anim_changed
+            || overrides_changed
+            || pseudo_changed
+            || self.resolved_props.is_empty();
+
+        let layout_props_changed = if need_resolve {
+            let prev_resolved = std::mem::take(&mut self.resolved_props);
+            let binding_vals = std::mem::take(&mut self.last_bindings);
+            let mut budget = ExecutionBudget::default();
+            let root_clone = self.template.root.clone();
+            let res = self.resolve_node_recursive(
+                &root_clone,
+                &mut Vec::new(),
+                &binding_vals,
+                &prev_resolved,
+                &mut budget,
+            );
+            self.last_bindings = binding_vals;
+            res?;
+            self.dirty_layout
+                || vp_changed
+                || prev_resolved.len() != self.resolved_props.len()
+                || layout_relevant_props_changed(&prev_resolved, &self.resolved_props)
+        } else {
+            vp_changed
+        };
 
         if layout_props_changed {
             let layout_root = self.build_layout_node(&self.template.root, &mut Vec::new());
@@ -524,6 +611,7 @@ impl UnifiedUiEngine {
             &self.template.root,
             &mut Vec::new(),
             color_profile,
+            measurer,
             &mut dl.commands,
             &mut hit_nodes,
             &mut overlay_cmds,
@@ -541,8 +629,14 @@ impl UnifiedUiEngine {
         self.dirty_paint = false;
         self.last_viewport = Some(viewport);
         self.last_color_profile = Some(color_profile);
-        self.last_bindings = binding_vals;
-        self.last_overrides = self.instance_overrides.clone();
+        if pseudo_changed {
+            self.last_hovered = self.hovered.clone();
+            self.last_pressed = self.pressed.clone();
+            self.last_focus = self.instances.focus.clone();
+        }
+        if overrides_changed {
+            self.last_overrides = self.instance_overrides.clone();
+        }
         self.cached_display_list = Some(dl.clone());
         Ok(dl)
     }
@@ -576,10 +670,26 @@ impl UnifiedUiEngine {
 
         // 1. Determine target via surface capture or coordinate-only hit_test!
         let hit_at_point = self.hit_instance_at(x, y);
+        let hit_chain: Vec<InstanceId> = hit_at_point
+            .as_ref()
+            .map(|h| self.ancestor_chain(h))
+            .unwrap_or_default();
         let target_opt = if let Some(owner) = self.instances.capture_owner(surface_id, pointer_id) {
             Some(owner.clone())
         } else {
             hit_at_point.clone()
+        };
+
+        // Always consume press origin on pointerup/pointercancel even when releasing off-target (`M8.5`).
+        let pressed_chain = if kind == "pointerup" {
+            self.active_press_chains
+                .shift_remove(&(surface_id, pointer_id, button))
+        } else if kind == "pointercancel" {
+            self.active_press_chains
+                .retain(|(sid, pid, _), _| !(*sid == surface_id && *pid == pointer_id));
+            None
+        } else {
+            None
         };
 
         let Some(target) = target_opt else {
@@ -629,6 +739,9 @@ impl UnifiedUiEngine {
             }
             "pointerdown" => {
                 self.pressed.insert(target.clone());
+                let chain = self.ancestor_chain(&target);
+                self.active_press_chains
+                    .insert((surface_id, pointer_id, button), chain);
                 let _ = self.instances.set_focus(Some(target.clone()));
                 self.dirty_paint = true;
                 if button == PointerButton::Left {
@@ -648,6 +761,11 @@ impl UnifiedUiEngine {
                 if self.pressed.shift_remove(&target) {
                     self.dirty_paint = true;
                 }
+                if let Some(orig) = pressed_chain.as_ref().and_then(|c| c.first()) {
+                    if self.pressed.shift_remove(orig) {
+                        self.dirty_paint = true;
+                    }
+                }
                 if button == PointerButton::Left {
                     outcome.gestures.extend(self.gestures.pointer_up(
                         pointer_id,
@@ -659,7 +777,8 @@ impl UnifiedUiEngine {
                 }
             }
             "pointercancel" => {
-                if self.pressed.shift_remove(&target) {
+                if !self.pressed.is_empty() {
+                    self.pressed.clear();
                     self.dirty_paint = true;
                 }
                 self.instances
@@ -719,6 +838,11 @@ impl UnifiedUiEngine {
                 continue;
             };
             let disabled = is_node_disabled(&ir_node, self.resolved_props.get(&inst_id));
+            let press_matched = kind == "pointerup"
+                && pressed_chain
+                    .as_ref()
+                    .is_some_and(|ch| ch.contains(&inst_id))
+                && hit_chain.contains(&inst_id);
 
             // 3a. Registered widget interactive provider hook
             if !disabled {
@@ -731,13 +855,14 @@ impl UnifiedUiEngine {
                         .unwrap_or_default();
                     let props = self
                         .resolved_props
-                        .get(&inst_id)
-                        .cloned()
+                        .get_mut(&inst_id)
+                        .map(std::mem::take)
                         .unwrap_or_default();
                     let hovered = self.hovered.contains(&inst_id);
                     let pressed = self.pressed.contains(&inst_id);
                     let focused = self.instances.focus.as_ref() == Some(&inst_id);
                     let clip_copy = self.clipboard_text.clone();
+                    let measurer = Arc::clone(&self.text_measurer);
                     let mut state_buf = self.instances.state(&inst_id).cloned().unwrap_or_default();
                     let mut wctx = WidgetEventCtx {
                         author_id: &inst_id.author_id,
@@ -749,9 +874,11 @@ impl UnifiedUiEngine {
                         pressed,
                         focused,
                         disabled,
+                        press_matched,
                         bind_path: ir_node.bind.as_deref(),
                         action: ir_node.action.as_ref(),
                         clipboard_text: &clip_copy,
+                        text_measurer: measurer.as_ref(),
                         emitted_actions: Vec::new(),
                         write_proposals: Vec::new(),
                         request_capture: None,
@@ -770,6 +897,9 @@ impl UnifiedUiEngine {
                         &mut staged_writes,
                         &mut outcome,
                     );
+                    if let Some(slot) = self.resolved_props.get_mut(&inst_id) {
+                        *slot = props;
+                    }
                     if let Some(live) = self.instances.nodes.get_mut(&inst_id) {
                         live.state = state_buf;
                     }
@@ -780,8 +910,12 @@ impl UnifiedUiEngine {
                 }
             }
 
-            // 3b. Default node `-> action` on left pointerup if not already emitted by provider
-            if !disabled && kind == "pointerup" && button == PointerButton::Left && !widget_handled
+            // 3b. Default node `-> action` on left pointerup ONLY when press+release match (`M8.5`)
+            if !disabled
+                && kind == "pointerup"
+                && button == PointerButton::Left
+                && !widget_handled
+                && press_matched
             {
                 if let Some(act) = &ir_node.action {
                     staged_actions.push(act.clone());
@@ -870,7 +1004,9 @@ impl UnifiedUiEngine {
 
         outcome.emitted_actions.extend(staged_actions);
         for (path, tv) in staged_writes {
-            let _ = self.reactive.request_write(&path, tv);
+            if let Err(err) = self.reactive.request_write(&path, tv) {
+                outcome.rejected_writes.push((path, err.to_string()));
+            }
         }
 
         if kind == "pointerup" {
@@ -923,15 +1059,15 @@ impl UnifiedUiEngine {
             let Some(ir_node) = node_at_path(&self.template.root, &path).cloned() else {
                 continue;
             };
-            let props = self
-                .resolved_props
-                .get(&inst_id)
-                .cloned()
-                .unwrap_or_default();
-            if is_node_disabled(&ir_node, Some(&props)) {
+            if is_node_disabled(&ir_node, self.resolved_props.get(&inst_id)) {
                 continue;
             }
             if let Some(provider) = self.widget_registry.get(&ir_node.kind).cloned() {
+                let props = self
+                    .resolved_props
+                    .get_mut(&inst_id)
+                    .map(std::mem::take)
+                    .unwrap_or_default();
                 let rect = self
                     .layout
                     .rects
@@ -939,6 +1075,7 @@ impl UnifiedUiEngine {
                     .copied()
                     .unwrap_or_default();
                 let clip_copy = self.clipboard_text.clone();
+                let measurer = Arc::clone(&self.text_measurer);
                 let mut state_buf = self.instances.state(&inst_id).cloned().unwrap_or_default();
                 let mut wctx = WidgetEventCtx {
                     author_id: &inst_id.author_id,
@@ -950,9 +1087,11 @@ impl UnifiedUiEngine {
                     pressed: self.pressed.contains(&inst_id),
                     focused: self.instances.focus.as_ref() == Some(&inst_id),
                     disabled: false,
+                    press_matched: false,
                     bind_path: ir_node.bind.as_deref(),
                     action: ir_node.action.as_ref(),
                     clipboard_text: &clip_copy,
+                    text_measurer: measurer.as_ref(),
                     emitted_actions: Vec::new(),
                     write_proposals: Vec::new(),
                     request_capture: None,
@@ -971,6 +1110,9 @@ impl UnifiedUiEngine {
                     &mut staged_writes,
                     &mut outcome,
                 );
+                if let Some(slot) = self.resolved_props.get_mut(&inst_id) {
+                    *slot = props;
+                }
                 if let Some(live) = self.instances.nodes.get_mut(&inst_id) {
                     live.state = state_buf;
                 }
@@ -980,7 +1122,12 @@ impl UnifiedUiEngine {
                 }
             }
             // Generic clipped container wheel scroll fallback (when `clip=true` on a container)
-            let is_clipped = matches!(props.get("clip"), Some(TypedValue::Bool(true)));
+            let is_clipped = matches!(
+                self.resolved_props
+                    .get(&inst_id)
+                    .and_then(|p| p.get("clip")),
+                Some(TypedValue::Bool(true))
+            );
             if is_clipped {
                 if let Some(live) = self.instances.nodes.get_mut(&inst_id) {
                     let cur_y = live
@@ -1010,7 +1157,9 @@ impl UnifiedUiEngine {
 
         outcome.emitted_actions.extend(staged_actions);
         for (path, tv) in staged_writes {
-            let _ = self.reactive.request_write(&path, tv);
+            if let Err(err) = self.reactive.request_write(&path, tv) {
+                outcome.rejected_writes.push((path, err.to_string()));
+            }
         }
         outcome.write_proposals = self.reactive.commit_writes();
         Ok(outcome)
@@ -1044,15 +1193,15 @@ impl UnifiedUiEngine {
                 let Some(ir_node) = node_at_path(&self.template.root, &path).cloned() else {
                     continue;
                 };
-                let props = self
-                    .resolved_props
-                    .get(&inst_id)
-                    .cloned()
-                    .unwrap_or_default();
-                if is_node_disabled(&ir_node, Some(&props)) {
+                if is_node_disabled(&ir_node, self.resolved_props.get(&inst_id)) {
                     continue;
                 }
                 if let Some(provider) = self.widget_registry.get(&ir_node.kind).cloned() {
+                    let props = self
+                        .resolved_props
+                        .get_mut(&inst_id)
+                        .map(std::mem::take)
+                        .unwrap_or_default();
                     let rect = self
                         .layout
                         .rects
@@ -1060,6 +1209,7 @@ impl UnifiedUiEngine {
                         .copied()
                         .unwrap_or_default();
                     let clip_copy = self.clipboard_text.clone();
+                    let measurer = Arc::clone(&self.text_measurer);
                     let mut state_buf = self.instances.state(&inst_id).cloned().unwrap_or_default();
                     let mut wctx = WidgetEventCtx {
                         author_id: &inst_id.author_id,
@@ -1071,9 +1221,11 @@ impl UnifiedUiEngine {
                         pressed: self.pressed.contains(&inst_id),
                         focused: self.instances.focus.as_ref() == Some(&inst_id),
                         disabled: false,
+                        press_matched: false,
                         bind_path: ir_node.bind.as_deref(),
                         action: ir_node.action.as_ref(),
                         clipboard_text: &clip_copy,
+                        text_measurer: measurer.as_ref(),
                         emitted_actions: Vec::new(),
                         write_proposals: Vec::new(),
                         request_capture: None,
@@ -1092,6 +1244,9 @@ impl UnifiedUiEngine {
                         &mut staged_writes,
                         &mut outcome,
                     );
+                    if let Some(slot) = self.resolved_props.get_mut(&inst_id) {
+                        *slot = props;
+                    }
                     if let Some(live) = self.instances.nodes.get_mut(&inst_id) {
                         live.state = state_buf;
                     }
@@ -1121,7 +1276,9 @@ impl UnifiedUiEngine {
 
         outcome.emitted_actions.extend(staged_actions);
         for (path, tv) in staged_writes {
-            let _ = self.reactive.request_write(&path, tv);
+            if let Err(err) = self.reactive.request_write(&path, tv) {
+                outcome.rejected_writes.push((path, err.to_string()));
+            }
         }
         outcome.write_proposals = self.reactive.commit_writes();
         Ok(outcome)
@@ -1145,12 +1302,7 @@ impl UnifiedUiEngine {
         let Some(ir_node) = node_at_path(&self.template.root, &path).cloned() else {
             return Ok(outcome);
         };
-        let props = self
-            .resolved_props
-            .get(&focused_id)
-            .cloned()
-            .unwrap_or_default();
-        if is_node_disabled(&ir_node, Some(&props)) {
+        if is_node_disabled(&ir_node, self.resolved_props.get(&focused_id)) {
             return Ok(outcome);
         }
 
@@ -1158,6 +1310,11 @@ impl UnifiedUiEngine {
         let mut staged_writes = Vec::new();
 
         if let Some(provider) = self.widget_registry.get(&ir_node.kind).cloned() {
+            let props = self
+                .resolved_props
+                .get_mut(&focused_id)
+                .map(std::mem::take)
+                .unwrap_or_default();
             let rect = self
                 .layout
                 .rects
@@ -1165,6 +1322,7 @@ impl UnifiedUiEngine {
                 .copied()
                 .unwrap_or_default();
             let clip_copy = self.clipboard_text.clone();
+            let measurer = Arc::clone(&self.text_measurer);
             let mut state_buf = self
                 .instances
                 .state(&focused_id)
@@ -1180,9 +1338,11 @@ impl UnifiedUiEngine {
                 pressed: self.pressed.contains(&focused_id),
                 focused: true,
                 disabled: false,
+                press_matched: false,
                 bind_path: ir_node.bind.as_deref(),
                 action: ir_node.action.as_ref(),
                 clipboard_text: &clip_copy,
+                text_measurer: measurer.as_ref(),
                 emitted_actions: Vec::new(),
                 write_proposals: Vec::new(),
                 request_capture: None,
@@ -1201,6 +1361,9 @@ impl UnifiedUiEngine {
                 &mut staged_writes,
                 &mut outcome,
             );
+            if let Some(slot) = self.resolved_props.get_mut(&focused_id) {
+                *slot = props;
+            }
             if let Some(live) = self.instances.nodes.get_mut(&focused_id) {
                 live.state = state_buf;
             }
@@ -1209,7 +1372,9 @@ impl UnifiedUiEngine {
 
         outcome.emitted_actions.extend(staged_actions);
         for (path, tv) in staged_writes {
-            let _ = self.reactive.request_write(&path, tv);
+            if let Err(err) = self.reactive.request_write(&path, tv) {
+                outcome.rejected_writes.push((path, err.to_string()));
+            }
         }
         outcome.write_proposals = self.reactive.commit_writes();
         Ok(outcome)
@@ -1234,7 +1399,12 @@ impl UnifiedUiEngine {
                     let empty = IndexMap::new();
                     let props = self.resolved_props.get(focused).unwrap_or(&empty);
                     let state = self.instances.state(focused).unwrap_or(&empty);
-                    if let Some(area) = provider.ime_cursor_area(rect, props, state) {
+                    if let Some(area) = provider.ime_cursor_area_measured(
+                        rect,
+                        props,
+                        state,
+                        self.text_measurer.as_ref(),
+                    ) {
                         return Some(area);
                     }
                 }
@@ -1369,6 +1539,16 @@ impl UnifiedUiEngine {
             children: child_ids,
         });
         Some(id)
+    }
+
+    fn ancestor_chain(&self, start: &InstanceId) -> Vec<InstanceId> {
+        let mut chain = Vec::new();
+        let mut cur = Some(start.clone());
+        while let Some(id) = cur {
+            chain.push(id.clone());
+            cur = self.instances.nodes.get(&id).and_then(|n| n.parent.clone());
+        }
+        chain
     }
 
     fn cycle_focus(&mut self, reverse: bool) {
@@ -1728,6 +1908,7 @@ impl UnifiedUiEngine {
         node: &IrNode,
         path: &mut Vec<usize>,
         color_profile: ColorProfile,
+        measurer: &dyn TextMeasurer,
         cmds: &mut Vec<DisplayCmd>,
         hits: &mut Vec<HitNode>,
         overlay_cmds: &mut Vec<DisplayCmd>,
@@ -1982,6 +2163,7 @@ impl UnifiedUiEngine {
                     theme: &self.template.theme,
                     elapsed_time_s: self.elapsed_time_s,
                     ime_preedit: if focused { &self.ime_preedit } else { "" },
+                    text_measurer: measurer,
                 };
                 provider.emit_display_cmds_ctx(&pctx, &mut self_cmds);
                 if let Some(ov_shape) = provider.overlay_hit_shape(rect, props, state) {
@@ -2088,11 +2270,16 @@ impl UnifiedUiEngine {
                             TextAlign::Right => rect.x + rect.w - 8.0,
                             TextAlign::Left => rect.x + 8.0,
                         };
+                        let text_y = if rect.h > size * 2.2 {
+                            rect.y + size * 0.68
+                        } else {
+                            rect.y + rect.h * 0.5
+                        };
                         self_cmds.push(DisplayCmd::DrawGlyphRun {
                             font_family,
                             text: label.clone(),
                             x: text_x,
-                            y: rect.y + (rect.h + size * 0.72) * 0.5,
+                            y: text_y,
                             size,
                             weight,
                             color,
@@ -2132,6 +2319,7 @@ impl UnifiedUiEngine {
                 ch,
                 path,
                 color_profile,
+                measurer,
                 &mut child_cmds,
                 &mut child_hits,
                 overlay_cmds,
@@ -2355,7 +2543,13 @@ fn layout_relevant_props_changed(
         let Some(pprops) = prev.get(id) else {
             return true;
         };
+        let fixed_box = nprops.contains_key("width")
+            && nprops.contains_key("height")
+            && !matches!(nprops.get("wrap"), Some(TypedValue::Bool(true)));
         for &k in LAYOUT_KEYS {
+            if k == "text" && fixed_box {
+                continue;
+            }
             if pprops.get(k) != nprops.get(k) {
                 return true;
             }

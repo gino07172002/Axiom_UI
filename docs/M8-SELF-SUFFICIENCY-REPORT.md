@@ -7,20 +7,20 @@ This report documents the independent verification of **Axiom UI Framework** (`M
 | Constraint | Verified Result |
 |---|---|
 | Completely separate Cargo workspace (`D:\Axiom_UI_Samples`) | **PASS** — independent `Cargo.toml` and `Cargo.lock` depending **only** on `axiom-ui = { path = "../Axiom_UI/crates/axiom-ui" }` and `anyhow` |
-| Zero dependency on Axiom Game Engine or `egui` | **PASS** — `cargo metadata --format-version 1 --offline` reports **334 packages, 0 forbidden** (`axiom-core`, `axiom-runtime`, `axiom-fps`, `axiom-rts`, `axiom-action`, `axiom-combat`, `egui*`, `bevy`) |
+| Zero dependency on Axiom Game Engine or `egui` | **PASS** — `cargo metadata --format-version 1 --offline` reports **398 packages, 0 forbidden** (`axiom-core`, `axiom-runtime`, `axiom-fps`, `axiom-rts`, `axiom-action`, `axiom-combat`, `egui*`, `bevy`) |
 | Zero edits to `axiom-ui-core` during external app build | **PASS** — `axiom-ui-core` remained completely untouched |
 | Zero widget rewrites & zero direct `DisplayList` for ordinary UI | **PASS** — all 5 apps author ordinary UI purely in `.aul` + built-in standard widgets; only `node-editor` implements 1 formal `WidgetPaintProvider` extension (`NodeCanvas`) for its pan/zoom/wired graph canvas |
 | Real interactive operation (not static screenshots) | **PASS** — every app executes coordinate-only clicks, drags, wheel scrolls, text/CJK typing, keyboard shortcuts, clipboard/file-dialog hooks, state assertions, and hardware `wgpu 24` PNG readback |
 
 ## 2. Measured Application Sizes & Interactive Coverage
 
-| # | Standalone App | AUL Lines (Bytes) | Rust App Lines (Bytes) | Custom `WidgetPaintProvider` | Verified Interactive Flows | Hardware `wgpu 24` Render |
-|---|---|---:|---:|---:|---|---|
-| 1 | `file-explorer` | **33** (`1,985 B`) | `263` (`12,261 B`) | `0` | Mock `FilePicker` mount, `TreeView` folder switch, 2,003-row virtualized `TableView`, CJK IME Rename `Dialog` (`核心模組.rs`), right-click `ContextMenu` -> `Copy Path` clipboard | ![File Explorer](evidence/m8_samples/01_file_explorer.png) |
-| 2 | `text-editor` | **28** (`1,571 B`) | `176` (`8,150 B`) | `0` | Multi-line `TextArea` editing (`// 新增功能測試`), `Ctrl+Z`/`Ctrl+Y` Undo/Redo, `Ctrl+S` save command, clipboard copy, `Find Next` search bar, buffer switch to `中文筆記.md` (Traditional Chinese + Emoji 🚀 via `cosmic-text`) | ![Text Editor](evidence/m8_samples/02_text_editor.png) |
-| 3 | `hmi-monitor` | **56** (`3,382 B`) | `233` (`10,030 B`) | `0` | 60-tick high-frequency 60Hz SCADA telemetry stream (`on_tick`), live `Chart`s (Torque & Temp) + `Donut` (Servo Load %), 6-axis `PropertyGrid`, `AUTO`/`MANUAL`/`TEACH` `Tabs`, `E-STOP` power cut + critical alarm + cycle start interlock refusal + fault reset | ![HMI Monitor](evidence/m8_samples/03_hmi_monitor.png) |
-| 4 | `node-editor` | **30** (`1,704 B`) | `636` (`24,081 B`) | `1` (`NodeCanvas`) | Toolbar `+ Math Node` & `Auto-Wire`, coordinate drag moving `Color Grade` node with live cubic Bezier wires, mouse-wheel zoom (`100% -> 112%`), `Bypass` toggle + `PropertyGrid` inspector sync | ![Node Editor](evidence/m8_samples/04_node_editor.png) |
-| 5 | `game-character-menu` | **49** (`3,052 B`) | `211` (`9,152 B`) | `0` | Custom `naga`-validated `astral_aura` WGSL shader, circular `mask_shape=circle` crest, 3D `ExternalSurface` turntable, `ListBox` gear stats swap, slanted `hit_polygon` cutout miss vs center hit, 6-node `layout=radial` rune wheel, `Tab` keyboard traversal | ![Game Character Menu](evidence/m8_samples/05_game_character_menu.png) |
+| # | Standalone App | AUL Lines (o200k BPE) | Custom `WidgetPaintProvider` | Verified Interactive Flows (M8.4 + M8.5 Hardening) | Hardware `wgpu 24` Render |
+|---|---|---:|---:|---|---|
+| 1 | `file-explorer` | **34** (`597` tokens) | `0` | Real `std::fs::read_dir`/`create_dir`/`rename` disk mount, `TreeView`, 2k+ virtual `TableView` w/ proportional widths & badges, CJK Rename `Dialog`, `ContextMenu` -> clean copyable path | ![File Explorer](evidence/m8_samples/01_file_explorer.png) |
+| 2 | `text-editor` | **33** (`556` tokens) | `0` | Real `std::fs::write`/`read_to_string` persistence + startup reload, per-canonical-path `doc_id` Undo/Redo isolation (tab switch + same-tab open), `OPEN ERR` / `SAVE ERR` integrity, Word Wrap, Syntax, Find highlights, CJK + Emoji 🚀 | ![Text Editor](evidence/m8_samples/02_text_editor.png) |
+| 3 | `hmi-monitor` | **58** (`1,124` tokens) | `0` | Throttled `on_tick_hz(60.0)` cadence + 0-relayout steady-state ticks, enforced `Interlock`, cross-widget `Reset -> E-STOP` non-trigger check, honest `-0.4s` Charts w/ WARN/LIMIT lines, read-only 6-axis `PropertyGrid` | ![HMI Monitor](evidence/m8_samples/03_hmi_monitor.png) |
+| 4 | `node-editor` | **31** (`494` tokens) | `1` (`NodeCanvas`) | Auto `Fit Graph` framing (all 5 nodes centered), direct pointer port-to-port wire dragging, typed ports (`RGBA`/`Mask`/`HDR`), wheel zoom, read-only `PropertyGrid` + `NODE PARAMETERS` sync | ![Node Editor](evidence/m8_samples/04_node_editor.png) |
+| 5 | `game-character-menu` | **61** (`1,360` tokens) | `0` | 512px 3D Celestial Grimoire & Astrolabe turntable, `naga`-validated `astral_aura` WGSL, circular mask crest, slanted `hit_polygon`, synced 6-node `layout=radial` rune wheel (`Nix`/`NIX`), `Tab` traversal | ![Game Character Menu](evidence/m8_samples/05_game_character_menu.png) |
 
 ## 3. Real Standard-Widget Bugs Caught & Fixed by External Testing
 
@@ -31,6 +31,6 @@ Building and visually inspecting the 5 external apps caught **two genuine widget
 
 ## 4. Honest Remaining Gaps
 
-- **Real LLM Multi-Turn BPE Token Benchmark (`AI-02`):** Table §2 reports measured AUL/Rust line and UTF-8 byte sizes for all 5 external apps, NOT live multi-model BPE token counts. Actual cold/warm LLM prompt+completion trials across third-party frameworks (Slint / egui / Qt) remain tracked under `AI-02` (`Partial-native`).
+- **Real LLM Multi-Turn `pass@1` Trials (`AI-02`):** Exact pinned OpenAI BPE static token counts (`tiktoken-rs 0.12.1`, `o200k_base` & `cl100k_base`) are now verified in [docs/evidence/m8/bpe_token_report.json](evidence/m8/bpe_token_report.json), while live multi-model LLM API `pass@1` & retry-cost experiments remain explicitly tracked under `AI-02` (`Partial-native`).
 - **Cross-Platform CI & Live OS QA (`DESK-02`, `DESK-03`):** All 5 apps compiled and rendered on Windows 11 (`NVIDIA GeForce MX150` Vulkan, `rustc 1.99.1`); Linux X11/Wayland and macOS Metal CI runners plus live two-monitor drag and screen-reader client QA remain pending.
 - **Axiom Game Engine Feature-Flag Wire-Up (`INT-01`):** `D:\rust_learn` remains untouched with `egui` preserved behind `UiBackendMode::EguiLegacy` until explicit engine integration and human visual parity approval.

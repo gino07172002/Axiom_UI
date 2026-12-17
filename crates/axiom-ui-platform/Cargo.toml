@@ -15,5 +15,6 @@ wgpu.workspace = true
 pollster.workspace = true
 arboard.workspace = true
 accesskit.workspace = true
+accesskit_winit.workspace = true
 rfd.workspace = true
 indexmap.workspace = true

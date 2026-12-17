@@ -122,93 +122,93 @@
   "real_m8_apps": [
     {
       "app": "M8.3 studio_editor.aul",
-      "aul_bytes": 2547,
-      "aul_cl100k": 727,
-      "aul_o200k": 740,
-      "ir_json_cl100k": 4112,
-      "ir_json_o200k": 4151,
-      "lines": 42,
-      "savings_vs_json_o200k_pct": 82.2
-    },
-    {
-      "app": "M8.3 file_explorer.aul",
-      "aul_bytes": 1974,
-      "aul_cl100k": 535,
-      "aul_o200k": 550,
-      "ir_json_cl100k": 2983,
-      "ir_json_o200k": 3026,
-      "lines": 32,
-      "savings_vs_json_o200k_pct": 81.8
-    },
-    {
-      "app": "M8.3 responsive_dashboard.aul",
-      "aul_bytes": 2691,
-      "aul_cl100k": 803,
-      "aul_o200k": 812,
-      "ir_json_cl100k": 4682,
-      "ir_json_o200k": 4736,
-      "lines": 46,
-      "savings_vs_json_o200k_pct": 82.9
-    },
-    {
-      "app": "M8.3 aaa_game_ui.aul",
-      "aul_bytes": 2899,
-      "aul_cl100k": 907,
-      "aul_o200k": 920,
-      "ir_json_cl100k": 5254,
-      "ir_json_o200k": 5315,
-      "lines": 47,
-      "savings_vs_json_o200k_pct": 82.7
-    },
-    {
-      "app": "M8.4 external/file-explorer",
-      "aul_bytes": 1985,
-      "aul_cl100k": 553,
-      "aul_o200k": 566,
-      "ir_json_cl100k": 3110,
-      "ir_json_o200k": 3157,
-      "lines": 33,
-      "savings_vs_json_o200k_pct": 82.1
-    },
-    {
-      "app": "M8.4 external/text-editor",
-      "aul_bytes": 1571,
-      "aul_cl100k": 471,
-      "aul_o200k": 481,
-      "ir_json_cl100k": 2591,
-      "ir_json_o200k": 2620,
-      "lines": 28,
-      "savings_vs_json_o200k_pct": 81.6
-    },
-    {
-      "app": "M8.4 external/hmi-monitor",
-      "aul_bytes": 3382,
-      "aul_cl100k": 1022,
-      "aul_o200k": 1030,
-      "ir_json_cl100k": 5896,
-      "ir_json_o200k": 5960,
-      "lines": 56,
-      "savings_vs_json_o200k_pct": 82.7
-    },
-    {
-      "app": "M8.4 external/node-editor",
-      "aul_bytes": 1704,
-      "aul_cl100k": 473,
-      "aul_o200k": 482,
-      "ir_json_cl100k": 2648,
-      "ir_json_o200k": 2679,
-      "lines": 30,
+      "aul_bytes": 2686,
+      "aul_cl100k": 769,
+      "aul_o200k": 782,
+      "ir_json_cl100k": 4291,
+      "ir_json_o200k": 4333,
+      "lines": 44,
       "savings_vs_json_o200k_pct": 82.0
     },
     {
-      "app": "M8.4 external/game-character-menu",
-      "aul_bytes": 3052,
-      "aul_cl100k": 985,
-      "aul_o200k": 990,
-      "ir_json_cl100k": 5514,
-      "ir_json_o200k": 5568,
-      "lines": 49,
+      "app": "M8.3 file_explorer.aul",
+      "aul_bytes": 2052,
+      "aul_cl100k": 565,
+      "aul_o200k": 579,
+      "ir_json_cl100k": 3044,
+      "ir_json_o200k": 3087,
+      "lines": 32,
+      "savings_vs_json_o200k_pct": 81.2
+    },
+    {
+      "app": "M8.3 responsive_dashboard.aul",
+      "aul_bytes": 2839,
+      "aul_cl100k": 863,
+      "aul_o200k": 872,
+      "ir_json_cl100k": 4842,
+      "ir_json_o200k": 4897,
+      "lines": 47,
       "savings_vs_json_o200k_pct": 82.2
+    },
+    {
+      "app": "M8.3 aaa_game_ui.aul",
+      "aul_bytes": 4043,
+      "aul_cl100k": 1265,
+      "aul_o200k": 1280,
+      "ir_json_cl100k": 7260,
+      "ir_json_o200k": 7329,
+      "lines": 61,
+      "savings_vs_json_o200k_pct": 82.5
+    },
+    {
+      "app": "M8.4 external/file-explorer",
+      "aul_bytes": 2073,
+      "aul_cl100k": 584,
+      "aul_o200k": 597,
+      "ir_json_cl100k": 3237,
+      "ir_json_o200k": 3284,
+      "lines": 34,
+      "savings_vs_json_o200k_pct": 81.8
+    },
+    {
+      "app": "M8.4 external/text-editor",
+      "aul_bytes": 1893,
+      "aul_cl100k": 547,
+      "aul_o200k": 556,
+      "ir_json_cl100k": 3084,
+      "ir_json_o200k": 3123,
+      "lines": 33,
+      "savings_vs_json_o200k_pct": 82.2
+    },
+    {
+      "app": "M8.4 external/hmi-monitor",
+      "aul_bytes": 3605,
+      "aul_cl100k": 1117,
+      "aul_o200k": 1124,
+      "ir_json_cl100k": 6364,
+      "ir_json_o200k": 6429,
+      "lines": 58,
+      "savings_vs_json_o200k_pct": 82.5
+    },
+    {
+      "app": "M8.4 external/node-editor",
+      "aul_bytes": 1756,
+      "aul_cl100k": 485,
+      "aul_o200k": 494,
+      "ir_json_cl100k": 2751,
+      "ir_json_o200k": 2782,
+      "lines": 31,
+      "savings_vs_json_o200k_pct": 82.2
+    },
+    {
+      "app": "M8.4 external/game-character-menu",
+      "aul_bytes": 4260,
+      "aul_cl100k": 1356,
+      "aul_o200k": 1360,
+      "ir_json_cl100k": 7406,
+      "ir_json_o200k": 7471,
+      "lines": 61,
+      "savings_vs_json_o200k_pct": 81.8
     }
   ],
   "tokenizer_library": "tiktoken-rs 0.12.1"

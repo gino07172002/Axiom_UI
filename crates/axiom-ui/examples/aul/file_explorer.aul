@@ -5,22 +5,22 @@ Window #root "Axiom File Explorer (AUL-Driven)":
     MenuBar #menubar options="File|Edit|View|Tools|Help" <-> explorer.menu h=28
     Toolbar #toolbar h=42:
       Row pad=6 gap=8 align=center fill:
-        Button #btn_up "Up" w=58 h=28 -> nav_up
+        Button #btn_up "Up" w=54 h=28 -> nav_up
         Button #btn_new "New Folder" w=96 h=28 bg=$accent color=#ffffff -> new_folder
-        Button #btn_rename "Rename" w=78 h=28 -> open_rename
+        Button #btn_rename "Rename" w=76 h=28 -> open_rename
         Divider w=1 h=22
-        Input #search_box placeholder="Search 100,000 files / 搜尋檔案..." <-> explorer.query w=280 h=28
-        ComboBox #cmb_filter options="All Files|Rust (.rs)|AUL (.aul)|Assets" <-> explorer.filter w=136 h=28
-        FilePicker #picker_root "Open Root" placeholder="D:/workspace" <-> explorer.root_dir fill
+        Input #search_box placeholder="Search 100,000 files / 搜尋檔案..." <-> explorer.query w=270 h=28
+        ComboBox #cmb_filter options="All Files|Rust (.rs)|AUL (.aul)|Assets" <-> explorer.filter w=132 h=28
+        FilePicker #picker_root "Open Root" placeholder="D:/Axiom_UI" <-> explorer.root_dir fill
     Row pad=8 gap=8 fill:
-      Column w=230 gap=6:
-        Text "Workspace Folders" font=12 weight=600 color=$muted
-        TreeView #folder_tree rows=@explorer.folders <-> explorer.current_folder fill
+      Column w=210 gap=6:
+        Text "WORKSPACE FOLDERS" font=11 weight=700 color=$muted
+        TreeView #folder_tree rows=@explorer.folders <-> explorer.current_folder -> select_folder fill
       Column gap=6 fill:
         Row gap=8 align=center h=24:
           Text @explorer.breadcrumb font=12 weight=600 color=$text fill
           Badge #count_badge @explorer.count_label w=116 h=22
-        TableView #file_table columns="Name|Type|Size|Modified" rows=@explorer.files <-> explorer.selected_file fill
+        TableView #file_table columns="Name|Type|Size|Modified" col_widths="2.4*,78,96,128" col_align="left,left,right,right" rows=@explorer.files <-> explorer.selected_file fill
     StatusBar #statusbar text=@explorer.status_bar h=26
     ContextMenu #ctx_menu options="Open|Rename|Copy Path|Delete" visible=@explorer.show_context <-> explorer.context_action anchor=center offset_x=40 offset_y=-20
     Dialog #rename_dialog "Rename Item" visible=@explorer.show_rename anchor=center w=380 h=172:

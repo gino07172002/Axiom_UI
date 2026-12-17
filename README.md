@@ -192,15 +192,15 @@ Raw machine-readable report: [docs/evidence/m8/bpe_token_report.json](docs/evide
 
 | Real Application UI (`.aul`) | Lines | UTF-8 Bytes | **AUL (`o200k`)** | **AUL (`cl100k`)** | Canonical IR JSON (`o200k`) | AUL Savings vs IR JSON |
 |---|---:|---:|---:|---:|---:|---:|
-| M8.3 `studio_editor.aul` | 42 | 2,547 B | **740** | 727 | 4,151 | **-82.2%** |
-| M8.3 `file_explorer.aul` | 32 | 1,974 B | **550** | 535 | 3,026 | **-81.8%** |
-| M8.3 `responsive_dashboard.aul` | 46 | 2,691 B | **812** | 803 | 4,736 | **-82.9%** |
-| M8.3 `aaa_game_ui.aul` | 47 | 2,899 B | **920** | 907 | 5,315 | **-82.7%** |
-| M8.4 `external/file-explorer` | 33 | 1,985 B | **566** | 553 | 3,157 | **-82.1%** |
-| M8.4 `external/text-editor` | 28 | 1,571 B | **481** | 471 | 2,620 | **-81.6%** |
-| M8.4 `external/hmi-monitor` | 56 | 3,382 B | **1,030** | 1,022 | 5,960 | **-82.7%** |
-| M8.4 `external/node-editor` | 30 | 1,704 B | **482** | 473 | 2,679 | **-82.0%** |
-| M8.4 `external/game-character-menu` | 49 | 3,052 B | **990** | 985 | 5,568 | **-82.2%** |
+| M8.3 `studio_editor.aul` | 44 | 2,686 B | **782** | 769 | 4,333 | **-82.0%** |
+| M8.3 `file_explorer.aul` | 32 | 2,052 B | **579** | 565 | 3,087 | **-81.2%** |
+| M8.3 `responsive_dashboard.aul` | 47 | 2,839 B | **872** | 863 | 4,897 | **-82.2%** |
+| M8.3 `aaa_game_ui.aul` | 61 | 4,043 B | **1,280** | 1,265 | 7,329 | **-82.5%** |
+| M8.4 `external/file-explorer` | 34 | 2,073 B | **597** | 584 | 3,284 | **-81.8%** |
+| M8.4 `external/text-editor` | 33 | 1,893 B | **556** | 547 | 3,123 | **-82.2%** |
+| M8.4 `external/hmi-monitor` | 58 | 3,605 B | **1,124** | 1,117 | 6,429 | **-82.5%** |
+| M8.4 `external/node-editor` | 31 | 1,756 B | **494** | 485 | 2,782 | **-82.2%** |
+| M8.4 `external/game-character-menu` | 61 | 4,260 B | **1,360** | 1,356 | 7,471 | **-81.8%** |
 
 ### 3. O(1) Local Atomic Patch & Bounded AI Agent Round-Trip Scaling
 
@@ -262,7 +262,7 @@ CPU Reference Renderer     Native wgpu 24 GPU Renderer
 # Verify ARCH-01 dependency boundary (all 7 crates, 0 forbidden)
 .\scripts\check-deps.ps1
 
-# Strict clippy & full 47-test conformance suite
+# Strict clippy & full 49-test conformance suite (+ 5 external sample apps = 54 tests)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
@@ -277,26 +277,26 @@ cargo run -p axiom-ui --example standalone_app
 
 ## M8.3 AUL-Driven Showcases (Zero Hand-Assembled DisplayLists)
 
-Every screen below is authored purely in 32–47 lines of `.aul` using standard built-in widgets, reactive telemetry, and hardware `wgpu 24` rendering (`crates/axiom-ui/examples/aul/`):
+Every screen below is authored purely in 32–61 lines of `.aul` using standard built-in widgets, reactive telemetry, and hardware `wgpu 24` rendering (`crates/axiom-ui/examples/aul/`):
 
 | Showcase | AUL Source | Rendered GPU Output |
 |---|---|---|
-| **Studio Editor (42-line AUL · 740 `o200k` tokens · ViewportHole)** | [studio_editor.aul](crates/axiom-ui/examples/aul/studio_editor.aul) | ![M8 Studio Editor](docs/evidence/m8/m8_aul_studio_editor.png) |
-| **100k Virtual File Explorer (32-line AUL · 550 `o200k` tokens · Modal)** | [file_explorer.aul](crates/axiom-ui/examples/aul/file_explorer.aul) | ![M8 File Explorer](docs/evidence/m8/m8_aul_file_explorer.png) |
-| **Responsive Analytics Dashboard (46-line AUL · 812 `o200k` tokens)** | [responsive_dashboard.aul](crates/axiom-ui/examples/aul/responsive_dashboard.aul) | ![M8 Dashboard](docs/evidence/m8/m8_aul_responsive_dashboard.png) |
-| **AAA Game UI (47-line AUL · 920 `o200k` tokens · WGSL · Mask · Radial)** | [aaa_game_ui.aul](crates/axiom-ui/examples/aul/aaa_game_ui.aul) | ![M8 AAA Game UI](docs/evidence/m8/m8_aul_aaa_game_ui.png) |
+| **Studio Editor (44-line AUL · 782 `o200k` tokens · Live 3D Backdrop via ViewportHole)** | [studio_editor.aul](crates/axiom-ui/examples/aul/studio_editor.aul) | ![M8 Studio Editor](docs/evidence/m8/m8_aul_studio_editor.png) |
+| **100k Virtual File Explorer (32-line AUL · 579 `o200k` tokens · Cached Sort · Modal)** | [file_explorer.aul](crates/axiom-ui/examples/aul/file_explorer.aul) | ![M8 File Explorer](docs/evidence/m8/m8_aul_file_explorer.png) |
+| **Responsive Analytics Dashboard (47-line AUL · 872 `o200k` tokens · Axes & SLA Line)** | [responsive_dashboard.aul](crates/axiom-ui/examples/aul/responsive_dashboard.aul) | ![M8 Dashboard](docs/evidence/m8/m8_aul_responsive_dashboard.png) |
+| **AAA Game UI (61-line AUL · 1,280 `o200k` tokens · Halberd Turntable · WGSL · Radial)** | [aaa_game_ui.aul](crates/axiom-ui/examples/aul/aaa_game_ui.aul) | ![M8 AAA Game UI](docs/evidence/m8/m8_aul_aaa_game_ui.png) |
 
-## M8.4 Five External Self-Sufficiency Verification Apps (`D:\Axiom_UI_Samples`)
+## M8.4 / M8.5 Five External Self-Sufficiency Verification Apps (`D:\Axiom_UI_Samples`)
 
-Built in a completely separate Cargo workspace depending **only** on `axiom-ui` (0 game-engine deps, 0 `egui` deps, 0 edits to `axiom-ui-core`, full interactive end-to-end tests passing; breakdown in [docs/M8-SELF-SUFFICIENCY-REPORT.md](docs/M8-SELF-SUFFICIENCY-REPORT.md)):
+Built in a completely separate Cargo workspace depending **only** on `axiom-ui` (`398` packages, `0` game-engine deps, `0` `egui` deps, `0` clippy warnings, all 5 interactive + GPU tests passing; breakdown in [docs/M8-SELF-SUFFICIENCY-REPORT.md](docs/M8-SELF-SUFFICIENCY-REPORT.md)):
 
 | Independent App | AUL Size (`o200k` tokens) | Rendered Hardware `wgpu 24` Output |
 |---|---|---|
-| **1. File Explorer** (TreeView, 2k+ TableView, CJK Rename, ContextMenu, FilePicker) | 33 lines (`566` tokens) | ![External File Explorer](docs/evidence/m8_samples/01_file_explorer.png) |
-| **2. Code & Text Editor** (Multi-line TextArea, Ctrl+Z/Y/C/V/S, CJK + Emoji 🚀 `cosmic-text`) | 28 lines (`481` tokens) | ![External Text Editor](docs/evidence/m8_samples/02_text_editor.png) |
-| **3. Industrial Robotics SCADA HMI** (Telemetry ticks, Charts/Donut, 6-axis PropertyGrid, E-STOP) | 56 lines (`1,030` tokens) | ![External HMI Monitor](docs/evidence/m8_samples/03_hmi_monitor.png) |
-| **4. Visual Node Graph Editor** (Standard chrome + 1 custom `NodeCanvas` `WidgetPaintProvider`) | 30 lines (`482` tokens) | ![External Node Editor](docs/evidence/m8_samples/04_node_editor.png) |
-| **5. AAA Game Character Menu** (Custom WGSL `astral_aura`, turntable surface, circular mask, slanted polygon hit, radial wheel) | 49 lines (`990` tokens) | ![External Game Character Menu](docs/evidence/m8_samples/05_game_character_menu.png) |
+| **1. File Explorer** (TreeView, real disk mount/mkdir/rename, 2k+ TableView, CJK Rename, ContextMenu, FilePicker) | 34 lines (`597` tokens) | ![External File Explorer](docs/evidence/m8_samples/01_file_explorer.png) |
+| **2. Code & Text Editor** (Real disk persistence, per-canonical-path isolated Undo/Redo, Word Wrap, Syntax, Find highlights, CJK + Emoji 🚀) | 33 lines (`556` tokens) | ![External Text Editor](docs/evidence/m8_samples/02_text_editor.png) |
+| **3. Industrial Robotics SCADA HMI** (Throttled 60 Hz cadence, 0-relayout telemetry ticks, enforced Interlock, Charts w/ limits, isolated E-STOP) | 58 lines (`1,124` tokens) | ![External HMI Monitor](docs/evidence/m8_samples/03_hmi_monitor.png) |
+| **4. Visual Node Graph Editor** (Auto Fit Graph framing, direct port-to-port wire dragging, typed ports, read-only PropertyGrid + `NodeCanvas`) | 31 lines (`494` tokens) | ![External Node Editor](docs/evidence/m8_samples/04_node_editor.png) |
+| **5. AAA Game Character Menu** (3D Celestial Grimoire & Astrolabe turntable, WGSL `astral_aura`, circular mask, slanted polygon hit, synced rune wheel) | 61 lines (`1,360` tokens) | ![External Game Character Menu](docs/evidence/m8_samples/05_game_character_menu.png) |
 
 ## Earlier Milestone Visual Evidence (M3–M7)
 
@@ -309,20 +309,21 @@ Built in a completely separate Cargo workspace depending **only** on `axiom-ui` 
 
 ---
 
-## Post-M8 Independent Review & Known Gaps (Roadmap for M8.5)
+## M8.5 Codex Remediation, Re-Review & Remaining Release Gates
 
-An adversarial static + 9-screenshot visual review by Codex (`gpt-6.2-sol`, `high`) is archived verbatim in [docs/CODEX-M8-REVIEW.md](docs/CODEX-M8-REVIEW.md). Key open issues tracked before declaring desktop production readiness:
+An adversarial static + 9-screenshot review by Codex (`gpt-6.2-sol`, `high`) was archived in [docs/CODEX-M8-REVIEW.md](docs/CODEX-M8-REVIEW.md), followed by full M8.5 remediation, an independent Codex re-review in [docs/CODEX-M8.5-REREVIEW.md](docs/CODEX-M8.5-REREVIEW.md), and immediate closure of every remaining P0/P1 seam caught in the re-review:
 
-- **P0 Defects**:
-  1. **Cross-widget press/release activation**: Releasing the mouse over a `Button` after pressing elsewhere can still activate the button (`pointerup` must match `pointerdown` target/surface/button).
-  2. **External Text Editor file integrity**: `save_doc` writes to an in-memory map rather than real disk, and switching buffers shares one `TextArea` undo stack across files.
-  3. **`FontSystem::cursor_x_for_byte()` deadlock path**: Fallback calls `shape_line()` while holding the same `Mutex`.
-- **P1 SDK Gaps**:
-  - `Input`/`TextArea` caret & selection hit coordinates still approximate width by character count instead of reusing shaped `cosmic-text` glyph offsets (causing CJK/Emoji/BiDi drift).
-  - `TableView` clones full row arrays on paint/scroll, uses equal column widths, and needs real column sorting + editable `PropertyGrid` cells.
-  - Multi-window SDK needs per-surface layout/hit/focus/IME state, and native `accesskit_winit` OS adapter integration.
-  - Strict compile/load diagnostics for unknown `-> command` / `@binding` targets, non-silent render error reporting, and throttled `on_tick` cadence.
-- **Visual Polish**: Optical vertical text centering in buttons/tabs/badges, clearer surface hierarchy, real scene/3D preview geometry (replacing empty viewport / placeholder silhouettes), proportional table columns, chart axes & alarm severity badges, and default Fit Graph framing in Node Editor.
+- **All 3 P0 Defects Closed & Regression-Tested:**
+  1. **Cross-widget press/release activation (`FIXED`)**: `UnifiedUiEngine` tracks `(surface_id, pointer_id, button)` press chains; `Button` and generic `-> action` require `press_matched`, and focus loss cancels presses, captures, gestures, and IME preedit (`m8_sdk_conformance.rs`, `hmi-monitor`).
+  2. **External Text Editor disk integrity & isolated Undo (`FIXED`)**: Real `std::fs::write`/`read_to_string` persistence (loading existing disk files on startup instead of clobbering), `doc_id` keyed by canonical file path so opening file B in the **same tab** or switching tabs isolates Undo/Redo completely, failed open preserves active save path (`OPEN ERR`), and disk write failure reports `SAVE ERR` without faking `SAVED`.
+  3. **`FontSystem::cursor_x_for_byte()` deadlock (`FIXED`)**: Shapes prefix directly with the already-locked font engine (never re-locking `Mutex`); tested with control chars, CJK, Emoji, BiDi, and out-of-bounds offsets.
+- **All 4 P1 SDK Seams Hardened:**
+  - **Shaped text metrics**: `Input`/`TextArea` caret, pointer hit-testing, IME candidate rect (`ime_cursor_area_measured`), `TabGroup` widths, and single-line tail-truncated `FilePicker` all share real `cosmic-text` (`TextMeasurer`) metrics.
+  - **Zero-clone reactive/event pipeline & cached 100k sorting**: `ReactiveGraph::revision()` skips unchanged `evaluate_all()`, paint-only frames (scrolling, fixed-box 60 Hz HMI readouts) skip property re-resolution and layout, event dispatch uses O(1) `std::mem::take` (zero 100k-row clones), `TableView` caches sorted index permutations + proportional `col_widths` + right-aligned numerics + severity pill badges, and `PropertyGrid` supports both `readonly=true` and inline bool/text editing.
+  - **Multi-window & native `accesskit_winit 0.23.1`**: Isolated per-surface `UnifiedUiEngine`s synchronized by `CommandCtx::set`, per-surface IME commits (`on_ime_commit_on_surface`), AccessKit nodes advertising real `Action::Focus`/`Click`/`SetValue` flags, and targeted `SetValue` focusing the requested control first.
+  - **Non-silent contracts & throttled cadence**: `ContractDiagnostic`, `strict_contracts(true)`, non-silent `runtime_errors()` (unregistered commands, rejected reactive `request_write`, renderer failures), `on_tick_hz(hz, ...)` with `ControlFlow::WaitUntil` + accumulator cadence enforcement, and enforced HMI `Interlock`.
+- **All 9 GPU Screenshots Visually Polished**: Global optical vertical text centering fixed (eliminated double baseline offset), live 3D scene shining through transparent `ViewportHole`, 512px Starfall Halberd & 3D Celestial Grimoire/Astrolabe turntables, real disk `mkdir`/`rename` in external `file-explorer`, honest `-0.4s` HMI chart x-axis, auto `Fit Graph` + direct port-to-port wire dragging in `node-editor`, and clean card/table spacing.
+- **Honest Remaining Production Release Gates**: Live Windows/Linux/macOS desktop IME & assistive-technology manual QA (`DESK-02`/`DESK-03`), live multi-model LLM API `pass@1` trials (`AI-02`), GPU hardware timestamp query readback (`PERF-02`), human visual rubric sign-off (`VIS-01`), live 3D engine camera pass (`VIS-03`), and `D:\rust_learn` feature-flag wire-up (`INT-01`).
 
 ---
 
@@ -347,6 +348,7 @@ Measured in `release` profile (`rustc 1.99.1`, `NVIDIA GeForce MX150` Vulkan, 60
 - **繁體中文版 README**: [README.zh-TW.md](README.zh-TW.md)
 - **Quickstart & SDK Guide**: [docs/QUICKSTART.md](docs/QUICKSTART.md)
 - **Post-M8 Codex Adversarial Review**: [docs/CODEX-M8-REVIEW.md](docs/CODEX-M8-REVIEW.md)
+- **M8.5 Independent Codex Re-Review**: [docs/CODEX-M8.5-REREVIEW.md](docs/CODEX-M8.5-REREVIEW.md)
 - **Real BPE Token Benchmark Evidence**: [docs/evidence/m8/bpe_token_report.json](docs/evidence/m8/bpe_token_report.json)
 - **M8 Self-Sufficiency Report (5 External Apps)**: [docs/M8-SELF-SUFFICIENCY-REPORT.md](docs/M8-SELF-SUFFICIENCY-REPORT.md)
 - **Specification**: [docs/research/axiom-ui/SPECIFICATION.md](docs/research/axiom-ui/SPECIFICATION.md)

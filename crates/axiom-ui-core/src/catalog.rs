@@ -1131,6 +1131,126 @@ impl Catalog {
             animation: AnimationSupport::NumericAll,
             dirty: DirtyFlags::PAINT,
         });
+        c.reg_prop(PropertySpec {
+            id: "doc_id".into(),
+            aliases: vec![],
+            value_type: ValueType::String,
+            default: TypedValue::String(String::new()),
+            inherited: false,
+            validator: PropertyValidator::Any,
+            animation: AnimationSupport::None,
+            dirty: DirtyFlags::PAINT,
+        });
+        c.reg_prop(PropertySpec {
+            id: "wrap".into(),
+            aliases: vec![],
+            value_type: ValueType::Bool,
+            default: TypedValue::Bool(false),
+            inherited: false,
+            validator: PropertyValidator::Any,
+            animation: AnimationSupport::None,
+            dirty: DirtyFlags::LAYOUT | DirtyFlags::PAINT,
+        });
+        c.reg_prop(PropertySpec {
+            id: "find_query".into(),
+            aliases: vec![],
+            value_type: ValueType::String,
+            default: TypedValue::String(String::new()),
+            inherited: false,
+            validator: PropertyValidator::Any,
+            animation: AnimationSupport::None,
+            dirty: DirtyFlags::PAINT,
+        });
+        c.reg_prop(PropertySpec {
+            id: "syntax".into(),
+            aliases: vec![],
+            value_type: ValueType::String,
+            default: TypedValue::String(String::new()),
+            inherited: false,
+            validator: PropertyValidator::Any,
+            animation: AnimationSupport::None,
+            dirty: DirtyFlags::PAINT,
+        });
+        c.reg_prop(PropertySpec {
+            id: "col_widths".into(),
+            aliases: vec![],
+            value_type: ValueType::String,
+            default: TypedValue::String(String::new()),
+            inherited: false,
+            validator: PropertyValidator::Any,
+            animation: AnimationSupport::None,
+            dirty: DirtyFlags::LAYOUT | DirtyFlags::PAINT,
+        });
+        c.reg_prop(PropertySpec {
+            id: "col_align".into(),
+            aliases: vec![],
+            value_type: ValueType::String,
+            default: TypedValue::String(String::new()),
+            inherited: false,
+            validator: PropertyValidator::Any,
+            animation: AnimationSupport::None,
+            dirty: DirtyFlags::PAINT,
+        });
+        c.reg_prop(PropertySpec {
+            id: "readonly".into(),
+            aliases: vec![],
+            value_type: ValueType::Bool,
+            default: TypedValue::Bool(false),
+            inherited: false,
+            validator: PropertyValidator::Any,
+            animation: AnimationSupport::None,
+            dirty: DirtyFlags::PAINT,
+        });
+        c.reg_prop(PropertySpec {
+            id: "unit".into(),
+            aliases: vec![],
+            value_type: ValueType::String,
+            default: TypedValue::String(String::new()),
+            inherited: false,
+            validator: PropertyValidator::Any,
+            animation: AnimationSupport::None,
+            dirty: DirtyFlags::PAINT,
+        });
+        c.reg_prop(PropertySpec {
+            id: "x_labels".into(),
+            aliases: vec![],
+            value_type: ValueType::String,
+            default: TypedValue::String(String::new()),
+            inherited: false,
+            validator: PropertyValidator::Any,
+            animation: AnimationSupport::None,
+            dirty: DirtyFlags::PAINT,
+        });
+        c.reg_prop(PropertySpec {
+            id: "warn_line".into(),
+            aliases: vec![],
+            value_type: ValueType::Any,
+            default: TypedValue::Null,
+            inherited: false,
+            validator: PropertyValidator::Finite,
+            animation: AnimationSupport::None,
+            dirty: DirtyFlags::PAINT,
+        });
+        c.reg_prop(PropertySpec {
+            id: "crit_line".into(),
+            aliases: vec![],
+            value_type: ValueType::Any,
+            default: TypedValue::Null,
+            inherited: false,
+            validator: PropertyValidator::Finite,
+            animation: AnimationSupport::None,
+            dirty: DirtyFlags::PAINT,
+        });
+        c.reg_prop(PropertySpec {
+            id: "active_item".into(),
+            aliases: vec![],
+            value_type: ValueType::String,
+            default: TypedValue::String(String::new()),
+            inherited: false,
+            validator: PropertyValidator::Any,
+            animation: AnimationSupport::None,
+            dirty: DirtyFlags::PAINT,
+        });
 
         // --- Standard Built-In Node Kinds (extensible via `register_node_kind`) ---
         type KindRow<'a> = (

@@ -343,3 +343,254 @@ Window #root "Embedded":
     assert!(stats.draw_calls > 0);
     assert!(session.state("equipped") == Some(&TypedValue::Bool(true)));
 }
+
+#[test]
+fn m85_codex_p0_p1_remediation_conformance() {
+    // 1. P0 #3: FontSystem::cursor_x_for_byte MUST NEVER self-deadlock on fallback / control / CJK / Emoji / BiDi
+    let fonts = FontSystem::with_system_defaults();
+    for sample in ["", "\x00\x01", "Hello", "繁體中文🚀", "שלום ABC", "fi fl"] {
+        let x0 = fonts.cursor_x_for_byte(sample, 0, "sans", 14.0, 400);
+        let x_end = fonts.cursor_x_for_byte(sample, sample.len() + 10, "sans", 14.0, 400);
+        assert!(x0.is_finite() && x_end.is_finite() && x_end >= x0);
+    }
+    // Real cosmic-text CJK width MUST be wider than ASCII char-count * 0.56 approximation!
+    let cjk = "繁體中文測試";
+    let cjk_x = fonts.cursor_x_for_byte(cjk, cjk.len(), "sans", 14.0, 400);
+    let ascii_approx = cjk.chars().count() as f32 * 14.0 * 0.56;
+    assert!(
+        cjk_x > ascii_approx * 1.15,
+        "expected real shaped CJK width ({cjk_x}) > naive ASCII heuristic ({ascii_approx})"
+    );
+
+    // 2. P0 #1: Cross-widget press/release, drag-off, and focus-loss MUST NEVER trigger Button / E-STOP!
+    let aul = r#"
+use Studio
+Window #root "M8.5 Gate":
+  Column pad=12 gap=8 fill:
+    Row gap=8 h=34:
+      Button #btn_safe "Safe" w=90 h=30 -> safe_click
+      Button #btn_estop "E-STOP" w=100 h=30 bg=#d93843 -> estop
+      Button #btn_poly "POLY" w=160 h=34 hit_polygon="0.20,0 1,0 0.80,1 0,1" -> poly_click
+      Button #btn_unreg "Unreg" w=90 h=30 -> missing_cmd
+    Input #inp_cjk placeholder="CJK" <-> cjk_val h=30
+    TextArea #ta_multi doc_id=@active_doc <-> doc_text h=100
+    TableView #tbl columns="Name|Size" rows=@tbl_rows <-> tbl_sel h=120
+    PropertyGrid #pgrid rows=@pg_rows <-> pg_sel h=96
+"#;
+    // Verify `strict_contracts(true)` rejects unregistered `-> missing_cmd` with exact span!
+    let strict_err = App::new()
+        .load_aul(aul)
+        .strict_contracts(true)
+        .command("safe_click", |_| {})
+        .command("estop", |_| {})
+        .command("poly_click", |_| {})
+        .into_headless();
+    assert!(
+        strict_err.is_err(),
+        "strict_contracts must fail on missing_cmd"
+    );
+
+    let mut app = App::new()
+        .load_aul(aul)
+        .state("safe_count", 0i64)
+        .state("estop_count", 0i64)
+        .state("poly_count", 0i64)
+        .state("cjk_val", "繁體中文🚀")
+        .state("active_doc", "doc_a.rs")
+        .state("doc_text", "fn alpha() {}")
+        .state(
+            "tbl_rows",
+            vec![
+                "zeta.rs|120 KB".to_string(),
+                "alpha.rs|8 KB".to_string(),
+                "mid.rs|42 KB".to_string(),
+            ],
+        )
+        .state("tbl_sel", "")
+        .state(
+            "pg_rows",
+            vec![
+                "Bloom|true|bool".to_string(),
+                "Exposure|1.2|float".to_string(),
+            ],
+        )
+        .state("pg_sel", "")
+        .command("safe_click", |ctx| {
+            let n = ctx.get_i64("safe_count").unwrap_or(0) + 1;
+            ctx.set("safe_count", n);
+        })
+        .command("estop", |ctx| {
+            let n = ctx.get_i64("estop_count").unwrap_or(0) + 1;
+            ctx.set("estop_count", n);
+        })
+        .command("poly_click", |ctx| {
+            let n = ctx.get_i64("poly_count").unwrap_or(0) + 1;
+            ctx.set("poly_count", n);
+        })
+        .on_tick_hz(30.0, |_ctx, _dt| {})
+        .into_headless()
+        .unwrap();
+
+    // Contract diagnostics report `unregistered_command` for `missing_cmd`
+    assert!(app
+        .diagnostics()
+        .iter()
+        .any(|d| d.code == "unregistered_command" && d.message.contains("missing_cmd")));
+
+    // Throttled `on_tick_hz` does NOT force continuous unthrottled polling once rendered!
+    app.frame(960.0, 620.0).unwrap();
+    assert!(
+        !app.needs_redraw(),
+        "throttled on_tick_hz must sleep via WaitUntil when idle"
+    );
+    assert!(axiom_ui::StandaloneUiApp::next_redraw_after(&app.session).is_some());
+    app.session.set_tick_paused(true);
+    assert!(axiom_ui::StandaloneUiApp::next_redraw_after(&app.session).is_none());
+
+    let safe_r = app.layout_rect("btn_safe").unwrap();
+    let estop_r = app.layout_rect("btn_estop").unwrap();
+    let poly_r = app.layout_rect("btn_poly").unwrap();
+
+    // A) Press on Safe, release on E-STOP -> MUST NOT trigger E-STOP or Safe!
+    app.press_at(safe_r.x + 20.0, safe_r.y + 15.0).unwrap();
+    app.release_at(estop_r.x + 20.0, estop_r.y + 15.0).unwrap();
+    assert_eq!(app.state("estop_count"), Some(&TypedValue::Int(0)));
+    assert_eq!(app.state("safe_count"), Some(&TypedValue::Int(0)));
+
+    // B) Press on E-STOP, drag off to Safe, release -> MUST NOT trigger E-STOP!
+    app.press_at(estop_r.x + 20.0, estop_r.y + 15.0).unwrap();
+    app.release_at(safe_r.x + 20.0, safe_r.y + 15.0).unwrap();
+    assert_eq!(app.state("estop_count"), Some(&TypedValue::Int(0)));
+
+    // C) Press on E-STOP, OS focus loss cancels press + IME preedit, release on E-STOP -> MUST NOT trigger!
+    app.session.engine.ime_preedit_event("組字", Some((0, 6)));
+    app.press_at(estop_r.x + 20.0, estop_r.y + 15.0).unwrap();
+    app.focus_lost(1).unwrap();
+    assert!(
+        app.session.engine.ime_preedit.is_empty(),
+        "focus_lost must clear SDK IME preedit"
+    );
+    app.release_at(estop_r.x + 20.0, estop_r.y + 15.0).unwrap();
+    assert_eq!(app.state("estop_count"), Some(&TypedValue::Int(0)));
+
+    // D) Press inside slanted polygon, release in cutout corner (still inside rect!) -> MUST NOT trigger!
+    app.press_at(poly_r.x + poly_r.w * 0.5, poly_r.y + poly_r.h * 0.5)
+        .unwrap();
+    app.release_at(poly_r.x + 2.0, poly_r.y + 2.0).unwrap();
+    assert_eq!(app.state("poly_count"), Some(&TypedValue::Int(0)));
+
+    // E) Normal press+release on E-STOP DOES trigger!
+    app.click_id("btn_estop").unwrap();
+    assert_eq!(app.state("estop_count"), Some(&TypedValue::Int(1)));
+
+    // F) Non-silent runtime error recorded when unregistered command fires
+    app.click_id("btn_unreg").unwrap();
+    assert!(app
+        .runtime_errors()
+        .iter()
+        .any(|e| e.contains("missing_cmd")));
+
+    // 3. P0 #2: Per-document `TextArea` Undo isolation (`edit A -> switch B -> Ctrl+Z` MUST NOT corrupt B!)
+    app.click_id("ta_multi").unwrap();
+    app.press_key("End").unwrap();
+    app.type_text(" // edited A").unwrap();
+    assert!(app.state_str("doc_text").unwrap().contains("// edited A"));
+
+    // Switch to doc_b.rs
+    app.set_state("active_doc", "doc_b.rs");
+    app.set_state("doc_text", "fn beta() {}");
+    app.frame(960.0, 620.0).unwrap();
+
+    // Press Ctrl+Z in doc_b.rs -> doc_b.rs has empty undo stack, MUST stay "fn beta() {}"!
+    app.shortcut("Ctrl+Z").unwrap();
+    assert_eq!(
+        app.state_str("doc_text"),
+        Some("fn beta() {}"),
+        "Undo in doc_b MUST NOT leak doc_a's snapshot!"
+    );
+
+    // Switch back to doc_a.rs -> doc_a.rs STILL retains its own undo stack!
+    app.set_state("active_doc", "doc_a.rs");
+    app.set_state("doc_text", "fn alpha() {} // edited A");
+    app.frame(960.0, 620.0).unwrap();
+    app.shortcut("Ctrl+Z").unwrap();
+    assert_eq!(app.state_str("doc_text"), Some("fn alpha() {}"));
+
+    // 4. P1: TableView real sorting on header click + PropertyGrid inline bool toggle & edit!
+    let tbl_r = app.layout_rect("tbl").unwrap();
+    // Click column 0 ("Name") header to sort ascending -> first row becomes "alpha.rs"!
+    app.click(tbl_r.x + 40.0, tbl_r.y + 14.0).unwrap();
+    app.click(tbl_r.x + 40.0, tbl_r.y + 40.0).unwrap();
+    assert_eq!(app.state_str("tbl_sel"), Some("alpha.rs"));
+
+    // Click PropertyGrid bool value cell on row 0 ("Bloom") -> toggles true -> false!
+    let pg_r = app.layout_rect("pgrid").unwrap();
+    app.click(pg_r.x + pg_r.w * 0.65, pg_r.y + 18.0).unwrap();
+    assert_eq!(app.state_str("pg_sel"), Some("Bloom|false|bool"));
+
+    // 5. P1: Multi-window per-surface isolation (Surface 2 resize MUST NOT overwrite Surface 1 layout!)
+    let s1_before = app.layout_rect("btn_safe").unwrap();
+    let _ = app.surface_frame(2, 420.0, 300.0).unwrap();
+    let s1_after = app.layout_rect("btn_safe").unwrap();
+    let s2_root = app.session.surface_layout_rect(2, "root").unwrap();
+    assert_eq!(
+        s1_before, s1_after,
+        "secondary window must not overwrite primary window layout"
+    );
+    assert!((s2_root.w - 420.0).abs() < 1.0);
+
+    // 6. P1: AccessKit TreeUpdate advertises real supported actions + targeted Click & SetValue!
+    let ak_update = axiom_ui::StandaloneUiApp::build_accessibility_tree(&app.session, 1);
+    let (_, _, nodes) = app.accessibility_tree();
+    let safe_ak = nodes.iter().find(|n| n.author_id == "btn_safe").unwrap();
+    let safe_node = ak_update
+        .nodes
+        .iter()
+        .find(|(id, _)| id.0 == safe_ak.id)
+        .map(|(_, n)| n)
+        .unwrap();
+    assert!(
+        safe_node.supports_action(axiom_ui::accesskit::Action::Click),
+        "Button AccessKit node must advertise Action::Click"
+    );
+
+    axiom_ui::StandaloneUiApp::on_accesskit_action(
+        &mut app.session,
+        1,
+        axiom_ui::accesskit::ActionRequest {
+            action: axiom_ui::accesskit::Action::Click,
+            target: axiom_ui::accesskit::NodeId(safe_ak.id),
+            data: None,
+        },
+    );
+    assert_eq!(app.state("safe_count"), Some(&TypedValue::Int(1)));
+
+    // AccessKit SetValue on `#ta_multi` while `#btn_safe` is focused MUST focus `#ta_multi` and replace its text!
+    let ed_ak = nodes.iter().find(|n| n.author_id == "ta_multi").unwrap();
+    let ed_node = ak_update
+        .nodes
+        .iter()
+        .find(|(id, _)| id.0 == ed_ak.id)
+        .map(|(_, n)| n)
+        .unwrap();
+    assert!(
+        ed_node.supports_action(axiom_ui::accesskit::Action::SetValue),
+        "TextArea AccessKit node must advertise Action::SetValue"
+    );
+    axiom_ui::StandaloneUiApp::on_accesskit_action(
+        &mut app.session,
+        1,
+        axiom_ui::accesskit::ActionRequest {
+            action: axiom_ui::accesskit::Action::SetValue,
+            target: axiom_ui::accesskit::NodeId(ed_ak.id),
+            data: Some(axiom_ui::accesskit::ActionData::Value(
+                "fn via_accesskit() {}".into(),
+            )),
+        },
+    );
+    assert_eq!(app.state_str("doc_text"), Some("fn via_accesskit() {}"));
+
+    // 7. P1: Secondary window receives CommandCtx::set reactive updates immediately!
+    let dl2 = app.surface_frame(2, 420.0, 300.0).unwrap();
+    assert!(!dl2.commands.is_empty());
+}

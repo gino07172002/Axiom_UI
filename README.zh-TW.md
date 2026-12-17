@@ -192,15 +192,15 @@ cargo run -p axiom-ui --example verify_tokens
 
 | 真實應用 `.aul` 原始檔 | 行數 | UTF-8 大小 | **AUL (`o200k`)** | **AUL (`cl100k`)** | 編譯後 Canonical IR JSON (`o200k`) | 相較 IR JSON 節省比例 |
 |---|---:|---:|---:|---:|---:|---:|
-| M8.3 `studio_editor.aul` | 42 | 2,547 B | **740** | 727 | 4,151 | **-82.2%** |
-| M8.3 `file_explorer.aul` | 32 | 1,974 B | **550** | 535 | 3,026 | **-81.8%** |
-| M8.3 `responsive_dashboard.aul` | 46 | 2,691 B | **812** | 803 | 4,736 | **-82.9%** |
-| M8.3 `aaa_game_ui.aul` | 47 | 2,899 B | **920** | 907 | 5,315 | **-82.7%** |
-| M8.4 `external/file-explorer` | 33 | 1,985 B | **566** | 553 | 3,157 | **-82.1%** |
-| M8.4 `external/text-editor` | 28 | 1,571 B | **481** | 471 | 2,620 | **-81.6%** |
-| M8.4 `external/hmi-monitor` | 56 | 3,382 B | **1,030** | 1,022 | 5,960 | **-82.7%** |
-| M8.4 `external/node-editor` | 30 | 1,704 B | **482** | 473 | 2,679 | **-82.0%** |
-| M8.4 `external/game-character-menu` | 49 | 3,052 B | **990** | 985 | 5,568 | **-82.2%** |
+| M8.3 `studio_editor.aul` | 44 | 2,686 B | **782** | 769 | 4,333 | **-82.0%** |
+| M8.3 `file_explorer.aul` | 32 | 2,052 B | **579** | 565 | 3,087 | **-81.2%** |
+| M8.3 `responsive_dashboard.aul` | 47 | 2,839 B | **872** | 863 | 4,897 | **-82.2%** |
+| M8.3 `aaa_game_ui.aul` | 61 | 4,043 B | **1,280** | 1,265 | 7,329 | **-82.5%** |
+| M8.4 `external/file-explorer` | 34 | 2,073 B | **597** | 584 | 3,284 | **-81.8%** |
+| M8.4 `external/text-editor` | 33 | 1,893 B | **556** | 547 | 3,123 | **-82.2%** |
+| M8.4 `external/hmi-monitor` | 58 | 3,605 B | **1,124** | 1,117 | 6,429 | **-82.5%** |
+| M8.4 `external/node-editor` | 31 | 1,756 B | **494** | 485 | 2,782 | **-82.2%** |
+| M8.4 `external/game-character-menu` | 61 | 4,260 B | **1,360** | 1,356 | 7,471 | **-81.8%** |
 
 ### 3. O(1) 原子局部修補與 1,000 節點 AI 代理往返成本實測
 
@@ -262,7 +262,7 @@ CPU 參考渲染器              原生 wgpu 24 GPU 渲染器
 # 驗證 ARCH-01 依賴邊界（全部 7 個 crate，0 禁止依賴）
 .\scripts\check-deps.ps1
 
-# 嚴格 Clippy 與全工作區 47 項一致性測試
+# 嚴格 Clippy 與全工作區 49 項一致性測試（含外部 5 大獨立 App 共 54 項測試）
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
@@ -277,26 +277,26 @@ cargo run -p axiom-ui --example standalone_app
 
 ## M8.3 AUL 驅動展示畫面（零手寫 DisplayList）
 
-以下 4 個畫面完全由 32–47 行 `.aul` 搭配標準元件庫撰寫，並於真實硬體 `wgpu 24` 渲染輸出（`crates/axiom-ui/examples/aul/`）：
+以下 4 個畫面完全由 32–61 行 `.aul` 搭配標準元件庫撰寫，並於真實硬體 `wgpu 24` 渲染輸出（`crates/axiom-ui/examples/aul/`）：
 
 | 展示項目 | AUL 原始檔 | 硬體 GPU 實拍輸出 |
 |---|---|---|
-| **Studio Editor（42 行 AUL · 740 `o200k` tokens · 透明 ViewportHole）** | [studio_editor.aul](crates/axiom-ui/examples/aul/studio_editor.aul) | ![M8 Studio Editor](docs/evidence/m8/m8_aul_studio_editor.png) |
-| **10 萬筆虛擬檔案總管（32 行 AUL · 550 `o200k` tokens · Modal）** | [file_explorer.aul](crates/axiom-ui/examples/aul/file_explorer.aul) | ![M8 File Explorer](docs/evidence/m8/m8_aul_file_explorer.png) |
-| **響應式分析儀表板（46 行 AUL · 812 `o200k` tokens）** | [responsive_dashboard.aul](crates/axiom-ui/examples/aul/responsive_dashboard.aul) | ![M8 Dashboard](docs/evidence/m8/m8_aul_responsive_dashboard.png) |
-| **AAA 遊戲裝備介面（47 行 AUL · 920 `o200k` tokens · WGSL · 遮罩 · 輪盤）** | [aaa_game_ui.aul](crates/axiom-ui/examples/aul/aaa_game_ui.aul) | ![M8 AAA Game UI](docs/evidence/m8/m8_aul_aaa_game_ui.png) |
+| **Studio Editor（44 行 AUL · 782 `o200k` tokens · 透明 ViewportHole 3D 場景合成）** | [studio_editor.aul](crates/axiom-ui/examples/aul/studio_editor.aul) | ![M8 Studio Editor](docs/evidence/m8/m8_aul_studio_editor.png) |
+| **10 萬筆虛擬檔案總管（32 行 AUL · 579 `o200k` tokens · 快取排序 · Modal）** | [file_explorer.aul](crates/axiom-ui/examples/aul/file_explorer.aul) | ![M8 File Explorer](docs/evidence/m8/m8_aul_file_explorer.png) |
+| **響應式分析儀表板（47 行 AUL · 872 `o200k` tokens · 座標軸與警戒線）** | [responsive_dashboard.aul](crates/axiom-ui/examples/aul/responsive_dashboard.aul) | ![M8 Dashboard](docs/evidence/m8/m8_aul_responsive_dashboard.png) |
+| **AAA 遊戲裝備介面（61 行 AUL · 1,280 `o200k` tokens · 戰戟轉盤 · WGSL · 輪盤）** | [aaa_game_ui.aul](crates/axiom-ui/examples/aul/aaa_game_ui.aul) | ![M8 AAA Game UI](docs/evidence/m8/m8_aul_aaa_game_ui.png) |
 
-## M8.4 五個外部獨立自足性驗證專案（`D:\Axiom_UI_Samples`）
+## M8.4 / M8.5 五個外部獨立自足性驗證專案（`D:\Axiom_UI_Samples`）
 
-於完全獨立的外部 Cargo workspace 開發，**只依賴 `axiom-ui`**（0 遊戲引擎依賴、0 `egui` 依賴、0 修改 `axiom-ui-core`，全部 5 個互動與 GPU 測試通過；詳見 [docs/M8-SELF-SUFFICIENCY-REPORT.md](docs/M8-SELF-SUFFICIENCY-REPORT.md)）：
+於完全獨立的外部 Cargo workspace 開發，**只依賴 `axiom-ui`**（`398` 個套件、0 遊戲引擎依賴、0 `egui` 依賴、0 Clippy 警告，全部 5 個互動與 GPU 測試通過；詳見 [docs/M8-SELF-SUFFICIENCY-REPORT.md](docs/M8-SELF-SUFFICIENCY-REPORT.md)）：
 
 | 外部獨立應用程式 | AUL 規模（`o200k` tokens） | 硬體 `wgpu 24` 實拍輸出 |
 |---|---|---|
-| **1. 檔案總管**（TreeView、2,000+ 列 TableView、中文重新命名、ContextMenu、FilePicker） | 33 行（`566` tokens） | ![External File Explorer](docs/evidence/m8_samples/01_file_explorer.png) |
-| **2. 程式碼與文字編輯器**（多行 TextArea、Ctrl+Z/Y/C/V/S、中日文 + Emoji 🚀 `cosmic-text`） | 28 行（`481` tokens） | ![External Text Editor](docs/evidence/m8_samples/02_text_editor.png) |
-| **3. 工業機器人 SCADA HMI**（遙測更新、折線圖/環狀表、六軸 PropertyGrid、E-STOP） | 56 行（`1,030` tokens） | ![External HMI Monitor](docs/evidence/m8_samples/03_hmi_monitor.png) |
-| **4. 節點式視覺編輯器**（標準外框 + 1 個自訂 `NodeCanvas` `WidgetPaintProvider`） | 30 行（`482` tokens） | ![External Node Editor](docs/evidence/m8_samples/04_node_editor.png) |
-| **5. AAA 遊戲角色選單**（自訂 WGSL `astral_aura`、3D 轉盤表面、圓形遮罩、斜角多邊形命中、符文輪盤） | 49 行（`990` tokens） | ![External Game Character Menu](docs/evidence/m8_samples/05_game_character_menu.png) |
+| **1. 檔案總管**（TreeView、實體磁碟掛載/建資料夾/更名、2,000+ 列 TableView、中文重新命名、ContextMenu） | 34 行（`597` tokens） | ![External File Explorer](docs/evidence/m8_samples/01_file_explorer.png) |
+| **2. 程式碼與文字編輯器**（真實磁碟讀寫、依標準路徑隔離 Undo/Redo、自動換行、語法著色、搜尋高亮、中日文 + Emoji 🚀） | 33 行（`556` tokens） | ![External Text Editor](docs/evidence/m8_samples/02_text_editor.png) |
+| **3. 工業機器人 SCADA HMI**（節流 60 Hz 節拍、零重排遙測更新、強制聯鎖防護、含門檻線圖表、隔離紅色 E-STOP） | 58 行（`1,124` tokens） | ![External HMI Monitor](docs/evidence/m8_samples/03_hmi_monitor.png) |
+| **4. 節點式視覺編輯器**（自動 Fit Graph 置中、指標接孔拖線、型別接孔、唯讀 PropertyGrid + `NodeCanvas`） | 31 行（`494` tokens） | ![External Node Editor](docs/evidence/m8_samples/04_node_editor.png) |
+| **5. AAA 遊戲角色選單**（3D 星界魔導書與黃金星盤、自訂 WGSL `astral_aura`、圓形遮罩、斜角多邊形命中、同步符文輪盤） | 61 行（`1,360` tokens） | ![External Game Character Menu](docs/evidence/m8_samples/05_game_character_menu.png) |
 
 ## 早期里程碑視覺證據（M3–M7）
 
@@ -309,20 +309,21 @@ cargo run -p axiom-ui --example standalone_app
 
 ---
 
-## M8 後獨立審查摘要與已知缺口（M8.5 待修藍圖）
+## M8.5 Codex 缺陷修復、複審與剩餘發布門檻
 
-我們已委請 Codex（`gpt-6.2-sol`，`high` 推理強度）針對主庫、外部五個專案與全部 9 張截圖執行對抗式靜態與視覺審查，完整報告原文收錄於 [docs/CODEX-M8-REVIEW.md](docs/CODEX-M8-REVIEW.md)。在邁向正式 Production 桌面 SDK 前，主要待修清單如下：
+我們已完成 M8 後 Codex（`gpt-6.2-sol`，`high`）對抗式審查（[docs/CODEX-M8-REVIEW.md](docs/CODEX-M8-REVIEW.md)）所列全部缺陷的修復，並透過獨立複審（[docs/CODEX-M8.5-REREVIEW.md](docs/CODEX-M8.5-REREVIEW.md)）補齊複審追出的每一個剩餘邊界漏洞：
 
-- **P0 阻擋缺陷（3 項）**：
-  1. **跨元件按下/放開誤觸**：在其他位置按下滑鼠並移到按鈕上放開仍會觸發指令（包含 HMI `START CYCLE` / `E-STOP`），需以同一指標、按鍵、視窗與目標配對 `pointerdown` / `pointerup`。
-  2. **外部文字編輯器存檔與跨檔 Undo 洩漏**：`save_doc` 目前僅寫入記憶體 `HashMap` 卻顯示 `SAVED`，且切換緩衝區共用單一 `TextArea` Undo 堆疊，可能把 A 檔內容還原寫進 B 檔。
-  3. **`FontSystem::cursor_x_for_byte()` 自鎖風險**：在持有 `Mutex` 時於備援路徑重入呼叫 `shape_line()`，需先釋放鎖或共用已塑形結果。
-- **P1 正式 SDK 缺口（4 項）**：
-  - `Input` / `TextArea` 的游標與選取座標目前仍以字元數乘固定寬度估算，在中日文、Emoji、連字與混合方向文字上會偏移，需改為共用 `cosmic-text` 真實字形偏移。
-  - `TableView` 繪製與滾輪仍會整份複製列資料、欄位採等寬截字且缺實際排序與 `PropertyGrid` 欄位內編輯。
-  - 多視窗需切分每視窗獨立的排版/命中/焦點/IME 狀態，並將原生 runner 正式接上 `accesskit_winit` OS adapter。
-  - 載入與 Patch 階段應針對未註冊 `-> command` / `@binding` 提供明確行列診斷，不靜默吞掉渲染錯誤，並提供可控頻率的 `on_tick`。
-- **視覺與版面打磨重點**：修正按鈕/分頁/徽章文字光學垂直置中偏低、拉開深色表面層級對比、以真實場景/3D 模型取代 Studio 空黑視口與遊戲佔位剪影、改為比例欄寬避免訊息截斷、補齊圖表刻度/門檻線/嚴重度徽章，以及 Node Editor 預設自動框選整張圖（Fit Graph）。
+- **全部 3 項 P0 缺陷已完全修復並加上回歸測試**：
+  1. **跨元件放開誤觸（`FIXED`）**：`UnifiedUiEngine` 依 `(surface_id, pointer_id, button)` 記錄按下鏈；`Button` 與預設 `-> action` 均嚴格要求 `press_matched`，視窗失焦自動取消按下、捕捉、手勢與 IME 組字（已由 `m8_sdk_conformance.rs` 與 HMI `Reset Fault -> E-STOP` 測試覆蓋）。
+  2. **外部文字編輯器存檔完整性與跨檔 Undo 隔離（`FIXED`）**：改採真實 `std::fs::write`/`read_to_string` 磁碟讀寫（啟動時優先回讀磁碟既有檔案不覆蓋前次心血）；`doc_id` 改綁標準檔案路徑，確保**即使在同一分頁另開 B 檔**或切換分頁按 `Ctrl+Z` 也絕不污染 B 檔；開檔失敗回報 `OPEN ERR` 且保留原存檔路徑；寫檔失敗回報 `SAVE ERR` 絕不顯示假 `SAVED`。
+  3. **`FontSystem::cursor_x_for_byte()` 自鎖（`FIXED`）**：直接沿用已持鎖的字型引擎做前綴塑形，絕不重入 `Mutex`；已覆蓋控制字元、CJK、Emoji、雙向文字與超界位移回歸測試。
+- **全部 4 項 P1 SDK 缺口全面強化**：
+  - **真實塑形文字量測**：`Input`/`TextArea` 游標、點擊命中與 IME 候選窗位置（`ime_cursor_area_measured`）、`TabGroup` 分頁寬度、以及單行尾端省略裁切 `FilePicker` 全面共用 `cosmic-text`（`TextMeasurer`）。
+  - **零複製響應式管線與 10 萬列排序快取**：新增 `ReactiveGraph::revision()` 跳過無變更的 `evaluate_all()`、捲動與固定尺寸 60 Hz 遙測走純繪製快速路徑跳過 Layout、事件分派以 `O(1)` `std::mem::take` 消除 10 萬列複製、`TableView` 快取排序索引並支援比例欄寬/數值靠右/嚴重度徽章、`PropertyGrid` 支援 `readonly=true` 與行內布林/文字編輯。
+  - **多視窗隔離與原生 `accesskit_winit 0.23.1`**：每視窗獨立 `UnifiedUiEngine` 並由 `CommandCtx::set` 即時同步狀態、每視窗獨立 IME 提交（`on_ime_commit_on_surface`）、AccessKit 節點宣告支援動作（`Focus`/`Click`/`SetValue`），且 `SetValue` 先聚焦目標節點再寫入。
+  - **非靜默契約診斷與節流節拍**：提供 `ContractDiagnostic`、`strict_contracts(true)`、非靜默 `runtime_errors()`（含未註冊指令、被拒寫入的 `request_write`、渲染錯誤）、`on_tick_hz(hz, ...)` 搭配 `ControlFlow::WaitUntil` 與真實間隔累加器，並於 HMI 強制執行 `Interlock` 運轉防護。
+- **全部 9 張 GPU 截圖視覺打磨完成**：修正全元件光學垂直置中（消除雙重基線偏移）、透明 `ViewportHole` 實景 3D 合成、512px 星隕戰戟與 3D 星界魔導書星盤轉盤、外部檔案總管實體磁碟 `mkdir`/`rename`、誠實的 `-0.4s` HMI 座標軸、Node Editor 自動 `Fit Graph` 與接孔直拖連線。
+- **誠實記錄的剩餘正式版門檻**：Windows / Linux / macOS 實體桌面 IME 與螢幕報讀器人工 QA（`DESK-02`/`DESK-03`）、多款真實 LLM API 一次通過率實測（`AI-02`）、GPU 硬體時間戳記查詢（`PERF-02`）、人類視覺評分簽核（`VIS-01`）、即時 3D 引擎相機串接（`VIS-03`）與 `D:\rust_learn` 功能旗標整合（`INT-01`）。
 
 ---
 
@@ -347,6 +348,7 @@ cargo run -p axiom-ui --example standalone_app
 - **English README**: [README.md](README.md)
 - **快速入門與 SDK 指南**: [docs/QUICKSTART.md](docs/QUICKSTART.md)
 - **M8 後 Codex 對抗式審查報告**: [docs/CODEX-M8-REVIEW.md](docs/CODEX-M8-REVIEW.md)
+- **M8.5 獨立 Codex 複審報告**: [docs/CODEX-M8.5-REREVIEW.md](docs/CODEX-M8.5-REREVIEW.md)
 - **真實 BPE Token 效率實測報告 JSON**: [docs/evidence/m8/bpe_token_report.json](docs/evidence/m8/bpe_token_report.json)
 - **M8 五大外部專案自足性報告**: [docs/M8-SELF-SUFFICIENCY-REPORT.md](docs/M8-SELF-SUFFICIENCY-REPORT.md)
 - **完整技術規格書**: [docs/research/axiom-ui/SPECIFICATION.md](docs/research/axiom-ui/SPECIFICATION.md)

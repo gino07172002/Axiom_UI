@@ -45,6 +45,7 @@ use anyhow::{anyhow, Context, Result};
 use indexmap::IndexMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 // ============================================================================
 // Clean Public SDK Re-Exports (external apps only depend on `axiom-ui`!)
@@ -56,16 +57,16 @@ pub use axiom_ui_authoring::{
 pub use axiom_ui_core::{
     ActionRef, Affine2D, AxisMapping, BlendMode, Catalog, Color, ColorProfile, Constraints,
     CoreAccessibleNode, CustomLayoutAlgorithm, DisplayCmd, DisplayList, DropShadow,
-    FileDialogRequest, FillRule, FilterOp, FrameInputOutcome, GradientStop, Insets, KeyModifiers,
-    LayoutNode, LayoutRegistry, LayoutStyle, Length, LinearGradient, NodeKindSpec, PaintFill,
-    PointerButton, Rect, ResourceHandle, Shape, SkinDef, SkinSlotDef, StrokeStyle, TextAlign,
-    TextMeasurer, TypedValue, UiError, UiKeyEvent, UnifiedFrameCounters, UnifiedUiEngine,
-    ValueType, WidgetEventCtx, WidgetPaintCtx, WidgetPaintProvider, WidgetPaintRegistry,
-    SCHEMA_VERSION,
+    FileDialogRequest, FillRule, FilterOp, FrameInputOutcome, GradientStop, HeuristicTextMeasurer,
+    Insets, KeyModifiers, LayoutNode, LayoutRegistry, LayoutStyle, Length, LinearGradient,
+    NodeKindSpec, PaintFill, PointerButton, PropValue, Rect, ResourceHandle, Shape, SkinDef,
+    SkinSlotDef, SourceSpan, StrokeStyle, TextAlign, TextMeasurer, TypedValue, UiError, UiKeyEvent,
+    UnifiedFrameCounters, UnifiedUiEngine, ValueType, WidgetEventCtx, WidgetPaintCtx,
+    WidgetPaintProvider, WidgetPaintRegistry, SCHEMA_VERSION,
 };
 pub use axiom_ui_platform::{
-    build_accesskit_update_from_core, run_standalone_window, ClipboardService, FileDialogService,
-    FrameMetrics, StandaloneUiApp, UiNavEvent,
+    accesskit, build_accesskit_update_from_core, run_standalone_window, ClipboardService,
+    FileDialogService, FrameMetrics, StandaloneUiApp, UiNavEvent,
 };
 pub use axiom_ui_render::{
     validate_wgsl_material, AxiomWgpuRenderer, CpuImage, FontSystem, GpuFrameStats,
@@ -175,11 +176,22 @@ pub type StateChangeHandler = Box<dyn FnMut(&mut CommandCtx<'_>, &str, &TypedVal
 pub type TickHandler = Box<dyn FnMut(&mut CommandCtx<'_>, f64) + 'static>;
 pub type FileDropHandler = Box<dyn FnMut(&mut CommandCtx<'_>, &Path) + 'static>;
 
+/// Structured contract diagnostic produced when checking AUL `<->` / `@` bindings and
+/// `-> command` references against Rust host state and command handlers (`M8.5`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContractDiagnostic {
+    pub severity: &'static str,
+    pub code: &'static str,
+    pub message: String,
+    pub span: Option<SourceSpan>,
+}
+
 /// Mutable host context passed to `.command(...)`, `.on_state_change(...)`, `.on_tick(...)`,
-/// and `.on_file_drop(...)` callbacks (`M8.2`).
+/// and `.on_file_drop(...)` callbacks (`M8.2`, `M8.5`).
 pub struct CommandCtx<'a> {
     pub action: ActionRef,
     engine: &'a mut UnifiedUiEngine,
+    secondary_engines: &'a mut IndexMap<u64, UnifiedUiEngine>,
     store: &'a mut DocumentStore,
     state: &'a mut IndexMap<String, TypedValue>,
     clipboard: &'a mut ClipboardService,
@@ -187,6 +199,7 @@ pub struct CommandCtx<'a> {
     metrics: FrameMetrics,
     pending_windows: &'a mut Vec<(String, u32, u32)>,
     close_windows: &'a mut Vec<u64>,
+    tick_paused: &'a mut bool,
 }
 
 impl<'a> CommandCtx<'a> {
@@ -220,13 +233,17 @@ impl<'a> CommandCtx<'a> {
         })
     }
 
-    /// Update a reactive host state value (immediately visible to AUL `@path` and `<-> path` bindings).
+    /// Update a reactive host state value across primary and all secondary windows (immediately visible to `@path` / `<-> path`).
     pub fn set(&mut self, path: impl Into<String>, value: impl IntoTypedValue) {
         let key = path.into();
         let tv = value.into_typed_value();
         self.state.insert(key.clone(), tv.clone());
-        let _ = self.engine.reactive.set_input(key, tv);
+        let _ = self.engine.reactive.set_input(key.clone(), tv.clone());
         self.engine.mark_dirty_paint();
+        for eng in self.secondary_engines.values_mut() {
+            let _ = eng.reactive.set_input(key.clone(), tv.clone());
+            eng.mark_dirty_paint();
+        }
     }
 
     /// Read private instance state from a widget by its AUL `#author_id` (e.g. `TextArea`'s `"cursor_line"`).
@@ -264,6 +281,15 @@ impl<'a> CommandCtx<'a> {
 
     pub fn close_window(&mut self, surface_id: u64) {
         self.close_windows.push(surface_id);
+    }
+
+    /// Pause or resume the scheduled `.on_tick` / `.on_tick_hz` timer (`M8.5`).
+    pub fn set_tick_paused(&mut self, paused: bool) {
+        *self.tick_paused = paused;
+    }
+
+    pub fn is_tick_paused(&self) -> bool {
+        *self.tick_paused
     }
 
     pub fn metrics(&self) -> FrameMetrics {
@@ -329,7 +355,9 @@ pub struct App {
     commands: IndexMap<String, CommandHandler>,
     on_state_change: Option<StateChangeHandler>,
     on_tick: Option<TickHandler>,
+    tick_interval_ms: Option<f64>,
     on_file_drop: Option<FileDropHandler>,
+    strict_contracts: bool,
 }
 
 impl Default for App {
@@ -357,7 +385,9 @@ impl App {
             commands: IndexMap::new(),
             on_state_change: None,
             on_tick: None,
+            tick_interval_ms: None,
             on_file_drop: None,
+            strict_contracts: false,
         }
     }
 
@@ -411,6 +441,26 @@ impl App {
             is_container: false,
             supports_text: false,
             layout_algorithm: None,
+        };
+        self.custom_widgets.insert(k, (spec, provider));
+        self
+    }
+
+    /// Register a custom container widget (`is_container = true`) with an optional layout algorithm (`M8.5`).
+    pub fn register_container_widget(
+        mut self,
+        kind: impl Into<String>,
+        layout_algorithm: Option<&str>,
+        provider: Arc<dyn WidgetPaintProvider>,
+    ) -> Self {
+        let k = kind.into();
+        let spec = NodeKindSpec {
+            kind: k.clone(),
+            positional_prop: Some("text".into()),
+            default_role: provider.accessible_role().map(String::from),
+            is_container: true,
+            supports_text: false,
+            layout_algorithm: layout_algorithm.map(String::from),
         };
         self.custom_widgets.insert(k, (spec, provider));
         self
@@ -499,6 +549,22 @@ impl App {
         self
     }
 
+    /// Register a fixed-frequency tick hook (e.g. `60.0` Hz) using `ControlFlow::WaitUntil` instead of unthrottled polling (`M8.5`).
+    pub fn on_tick_hz<F>(mut self, hz: f32, handler: F) -> Self
+    where
+        F: FnMut(&mut CommandCtx<'_>, f64) + 'static,
+    {
+        self.on_tick = Some(Box::new(handler));
+        self.tick_interval_ms = Some(1000.0 / (hz.max(0.1) as f64));
+        self
+    }
+
+    /// Fail fast in `into_session()` / `into_headless()` / `run()` if any AUL `-> action` lacks a registered `.command(...)` handler (`M8.5`).
+    pub fn strict_contracts(mut self, strict: bool) -> Self {
+        self.strict_contracts = strict;
+        self
+    }
+
     /// Register an OS drag-and-drop file handler.
     pub fn on_file_drop<F>(mut self, handler: F) -> Self
     where
@@ -556,8 +622,10 @@ impl App {
         let mut bind_paths = Vec::new();
         collect_bind_paths(&compiled.root, &mut bind_paths);
 
+        let fonts = Arc::new(FontSystem::with_system_defaults());
         let mut engine = UnifiedUiEngine::new(compiled, catalog, layout_registry, widget_registry)
             .map_err(|e| anyhow!("UnifiedUiEngine init error: {e}"))?;
+        engine.set_text_measurer(Arc::clone(&fonts) as Arc<dyn TextMeasurer>);
 
         for skin in self.skins {
             engine.register_skin(skin);
@@ -598,18 +666,43 @@ impl App {
                 .map_err(|e| anyhow!("WGSL material '{mid}' validation failed: {e}"))?;
         }
 
+        let diagnostics =
+            collect_contract_diagnostics(&engine.template.root, &self.commands, &state);
+        if self.strict_contracts {
+            let errs: Vec<String> = diagnostics
+                .iter()
+                .filter(|d| d.severity == "error")
+                .map(|d| match d.span {
+                    Some(sp) => format!("{}:{} [{}] {}", sp.line, sp.col, d.code, d.message),
+                    None => format!("[{}] {}", d.code, d.message),
+                })
+                .collect();
+            if !errs.is_empty() {
+                return Err(anyhow!(
+                    "AUL/Rust contract validation failed:\n  - {}",
+                    errs.join("\n  - ")
+                ));
+            }
+        }
+
         Ok(UiSession {
             title: self.title,
             initial_size: self.size,
             color_profile: self.color_profile,
             secondary_windows: self.secondary_windows,
             engine,
+            secondary_engines: IndexMap::new(),
+            surface_cursors: IndexMap::new(),
+            active_surface_id: 1,
             store,
-            fonts: FontSystem::with_system_defaults(),
+            fonts,
             state,
             commands: self.commands,
             on_state_change: self.on_state_change,
             on_tick: self.on_tick,
+            tick_interval_ms: self.tick_interval_ms,
+            tick_accum_ms: 0.0,
+            tick_paused: false,
             on_file_drop: self.on_file_drop,
             clipboard: ClipboardService::new(),
             file_dialogs: FileDialogService::native(),
@@ -627,6 +720,8 @@ impl App {
             now_ms: 0,
             pending_windows: Vec::new(),
             close_windows: Vec::new(),
+            diagnostics,
+            runtime_errors: Vec::new(),
         })
     }
 
@@ -664,6 +759,72 @@ fn collect_bind_paths(node: &axiom_ui_core::IrNode, out: &mut Vec<String>) {
     }
 }
 
+fn collect_contract_diagnostics(
+    node: &axiom_ui_core::IrNode,
+    commands: &IndexMap<String, CommandHandler>,
+    state: &IndexMap<String, TypedValue>,
+) -> Vec<ContractDiagnostic> {
+    let mut out = Vec::new();
+    let has_wildcard = commands.contains_key("*");
+    collect_contract_diagnostics_rec(node, commands, has_wildcard, state, &mut out);
+    out
+}
+
+fn collect_contract_diagnostics_rec(
+    node: &axiom_ui_core::IrNode,
+    commands: &IndexMap<String, CommandHandler>,
+    has_wildcard: bool,
+    state: &IndexMap<String, TypedValue>,
+    out: &mut Vec<ContractDiagnostic>,
+) {
+    if let Some(act) = &node.action {
+        if !has_wildcard && !commands.contains_key(&act.name) {
+            out.push(ContractDiagnostic {
+                severity: "error",
+                code: "unregistered_command",
+                message: format!(
+                    "node '{}' references unregistered command '-> {}'",
+                    node.id.as_deref().unwrap_or(&node.kind),
+                    act.name
+                ),
+                span: node.span,
+            });
+        }
+    }
+    if let Some(bind) = &node.bind {
+        if !bind.starts_with("system.") && !state.contains_key(bind) {
+            out.push(ContractDiagnostic {
+                severity: "warning",
+                code: "undeclared_binding",
+                message: format!(
+                    "node '{}' binds '<-> {}' which has no initial `.state(...)` value",
+                    node.id.as_deref().unwrap_or(&node.kind),
+                    bind
+                ),
+                span: node.span,
+            });
+        }
+    }
+    for (prop_k, prop_v) in &node.props {
+        if let PropValue::Binding(path) = prop_v {
+            if !path.starts_with("system.") && !state.contains_key(path) {
+                out.push(ContractDiagnostic {
+                    severity: "warning",
+                    code: "undeclared_binding",
+                    message: format!(
+                        "node '{}' property '{prop_k}' reads '@{path}' which has no initial `.state(...)` value",
+                        node.id.as_deref().unwrap_or(&node.kind),
+                    ),
+                    span: node.span,
+                });
+            }
+        }
+    }
+    for ch in &node.children {
+        collect_contract_diagnostics_rec(ch, commands, has_wildcard, state, out);
+    }
+}
+
 // ============================================================================
 // UiSession — Embeddable wgpu 24 Session & StandaloneUiApp Runtime
 // ============================================================================
@@ -676,12 +837,18 @@ pub struct UiSession {
     color_profile: ColorProfile,
     secondary_windows: Vec<(String, u32, u32)>,
     pub engine: UnifiedUiEngine,
+    secondary_engines: IndexMap<u64, UnifiedUiEngine>,
+    surface_cursors: IndexMap<u64, [f32; 2]>,
+    active_surface_id: u64,
     pub store: DocumentStore,
-    pub fonts: FontSystem,
+    pub fonts: Arc<FontSystem>,
     state: IndexMap<String, TypedValue>,
     commands: IndexMap<String, CommandHandler>,
     on_state_change: Option<StateChangeHandler>,
     on_tick: Option<TickHandler>,
+    tick_interval_ms: Option<f64>,
+    tick_accum_ms: f64,
+    tick_paused: bool,
     on_file_drop: Option<FileDropHandler>,
     pub clipboard: ClipboardService,
     pub file_dialogs: FileDialogService,
@@ -694,16 +861,80 @@ pub struct UiSession {
     now_ms: u64,
     pending_windows: Vec<(String, u32, u32)>,
     close_windows: Vec<u64>,
+    diagnostics: Vec<ContractDiagnostic>,
+    runtime_errors: Vec<String>,
 }
 
 impl UiSession {
-    /// Update a host reactive state value.
+    /// Ensure an isolated per-window `UnifiedUiEngine` exists for `surface_id` (`M8.5` multi-window isolation).
+    fn ensure_surface_engine(&mut self, surface_id: u64) -> &mut UnifiedUiEngine {
+        if surface_id <= 1 {
+            return &mut self.engine;
+        }
+        if !self.secondary_engines.contains_key(&surface_id) {
+            let mut eng = UnifiedUiEngine::new(
+                self.engine.template.clone(),
+                self.engine.catalog.clone(),
+                self.engine.layout_registry.clone(),
+                self.engine.widget_registry.clone(),
+            )
+            .expect("create secondary window UnifiedUiEngine");
+            eng.set_text_measurer(Arc::clone(&self.fonts) as Arc<dyn TextMeasurer>);
+            eng.skins = self.engine.skins.clone();
+            let mut bind_paths = Vec::new();
+            collect_bind_paths(&eng.template.root, &mut bind_paths);
+            for bp in bind_paths {
+                eng.reactive.authorize_writable(&bp);
+            }
+            for (k, v) in &self.state {
+                let _ = eng.reactive.set_input(k.clone(), v.clone());
+            }
+            self.secondary_engines.insert(surface_id, eng);
+        }
+        self.secondary_engines
+            .get_mut(&surface_id)
+            .expect("secondary engine inserted")
+    }
+
+    fn engine_for_surface(&self, surface_id: u64) -> &UnifiedUiEngine {
+        if surface_id <= 1 {
+            &self.engine
+        } else {
+            self.secondary_engines
+                .get(&surface_id)
+                .unwrap_or(&self.engine)
+        }
+    }
+
+    /// Structured AUL <-> Rust contract diagnostics from load/patch (`M8.5`).
+    pub fn diagnostics(&self) -> &[ContractDiagnostic] {
+        &self.diagnostics
+    }
+
+    /// Runtime errors recorded instead of silently discarded (unregistered commands, rejected writes, render failures, `M8.5`).
+    pub fn runtime_errors(&self) -> &[String] {
+        &self.runtime_errors
+    }
+
+    pub fn clear_runtime_errors(&mut self) {
+        self.runtime_errors.clear();
+    }
+
+    pub fn set_tick_paused(&mut self, paused: bool) {
+        self.tick_paused = paused;
+    }
+
+    /// Update a host reactive state value across primary and all secondary window engines.
     pub fn set_state(&mut self, path: impl Into<String>, value: impl IntoTypedValue) {
         let key = path.into();
         let tv = value.into_typed_value();
         self.state.insert(key.clone(), tv.clone());
-        let _ = self.engine.reactive.set_input(key, tv);
+        let _ = self.engine.reactive.set_input(key.clone(), tv.clone());
         self.engine.mark_dirty_paint();
+        for eng in self.secondary_engines.values_mut() {
+            let _ = eng.reactive.set_input(key.clone(), tv.clone());
+            eng.mark_dirty_paint();
+        }
     }
 
     pub fn state(&self, path: &str) -> Option<&TypedValue> {
@@ -729,36 +960,69 @@ impl UiSession {
     }
 
     pub fn needs_redraw(&self) -> bool {
-        self.engine.needs_redraw() || self.on_tick.is_some()
+        let any_dirty =
+            self.engine.needs_redraw() || self.secondary_engines.values().any(|e| e.needs_redraw());
+        let unthrottled_tick =
+            self.on_tick.is_some() && !self.tick_paused && self.tick_interval_ms.is_none();
+        any_dirty || unthrottled_tick
     }
 
-    /// Resolve a validated `DisplayList` for logical viewport `(w, h)` advancing clocks by `dt_ms`.
+    /// Resolve a validated `DisplayList` for a specific window surface `(surface_id, logical_w, logical_h)` (`M8.5`).
+    pub fn resolve_surface_display_list(
+        &mut self,
+        surface_id: u64,
+        logical_w: f32,
+        logical_h: f32,
+        dt_ms: f64,
+    ) -> Result<DisplayList> {
+        if surface_id <= 1 && dt_ms > 0.0 {
+            self.now_ms = self.now_ms.saturating_add(dt_ms.round() as u64);
+            if !self.tick_paused && self.on_tick.is_some() {
+                let fire_dt = if let Some(interval) = self.tick_interval_ms {
+                    self.tick_accum_ms += dt_ms;
+                    if self.tick_accum_ms + 0.05 >= interval {
+                        let step = self.tick_accum_ms;
+                        self.tick_accum_ms = 0.0;
+                        Some(step)
+                    } else {
+                        None
+                    }
+                } else {
+                    Some(dt_ms)
+                };
+                if let Some(step_dt) = fire_dt {
+                    if let Some(mut tick_fn) = self.on_tick.take() {
+                        let mut ctx = self.make_ctx(ActionRef {
+                            name: "__tick".into(),
+                            args: Vec::new(),
+                        });
+                        tick_fn(&mut ctx, step_dt);
+                        self.on_tick = Some(tick_fn);
+                    }
+                }
+            }
+        }
+        let color_profile = self.color_profile;
+        let fonts = Arc::clone(&self.fonts);
+        let eng = self.ensure_surface_engine(surface_id);
+        eng.resolve_frame(
+            Rect::new(0.0, 0.0, logical_w.max(1.0), logical_h.max(1.0)),
+            dt_ms,
+            dt_ms,
+            color_profile,
+            fonts.as_ref(),
+        )
+        .map_err(|e| anyhow!("resolve_frame failed on surface {surface_id}: {e}"))
+    }
+
+    /// Resolve a validated `DisplayList` for primary window logical viewport `(w, h)` advancing clocks by `dt_ms`.
     pub fn resolve_display_list(
         &mut self,
         logical_w: f32,
         logical_h: f32,
         dt_ms: f64,
     ) -> Result<DisplayList> {
-        if dt_ms > 0.0 {
-            self.now_ms = self.now_ms.saturating_add(dt_ms.round() as u64);
-            if let Some(mut tick_fn) = self.on_tick.take() {
-                let mut ctx = self.make_ctx(ActionRef {
-                    name: "__tick".into(),
-                    args: Vec::new(),
-                });
-                tick_fn(&mut ctx, dt_ms);
-                self.on_tick = Some(tick_fn);
-            }
-        }
-        self.engine
-            .resolve_frame(
-                Rect::new(0.0, 0.0, logical_w.max(1.0), logical_h.max(1.0)),
-                dt_ms,
-                dt_ms,
-                self.color_profile,
-                &self.fonts,
-            )
-            .map_err(|e| anyhow!("resolve_frame failed: {e}"))
+        self.resolve_surface_display_list(1, logical_w, logical_h, dt_ms)
     }
 
     /// Embedded wgpu host rendering: renders UI directly onto an external `wgpu::Texture`!
@@ -785,7 +1049,7 @@ impl UiSession {
                 target,
                 viewport,
                 &dl,
-                &self.fonts,
+                self.fonts.as_ref(),
                 clear_color,
             )
             .map_err(|e| anyhow!("wgpu render_to_texture failed: {e}"))
@@ -823,10 +1087,15 @@ impl UiSession {
         x: f32,
         y: f32,
     ) -> Result<FrameInputOutcome> {
-        self.cursor_pos = [x, y];
+        self.active_surface_id = surface_id;
+        self.surface_cursors.insert(surface_id, [x, y]);
+        if surface_id <= 1 {
+            self.cursor_pos = [x, y];
+        }
+        let now_ms = self.now_ms;
         let outcome = self
-            .engine
-            .pointer_event_ex(surface_id, 1, kind, button, x, y, self.now_ms)
+            .ensure_surface_engine(surface_id)
+            .pointer_event_ex(surface_id, 1, kind, button, x, y, now_ms)
             .map_err(|e| anyhow!("pointer_event failed: {e}"))?;
         self.process_input_outcome(&outcome);
         Ok(outcome)
@@ -840,31 +1109,51 @@ impl UiSession {
         dx: f32,
         dy: f32,
     ) -> Result<FrameInputOutcome> {
+        self.active_surface_id = surface_id;
         let outcome = self
-            .engine
+            .ensure_surface_engine(surface_id)
             .wheel_event(surface_id, x, y, dx, dy)
             .map_err(|e| anyhow!("wheel_event failed: {e}"))?;
         self.process_input_outcome(&outcome);
         Ok(outcome)
     }
 
-    pub fn key_event(&mut self, key: &UiKeyEvent) -> Result<FrameInputOutcome> {
-        self.engine.clipboard_text = self.clipboard.get_text();
-        let outcome = self
-            .engine
+    pub fn key_event_on_surface(
+        &mut self,
+        surface_id: u64,
+        key: &UiKeyEvent,
+    ) -> Result<FrameInputOutcome> {
+        self.active_surface_id = surface_id;
+        let clip = self.clipboard.get_text();
+        let eng = self.ensure_surface_engine(surface_id);
+        eng.clipboard_text = clip;
+        let outcome = eng
             .key_event(key)
             .map_err(|e| anyhow!("key_event failed: {e}"))?;
         self.process_input_outcome(&outcome);
         Ok(outcome)
     }
 
-    pub fn text_input(&mut self, text: &str) -> Result<FrameInputOutcome> {
+    pub fn key_event(&mut self, key: &UiKeyEvent) -> Result<FrameInputOutcome> {
+        self.key_event_on_surface(1, key)
+    }
+
+    pub fn text_input_on_surface(
+        &mut self,
+        surface_id: u64,
+        text: &str,
+    ) -> Result<FrameInputOutcome> {
+        self.active_surface_id = surface_id;
         let outcome = self
-            .engine
+            .ensure_surface_engine(surface_id)
             .text_input_event(text)
             .map_err(|e| anyhow!("text_input failed: {e}"))?;
         self.process_input_outcome(&outcome);
         Ok(outcome)
+    }
+
+    pub fn text_input(&mut self, text: &str) -> Result<FrameInputOutcome> {
+        self.text_input_on_surface(1, text)
     }
 
     pub fn apply_patch_aul(&mut self, patch_src: &str) -> Result<()> {
@@ -875,8 +1164,13 @@ impl UiSession {
             .map_err(|e| anyhow!("recompile after patch failed: {e}"))?;
         let _ = self
             .engine
-            .update_template(compiled)
+            .update_template(compiled.clone())
             .map_err(|e| anyhow!("reconcile after patch failed: {e}"))?;
+        for eng in self.secondary_engines.values_mut() {
+            let _ = eng.update_template(compiled.clone());
+        }
+        self.diagnostics =
+            collect_contract_diagnostics(&self.engine.template.root, &self.commands, &self.state);
         Ok(())
     }
 
@@ -884,8 +1178,16 @@ impl UiSession {
         self.engine.accessibility_tree()
     }
 
+    pub fn surface_layout_rect(&self, surface_id: u64, author_id: &str) -> Option<Rect> {
+        self.engine_for_surface(surface_id)
+            .layout
+            .rects
+            .get(author_id)
+            .copied()
+    }
+
     pub fn layout_rect(&self, author_id: &str) -> Option<Rect> {
-        self.engine.layout.rects.get(author_id).copied()
+        self.surface_layout_rect(1, author_id)
     }
 
     fn ensure_embedded_renderer(
@@ -954,6 +1256,7 @@ impl UiSession {
         CommandCtx {
             action,
             engine: &mut self.engine,
+            secondary_engines: &mut self.secondary_engines,
             store: &mut self.store,
             state: &mut self.state,
             clipboard: &mut self.clipboard,
@@ -961,22 +1264,38 @@ impl UiSession {
             metrics: self.metrics,
             pending_windows: &mut self.pending_windows,
             close_windows: &mut self.close_windows,
+            tick_paused: &mut self.tick_paused,
         }
     }
 
     fn process_input_outcome(&mut self, outcome: &FrameInputOutcome) {
+        for (path, reason) in &outcome.rejected_writes {
+            self.runtime_errors
+                .push(format!("rejected binding write '{path}': {reason}"));
+        }
         if let Some(ref clip) = outcome.clipboard_write {
-            let _ = self.clipboard.set_text(clip.clone());
+            if let Err(err) = self.clipboard.set_text(clip.clone()) {
+                self.runtime_errors
+                    .push(format!("clipboard write failed: {err}"));
+            }
         }
 
-        // 1. Apply validated host write proposals from `<->` bindings
+        // 1. Apply validated host write proposals from `<->` bindings across primary + secondary engines
         for wp in &outcome.write_proposals {
             self.state.insert(wp.path.clone(), wp.value.clone());
-            let _ = self
+            if let Err(err) = self
                 .engine
                 .reactive
-                .set_input(wp.path.clone(), wp.value.clone());
+                .set_input(wp.path.clone(), wp.value.clone())
+            {
+                self.runtime_errors
+                    .push(format!("binding write '{}' failed: {err}", wp.path));
+            }
             self.engine.mark_dirty_paint();
+            for eng in self.secondary_engines.values_mut() {
+                let _ = eng.reactive.set_input(wp.path.clone(), wp.value.clone());
+                eng.mark_dirty_paint();
+            }
             if let Some(mut cb) = self.on_state_change.take() {
                 let mut ctx = self.make_ctx(ActionRef {
                     name: "__state_change".into(),
@@ -1017,7 +1336,7 @@ impl UiSession {
             }
         }
 
-        // 3. Dispatch emitted actions to registered `.command(...)` handlers
+        // 3. Dispatch emitted actions to registered `.command(...)` handlers (never silently swallow unknown commands!)
         for act in &outcome.emitted_actions {
             let exact_key = if self.commands.contains_key(&act.name) {
                 Some(act.name.clone())
@@ -1032,6 +1351,9 @@ impl UiSession {
                     handler(&mut ctx);
                     self.commands.insert(key, handler);
                 }
+            } else {
+                let msg = format!("unregistered command emitted: '{}'", act.name);
+                self.runtime_errors.push(msg);
             }
         }
     }
@@ -1054,6 +1376,21 @@ impl StandaloneUiApp for UiSession {
         UiSession::needs_redraw(self)
     }
 
+    fn next_redraw_after(&self) -> Option<Duration> {
+        if self.on_tick.is_some() && !self.tick_paused {
+            self.tick_interval_ms
+                .map(|ms| Duration::from_secs_f64((ms / 1000.0).max(0.001)))
+        } else {
+            None
+        }
+    }
+
+    fn on_render_error(&mut self, surface_id: u64, message: &str) {
+        let msg = format!("surface {surface_id} render error: {message}");
+        eprintln!("[axiom-ui] {msg}");
+        self.runtime_errors.push(msg);
+    }
+
     fn on_renderer_ready(
         &mut self,
         _surface_id: u64,
@@ -1065,7 +1402,9 @@ impl StandaloneUiApp for UiSession {
     }
 
     fn on_window_pointer_move(&mut self, surface_id: u64, x: f32, y: f32) {
-        let _ = self.pointer_event(surface_id, "pointermove", PointerButton::None, x, y);
+        if let Err(err) = self.pointer_event(surface_id, "pointermove", PointerButton::None, x, y) {
+            self.runtime_errors.push(err.to_string());
+        }
     }
 
     fn on_window_pointer_button(
@@ -1077,33 +1416,116 @@ impl StandaloneUiApp for UiSession {
         y: f32,
     ) {
         let kind = if pressed { "pointerdown" } else { "pointerup" };
-        let _ = self.pointer_event(surface_id, kind, button, x, y);
+        if let Err(err) = self.pointer_event(surface_id, kind, button, x, y) {
+            self.runtime_errors.push(err.to_string());
+        }
     }
 
     fn on_pointer_cancel(&mut self, surface_id: u64) {
-        let [x, y] = self.cursor_pos;
+        // Cancel presses, captures, gestures, AND clear SDK IME preedit on focus loss (`M8.5`)!
+        self.ensure_surface_engine(surface_id)
+            .cancel_surface_interactions(surface_id);
+        let [x, y] = self
+            .surface_cursors
+            .get(&surface_id)
+            .copied()
+            .unwrap_or(self.cursor_pos);
         let _ = self.pointer_event(surface_id, "pointercancel", PointerButton::None, x, y);
     }
 
     fn on_window_wheel(&mut self, surface_id: u64, dx: f32, dy: f32, x: f32, y: f32) {
-        let _ = self.wheel_event(surface_id, x, y, dx, dy);
+        if let Err(err) = self.wheel_event(surface_id, x, y, dx, dy) {
+            self.runtime_errors.push(err.to_string());
+        }
     }
 
-    fn on_window_key(&mut self, _surface_id: u64, key: &UiKeyEvent) {
-        let _ = self.key_event(key);
+    fn on_window_key(&mut self, surface_id: u64, key: &UiKeyEvent) {
+        if let Err(err) = self.key_event_on_surface(surface_id, key) {
+            self.runtime_errors.push(err.to_string());
+        }
     }
 
-    fn on_ime_preedit(&mut self, _surface_id: u64, text: &str, cursor: Option<(usize, usize)>) {
-        self.engine.ime_preedit_event(text, cursor);
+    fn on_ime_preedit(&mut self, surface_id: u64, text: &str, cursor: Option<(usize, usize)>) {
+        self.active_surface_id = surface_id;
+        self.ensure_surface_engine(surface_id)
+            .ime_preedit_event(text, cursor);
     }
 
     fn on_ime_commit(&mut self, text: &str) {
-        self.engine.ime_preedit_event("", None);
-        let _ = self.text_input(text);
+        let sid = self.active_surface_id;
+        self.on_ime_commit_on_surface(sid, text);
     }
 
-    fn ime_cursor_area(&self, _surface_id: u64) -> Option<Rect> {
-        self.engine.ime_cursor_area()
+    fn on_ime_commit_on_surface(&mut self, surface_id: u64, text: &str) {
+        self.active_surface_id = surface_id;
+        self.ensure_surface_engine(surface_id)
+            .ime_preedit_event("", None);
+        if let Err(err) = self.text_input_on_surface(surface_id, text) {
+            self.runtime_errors.push(err.to_string());
+        }
+    }
+
+    fn ime_cursor_area(&self, surface_id: u64) -> Option<Rect> {
+        self.engine_for_surface(surface_id).ime_cursor_area()
+    }
+
+    fn build_accessibility_tree(&self, surface_id: u64) -> accesskit::TreeUpdate {
+        let (root_id, focus_id, nodes) = self.engine_for_surface(surface_id).accessibility_tree();
+        build_accesskit_update_from_core(root_id, focus_id, &nodes)
+    }
+
+    fn on_accesskit_action(&mut self, surface_id: u64, req: accesskit::ActionRequest) {
+        let (_, _, nodes) = self.engine_for_surface(surface_id).accessibility_tree();
+        let Some(target) = nodes.into_iter().find(|n| n.id == req.target.0) else {
+            return;
+        };
+        match req.action {
+            accesskit::Action::Focus => {
+                let eng = self.ensure_surface_engine(surface_id);
+                if let Some(inst) = eng.instance_id_by_author(&target.author_id) {
+                    let _ = eng.instances.set_focus(Some(inst));
+                    eng.mark_dirty_paint();
+                }
+            }
+            accesskit::Action::Click => {
+                let cx = target.bounds.x + target.bounds.w * 0.5;
+                let cy = target.bounds.y + target.bounds.h * 0.5;
+                let _ = self.pointer_event(surface_id, "pointerdown", PointerButton::Left, cx, cy);
+                let _ = self.pointer_event(surface_id, "pointerup", PointerButton::Left, cx, cy);
+            }
+            accesskit::Action::SetValue => {
+                if let Some(accesskit::ActionData::Value(val)) = req.data {
+                    // Focus the exact target node first so SetValue NEVER writes to an unrelated widget (`M8.5`)
+                    let focused_ok = {
+                        let eng = self.ensure_surface_engine(surface_id);
+                        if let Some(inst) = eng.instance_id_by_author(&target.author_id) {
+                            let _ = eng.instances.set_focus(Some(inst));
+                            eng.mark_dirty_paint();
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if focused_ok {
+                        let select_all = UiKeyEvent {
+                            key: "a".into(),
+                            text: None,
+                            pressed: true,
+                            repeat: false,
+                            modifiers: KeyModifiers {
+                                ctrl: true,
+                                shift: false,
+                                alt: false,
+                                meta: false,
+                            },
+                        };
+                        let _ = self.key_event_on_surface(surface_id, &select_all);
+                        let _ = self.text_input_on_surface(surface_id, &val);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     fn on_file_dropped(&mut self, _surface_id: u64, path: &Path) {
@@ -1117,9 +1539,13 @@ impl StandaloneUiApp for UiSession {
         }
     }
 
-    fn cursor_icon(&self, _surface_id: u64) -> &'static str {
-        let [x, y] = self.cursor_pos;
-        self.engine.cursor_at(x, y)
+    fn cursor_icon(&self, surface_id: u64) -> &'static str {
+        let [x, y] = self
+            .surface_cursors
+            .get(&surface_id)
+            .copied()
+            .unwrap_or(self.cursor_pos);
+        self.engine_for_surface(surface_id).cursor_at(x, y)
     }
 
     fn on_frame_metrics(&mut self, _surface_id: u64, metrics: FrameMetrics) {
@@ -1140,9 +1566,23 @@ impl StandaloneUiApp for UiSession {
     }
 
     fn build_display_list(&mut self, logical_w: f32, logical_h: f32) -> DisplayList {
+        self.build_window_display_list(1, logical_w, logical_h)
+    }
+
+    fn build_window_display_list(
+        &mut self,
+        surface_id: u64,
+        logical_w: f32,
+        logical_h: f32,
+    ) -> DisplayList {
         let dt = self.metrics.frame_time_ms as f64;
-        self.resolve_display_list(logical_w, logical_h, dt)
-            .unwrap_or_else(|_| DisplayList::new(logical_w, logical_h, self.color_profile))
+        match self.resolve_surface_display_list(surface_id, logical_w, logical_h, dt) {
+            Ok(dl) => dl,
+            Err(err) => {
+                self.runtime_errors.push(err.to_string());
+                DisplayList::new(logical_w, logical_h, self.color_profile)
+            }
+        }
     }
 }
 
@@ -1357,6 +1797,141 @@ impl HeadlessApp {
         self.session.accessibility_tree()
     }
 
+    pub fn diagnostics(&self) -> &[ContractDiagnostic] {
+        self.session.diagnostics()
+    }
+
+    pub fn runtime_errors(&self) -> &[String] {
+        self.session.runtime_errors()
+    }
+
+    /// Low-level left press at `(x, y)` (for testing cross-control release & drag-off cancellation, `M8.5`).
+    pub fn press_at(&mut self, x: f32, y: f32) -> Result<FrameInputOutcome> {
+        self.session
+            .pointer_event(1, "pointermove", PointerButton::None, x, y)?;
+        let out = self
+            .session
+            .pointer_event(1, "pointerdown", PointerButton::Left, x, y)?;
+        self.refresh_if_sized()?;
+        Ok(out)
+    }
+
+    /// Low-level left release at `(x, y)` (for testing cross-control release & drag-off cancellation, `M8.5`).
+    pub fn release_at(&mut self, x: f32, y: f32) -> Result<FrameInputOutcome> {
+        self.session
+            .pointer_event(1, "pointermove", PointerButton::Left, x, y)?;
+        let out = self
+            .session
+            .pointer_event(1, "pointerup", PointerButton::Left, x, y)?;
+        self.refresh_if_sized()?;
+        Ok(out)
+    }
+
+    /// Simulate OS window focus loss on surface `surface_id` (cancels active press, captures, and IME preedit, `M8.5`).
+    pub fn focus_lost(&mut self, surface_id: u64) -> Result<()> {
+        self.session.on_pointer_cancel(surface_id);
+        self.refresh_if_sized()?;
+        Ok(())
+    }
+
+    /// Resolve a frame on a secondary window surface (`surface_id > 1`) with independent layout & hit-tree (`M8.5`).
+    pub fn surface_frame(&mut self, surface_id: u64, w: f32, h: f32) -> Result<DisplayList> {
+        self.session
+            .resolve_surface_display_list(surface_id, w, h, 0.0)
+    }
+
+    /// Render the current UI transparently (`LoadOp::Load`) on top of an RGBA backdrop (e.g. live 3D scene behind a `ViewportHole`, `M8.5`).
+    pub fn render_gpu_over_backdrop(
+        &mut self,
+        w: f32,
+        h: f32,
+        dpi: f32,
+        backdrop_rgba: &[u8],
+    ) -> Result<(CpuImage, GpuFrameStats)> {
+        let dl = self.frame(w, h)?;
+        if self.gpu_ctx.is_none() {
+            self.gpu_ctx = Some(
+                HeadlessGpuContext::new()
+                    .map_err(|e| anyhow!("no hardware wgpu adapter available: {e}"))?,
+            );
+        }
+        let ctx = self.gpu_ctx.as_ref().unwrap();
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        self.session
+            .ensure_embedded_renderer(&ctx.device, &ctx.queue, format);
+        let phys_w = (w * dpi).round().max(1.0) as u32;
+        let phys_h = (h * dpi).round().max(1.0) as u32;
+        let tex = ctx.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("axiom_ui_headless_backdrop_target"),
+            size: wgpu::Extent3d {
+                width: phys_w,
+                height: phys_h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        ctx.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            backdrop_rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(phys_w * 4),
+                rows_per_image: Some(phys_h),
+            },
+            wgpu::Extent3d {
+                width: phys_w,
+                height: phys_h,
+                depth_or_array_layers: 1,
+            },
+        );
+        let vp = UiViewport::full(phys_w, phys_h, dpi);
+        let renderer = self.session.embedded_renderer.as_mut().unwrap();
+        let stats = renderer
+            .render_to_texture(
+                &ctx.device,
+                &ctx.queue,
+                &tex,
+                vp,
+                &dl,
+                self.session.fonts.as_ref(),
+                None, // LoadOp::Load! Preserves 3D backdrop through ViewportHole!
+            )
+            .map_err(|e| anyhow!("render_to_texture over backdrop failed: {e}"))?;
+        let img =
+            axiom_ui_render::readback_texture_rgba8(&ctx.device, &ctx.queue, &tex, phys_w, phys_h)
+                .map_err(|e| anyhow!("readback_texture_rgba8 failed: {e}"))?;
+        Ok((img, stats))
+    }
+
+    pub fn render_gpu_over_backdrop_png(
+        &mut self,
+        w: f32,
+        h: f32,
+        dpi: f32,
+        backdrop_rgba: &[u8],
+        path: impl AsRef<Path>,
+    ) -> Result<(CpuImage, GpuFrameStats)> {
+        let (img, stats) = self.render_gpu_over_backdrop(w, h, dpi, backdrop_rgba)?;
+        if let Some(parent) = path.as_ref().parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        img.save_png(path.as_ref())
+            .map_err(|e| anyhow!("save_png failed: {e}"))?;
+        Ok((img, stats))
+    }
+
     pub fn apply_patch_aul(&mut self, patch_src: &str) -> Result<()> {
         self.session.apply_patch_aul(patch_src)?;
         self.refresh_if_sized()?;
@@ -1381,9 +1956,9 @@ impl HeadlessApp {
             .render_offscreen_readback(
                 ctx,
                 &dl,
-                &self.session.fonts,
+                self.session.fonts.as_ref(),
                 dpi,
-                Some(Color::rgb(20, 23, 29)),
+                Some(Color::rgb(16, 19, 25)),
             )
             .map_err(|e| anyhow!("render_offscreen_readback failed: {e}"))
     }
