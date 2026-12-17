@@ -1144,6 +1144,15 @@ impl InputWidget {
         props: &IndexMap<String, TypedValue>,
         state: &IndexMap<String, TypedValue>,
     ) -> String {
+        if let Some(TypedValue::String(pv)) = props.get("value") {
+            let last_prop = state.get("__last_prop").and_then(|v| match v {
+                TypedValue::String(s) => Some(s.as_str()),
+                _ => None,
+            });
+            if last_prop != Some(pv.as_str()) {
+                return pv.clone();
+            }
+        }
         if let Some(TypedValue::String(s)) = state.get("text") {
             return s.clone();
         }
@@ -1471,7 +1480,7 @@ impl WidgetPaintProvider for InputWidget {
             ctx.dirty_paint = true;
             return true;
         }
-        false
+        button == PointerButton::Left && kind == "pointerup"
     }
 
     fn on_text_input(&self, ctx: &mut WidgetEventCtx<'_>, text: &str) -> bool {
@@ -1615,6 +1624,15 @@ impl TextAreaWidget {
         props: &IndexMap<String, TypedValue>,
         state: &IndexMap<String, TypedValue>,
     ) -> String {
+        if let Some(TypedValue::String(pv)) = props.get("value") {
+            let last_prop = state.get("__last_prop").and_then(|v| match v {
+                TypedValue::String(s) => Some(s.as_str()),
+                _ => None,
+            });
+            if last_prop != Some(pv.as_str()) {
+                return pv.clone();
+            }
+        }
         if let Some(TypedValue::String(s)) = state.get("text") {
             return s.clone();
         }
@@ -2014,7 +2032,7 @@ impl WidgetPaintProvider for TextAreaWidget {
             ctx.dirty_paint = true;
             return true;
         }
-        false
+        button == PointerButton::Left && kind == "pointerup"
     }
 
     fn on_wheel(&self, ctx: &mut WidgetEventCtx<'_>, _dx: f32, dy: f32) -> bool {
@@ -2900,7 +2918,8 @@ impl WidgetPaintProvider for TreeViewWidget {
 
         let mut inner = Vec::new();
         if let Ok(vis) = fixed_visible_range(rows.len(), row_h, scroll_y, ctx.rect.h.max(1.0), 1) {
-            for (off, &(depth, ref icon, ref label)) in rows[vis.start..vis.end].iter().enumerate() {
+            for (off, &(depth, ref icon, ref label)) in rows[vis.start..vis.end].iter().enumerate()
+            {
                 let idx = vis.start + off;
                 let y = ctx.rect.y + 4.0 + idx as f32 * row_h - scroll_y;
                 let rr = Rect::new(ctx.rect.x + 2.0, y, ctx.rect.w - 4.0, row_h);
