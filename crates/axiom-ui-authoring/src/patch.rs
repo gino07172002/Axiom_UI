@@ -31,6 +31,12 @@ pub enum PatchOp {
         prop: String,
         value: PropValue,
     },
+    /// Atomic relative numeric adjustment (`#inspector w+=40`, `#slider value-=0.5`, `M9`).
+    AdjustProp {
+        id: String,
+        prop: String,
+        delta: f64,
+    },
     UnsetProp {
         id: String,
         prop: String,
@@ -380,6 +386,7 @@ fn validate_op_scope(scope: EditScope, op: &PatchOp) -> Result<(), UiError> {
         (
             EditScope::DocumentNode,
             PatchOp::SetProp { .. }
+            | PatchOp::AdjustProp { .. }
             | PatchOp::UnsetProp { .. }
             | PatchOp::SetText { .. }
             | PatchOp::SetBinding { .. }
@@ -479,6 +486,71 @@ fn apply_op(doc: &mut AuthorDocument, op: &PatchOp, catalog: &Catalog) -> Result
                 .find_by_id_mut(id)
                 .ok_or_else(|| UiError::code("unknown_id", format!("unknown node ID '#{id}'")))?;
             node.props.insert(spec.id.clone(), value.clone());
+        }
+        PatchOp::AdjustProp { id, prop, delta } => {
+            if !delta.is_finite() {
+                return Err(UiError::code(
+                    "invalid_value",
+                    "relative delta must be finite",
+                ));
+            }
+            let spec = catalog.property(prop).ok_or_else(|| {
+                UiError::code("unknown_property", format!("unknown property '{prop}'"))
+            })?;
+            let node = doc
+                .root
+                .find_by_id_mut(id)
+                .ok_or_else(|| UiError::code("unknown_id", format!("unknown node ID '#{id}'")))?;
+            let cur = node
+                .props
+                .get(&spec.id)
+                .and_then(|pv| match pv {
+                    PropValue::Literal(tv) => Some(tv.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| spec.default.clone());
+            let next_tv = match cur {
+                TypedValue::Length(axiom_ui_core::Length::Px(v)) => {
+                    let nv = (v as f64) + delta;
+                    if !nv.is_finite() {
+                        return Err(UiError::code(
+                            "invalid_value",
+                            "adjusted length is non-finite",
+                        ));
+                    }
+                    TypedValue::Length(axiom_ui_core::Length::Px(nv as f32))
+                }
+                TypedValue::Float(v) => {
+                    let nv = v + delta;
+                    if !nv.is_finite() {
+                        return Err(UiError::code(
+                            "invalid_value",
+                            "adjusted float is non-finite",
+                        ));
+                    }
+                    TypedValue::Float(nv)
+                }
+                TypedValue::Int(v) => {
+                    let nv = (v as f64) + delta;
+                    if !nv.is_finite() {
+                        return Err(UiError::code("invalid_value", "adjusted int is non-finite"));
+                    }
+                    TypedValue::Int(nv.round() as i64)
+                }
+                other => {
+                    return Err(UiError::code(
+                        "type_mismatch",
+                        format!(
+                            "AdjustProp requires numeric/px property on '#{id}.{}', got {other:?}",
+                            spec.id
+                        ),
+                    ));
+                }
+            };
+            spec.validate_value(&next_tv)
+                .map_err(|e| UiError::code("invalid_value", e))?;
+            node.props
+                .insert(spec.id.clone(), PropValue::Literal(next_tv));
         }
         PatchOp::UnsetProp { id, prop } => {
             let spec = catalog.property(prop).ok_or_else(|| {
@@ -848,6 +920,40 @@ fn parse_set_assignments(
     ops: &mut Vec<PatchOp>,
 ) -> Result<(), UiError> {
     for tok in tokens {
+        if let Some((raw_k, raw_v)) = tok.split_once("+=").or_else(|| tok.split_once("-=")) {
+            let is_sub = tok.contains("-=") && !tok.contains("+=");
+            let canon_k = catalog
+                .resolve_property_id(raw_k)
+                .ok_or_else(|| {
+                    UiError::with_span(
+                        "unknown_property",
+                        format!("unknown property '{raw_k}'"),
+                        span,
+                    )
+                })?
+                .to_string();
+            let mag: f64 = raw_v.trim().parse().map_err(|_| {
+                UiError::with_span(
+                    "invalid_value",
+                    format!("invalid numeric delta '{raw_v}'"),
+                    span,
+                )
+            })?;
+            let delta = if is_sub { -mag } else { mag };
+            if !delta.is_finite() {
+                return Err(UiError::with_span(
+                    "invalid_value",
+                    "relative delta must be finite",
+                    span,
+                ));
+            }
+            ops.push(PatchOp::AdjustProp {
+                id: id.to_string(),
+                prop: canon_k,
+                delta,
+            });
+            continue;
+        }
         let Some((k, v)) = tok.split_once('=') else {
             return Err(UiError::with_span(
                 "syntax_error",

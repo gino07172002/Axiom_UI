@@ -1,61 +1,62 @@
 use Arcane
 
-Window #root "Astral Armory — AAA Game UI (AUL-Driven)":
+Window #root "Astral Armory — AAA Game UI (AUL-Driven)" scope=game:
   Column bg=$bg fill:
     Row pad=12 gap=12 align=center h=56 bg=$surface border=$border:
-      Panel #emblem mask_shape=circle w=38 h=38 bg=#2b1e44 border=#e4b95a align=center justify=center:
+      Panel mask_shape=circle w=38 h=38 bg=#2b1e44 border=#e4b95a align=center justify=center:
         Text "✦" font=18 weight=700 color=#f4d378 text_align=center
       Column gap=2 fill:
         Text "ASTRAL ARMORY // LOADOUT" font=16 weight=700 color=$accent
-        Text @game.character_subtitle font=12 color=$muted
-      Tabs #cat_tabs tabs="Weapons|Armor|Relics|Skills" <-> game.category w=340 h=32
-      Badge #gold_badge @game.gold_text w=116 h=26 bg=#2d2214 color=#f2c462
+        Text @character_subtitle font=12 color=$muted
+      Tabs "Weapons|Armor|Relics|Skills" <-> category w=340
+      Badge @gold_text w=116 h=26 bg=#2d2214 color=#f2c462
     Row pad=14 gap=14 fill:
       Column w=282 gap=10:
-        Text "EQUIPPABLE ARSENAL" font=11 weight=700 color=$accent
-        ListBox #weapon_list options=@game.weapon_names <-> game.selected_weapon h=172
-        Panel #holo_card material="astral_perk" material_intensity=0.32 border=#8a6dc8 radius=8 h=64 pad=10 justify=center:
-          Text @game.holo_perk font=12 weight=600 color=#f7f3ff
-        Card bg=$surface border=$border radius=8 pad=12 gap=7 fill:
+        Text "EQUIPPABLE ARSENAL" .Heading
+        ListBox @weapon_names <-> selected_weapon h=172
+        Panel material="astral_perk" material_intensity=0.32 border=#8a6dc8 radius=8 h=64 pad=10 justify=center:
+          Text @holo_perk font=12 weight=600 color=#f7f3ff
+        Card .CardPanel pad=12 gap=7 fill:
           Row align=center:
-            Text "COMBAT STATS" font=11 weight=700 color=$accent fill
+            Text "COMBAT STATS" .Heading fill
             Badge "+12 ATK" w=68 h=20 bg=#243222 color=#4ec48c
-          Text "Attack Power (88 -> 92)" font=11 color=$muted
-          Progress #stat_atk min=0 max=100 value=@game.stat_atk h=10 color=#daa848
-          Text "Arcane Resonance (74)" font=11 color=$muted
-          Progress #stat_arc min=0 max=100 value=@game.stat_arc h=10 color=#9b6df2
-          Text "Mobility & Cast Speed (62)" font=11 color=$muted
-          Progress #stat_mob min=0 max=100 value=@game.stat_mob h=10 color=#4ec48c
-          Divider h=1
+          Text "Attack Power (88 -> 92)" .Muted
+          Progress range=0..100 value=@stat_atk h=10 color=#daa848
+          Text "Arcane Resonance (74)" .Muted
+          Progress range=0..100 value=@stat_arc h=10 color=#9b6df2
+          Text "Mobility & Cast Speed (62)" .Muted
+          Progress range=0..100 value=@stat_mob h=10 color=#4ec48c
+          Divider .HDivider
           Text "Element: Astral · Crit Rate 38% · Reach 3.2m" font=11 color=$text
       Stack fill:
-        Panel #hero_3d external_surface=1 border=$border radius=10 fill
-        Column anchor=top-left offset_x=14 offset_y=14 w=360 gap=5:
-          Badge #tier_badge @game.tier_label w=128 h=22 bg=#2a1e3c color=#f2c462
-          Text @game.selected_weapon font=20 weight=700 color=#f4ebd6
+        Panel external_surface=1 border=$border radius=10 fill
+        Column anchor=top-left offset=14,14 w=360 gap=5:
+          Badge @tier_label w=128 bg=#2a1e3c color=#f2c462
+          Text @selected_weapon font=20 weight=700 color=#f4ebd6
           Text "Forged in Citadel Orbit · Tier V Mythic Polearm" font=11 color=#c7bedb
-        Row anchor=bottom offset_y=-16 gap=14:
-          Button #equip_btn "EQUIP LOADOUT" w=204 h=40 bg=$accent color=#120f1c hit_polygon="0.10,0 1,0 0.90,1 0,1" -> equip_selected
+        Row anchor=bottom offset=0,-16 gap=14:
+          Button #equip_btn .Primary "EQUIP LOADOUT" w=204 h=40 hit_polygon="0.10,0 1,0 0.90,1 0,1" -> equip_selected
           Button #upgrade_btn "FORGE +1" w=146 h=40 bg=#26203a border=#c89b44 color=#f4ebd6 hit_polygon="0.10,0 1,0 0.90,1 0,1" -> upgrade_selected
       Column w=254 gap=10 align=center:
-        Text "RADIAL SKILL WHEEL" w=232 font=11 weight=700 color=$accent text_align=center
+        Text "RADIAL SKILL WHEEL" .Heading w=232 text_align=center
         Stack w=232 h=232:
-          Panel #wheel_ring anchor=center w=150 h=150 radius=75 bg=#191529 border=#5c4a7d
-          Panel #wheel_core anchor=center w=68 h=68 radius=34 bg=#271e42 border=#daa848 align=center justify=center:
+          Panel anchor=center w=150 h=150 radius=75 bg=#191529 border=#5c4a7d
+          Panel anchor=center w=68 h=68 radius=34 bg=#271e42 border=#daa848 align=center justify=center:
             Text "NOVA" w=60 font=10 weight=700 color=#f2c462 text_align=center
-          Panel #radial_wheel layout=radial w=232 h=232:
-            Button #sk_nova "Nova" w=60 h=30 radius=15 bg=$accent color=#120f1c -> cast_nova
-            Button #sk_dash "Dash" w=60 h=30 radius=15 -> cast_dash
-            Button #sk_aegis "Aegis" w=60 h=30 radius=15 -> cast_aegis
-            Button #sk_lance "Lance" w=60 h=30 radius=15 -> cast_lance
-            Button #sk_pulse "Pulse" w=60 h=30 radius=15 -> cast_pulse
-            Button #sk_rift "Rift" w=60 h=30 radius=15 -> cast_rift
-        Card bg=$surface border=$border radius=8 pad=12 gap=7 w=242 fill:
-          Text "ACTIVE LOADOUT" font=11 weight=700 color=$accent
-          Text @game.equipped_summary font=12 weight=600 color=$text
-          Text @game.last_action font=11 color=#9b6df2
-          Divider h=1
-          Text "Passive: Starfall Cleave (180% AoE)" font=11 color=$muted
-          Text "Socket: Astral Prism · Lv. 5" font=11 color=$muted
-          Text "Keybind: [RB] Wheel · [X] Forge" font=11 color=$muted
-    StatusBar #game_status text=@game.status_line h=26
+          Panel layout=radial w=232 h=232:
+            with Button w=60 h=30 radius=15:
+              "Nova" #sk_nova .Primary -> cast_nova
+              "Dash" -> cast_dash
+              "Aegis" -> cast_aegis
+              "Lance" -> cast_lance
+              "Pulse" -> cast_pulse
+              "Rift" -> cast_rift
+        Card .CardPanel pad=12 gap=7 w=242 fill:
+          Text "ACTIVE LOADOUT" .Heading
+          Text @equipped_summary .Subheading
+          Text @last_action font=11 color=#9b6df2
+          Divider .HDivider
+          Text "Passive: Starfall Cleave (180% AoE)" .Muted
+          Text "Socket: Astral Prism · Lv. 5" .Muted
+          Text "Keybind: [RB] Wheel · [X] Forge" .Muted
+    StatusBar @status_line

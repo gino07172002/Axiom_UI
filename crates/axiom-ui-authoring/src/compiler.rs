@@ -64,12 +64,13 @@ pub fn compile_document(
         catalog,
         ids: IndexSet::new(),
         id_index: IndexMap::new(),
+        anon_binds: IndexSet::new(),
         node_count: 0,
     };
 
     let mut stack = Vec::new();
     let env = IndexMap::new();
-    let root = ctx.expand_node(&doc.root, &env, &mut stack, false, &mut Vec::new())?;
+    let root = ctx.expand_node(&doc.root, &env, None, &mut stack, false, &mut Vec::new())?;
 
     Ok(CompiledTemplate {
         schema_version: doc.schema_version,
@@ -100,6 +101,7 @@ struct CompileCtx<'a> {
     catalog: &'a Catalog,
     ids: IndexSet<String>,
     id_index: IndexMap<String, Vec<usize>>,
+    anon_binds: IndexSet<String>,
     node_count: usize,
 }
 
@@ -108,6 +110,7 @@ impl<'a> CompileCtx<'a> {
         &mut self,
         node: &IrNode,
         env: &IndexMap<String, PropValue>,
+        parent_scope: Option<&str>,
         stack: &mut Vec<String>,
         in_loop: bool,
         path: &mut Vec<usize>,
@@ -120,10 +123,26 @@ impl<'a> CompileCtx<'a> {
             ));
         }
 
-        // Substitute parameters into a working clone
+        // Compute effective compile-time data scope (`M9`: cleared from compiled IR)
         let mut cur = node.clone();
+        let active_scope: Option<String> = match cur.scope.take() {
+            Some(s) if s == "/" => None,
+            Some(s) => {
+                if let Some(abs) = s.strip_prefix('/') {
+                    Some(abs.to_string())
+                } else if let Some(parent) = parent_scope {
+                    Some(format!("{parent}.{s}"))
+                } else {
+                    Some(s)
+                }
+            }
+            None => parent_scope.map(str::to_string),
+        };
+        let scope_ref = active_scope.as_deref();
+
+        // Substitute parameters (already scoped in caller) OR apply active compile-time scope
         if let Some(pos) = &cur.positional {
-            cur.positional = Some(subst_prop_value(pos, env, cur.span)?);
+            cur.positional = Some(subst_and_scope_prop_value(pos, env, scope_ref, cur.span)?);
         }
         if let Some(RepeatSpec::ForEach {
             var,
@@ -138,7 +157,7 @@ impl<'a> CompileCtx<'a> {
                     cur.span,
                 ));
             }
-            *source = subst_binding_path(source, env, cur.span)?;
+            *source = subst_and_scope_binding_path(source, env, scope_ref, cur.span)?;
             if let Some(k) = key_expr {
                 *k = subst_binding_path(k, env, cur.span)?;
             }
@@ -147,11 +166,14 @@ impl<'a> CompileCtx<'a> {
             subst_action(act, env, cur.span)?;
         }
         if let Some(b) = &mut cur.bind {
-            *b = subst_binding_path(b, env, cur.span)?;
+            *b = subst_and_scope_binding_path(b, env, scope_ref, cur.span)?;
         }
         let mut new_props = IndexMap::with_capacity(cur.props.len());
         for (k, v) in &cur.props {
-            new_props.insert(k.clone(), subst_prop_value(v, env, cur.span)?);
+            new_props.insert(
+                k.clone(),
+                subst_and_scope_prop_value(v, env, scope_ref, cur.span)?,
+            );
         }
         cur.props = new_props;
 
@@ -170,7 +192,7 @@ impl<'a> CompileCtx<'a> {
             ));
         }
 
-        // Author ID validation & registration
+        // Author ID validation & registration (plus deterministic binding-derived identity check, `M9`)
         if let Some(id) = &cur.id {
             if in_loop {
                 return Err(opt_span(
@@ -187,16 +209,33 @@ impl<'a> CompileCtx<'a> {
                 ));
             }
             self.id_index.insert(id.clone(), path.clone());
+        } else if !in_loop {
+            if let Some(bp) = &cur.bind {
+                if !self.anon_binds.insert(bp.clone()) {
+                    return Err(opt_span(
+                        "duplicate_anonymous_binding",
+                        format!(
+                            "multiple anonymous nodes bind '<-> {bp}'; add an explicit '#id' to preserve stable patch and hot-reload identity"
+                        ),
+                        cur.span,
+                    ));
+                }
+            }
         }
 
         // Validate all explicit node properties against Catalog and canonicalize keys
         let mut canonical_props = IndexMap::new();
-        // Apply named style defaults in declaration order (preserving local overrides & style order)
+        // Apply named style defaults in declaration order (document styles override built-in theme styles, `M9`)
         let mut inherited_states: Vec<StateRule> = Vec::new();
         let mut inherited_transitions: Vec<TransitionRule> = Vec::new();
 
         for cls in &cur.classes {
-            if let Some(style) = self.doc.styles.get(cls) {
+            if let Some(style) = self
+                .doc
+                .styles
+                .get(cls)
+                .or_else(|| self.catalog.theme_style(&self.doc.theme, cls))
+            {
                 for (sk, sv) in &style.props {
                     canonical_props.insert(sk.clone(), sv.clone());
                 }
@@ -225,8 +264,9 @@ impl<'a> CompileCtx<'a> {
                 span: sr.span,
             };
             for (k, v) in &sr.props {
-                let canon_k = validate_prop(k, v, sr.span.or(cur.span), self.catalog)?;
-                canonical_sr.props.insert(canon_k, v.clone());
+                let scoped_v = subst_and_scope_prop_value(v, env, scope_ref, sr.span.or(cur.span))?;
+                let canon_k = validate_prop(k, &scoped_v, sr.span.or(cur.span), self.catalog)?;
+                canonical_sr.props.insert(canon_k, scoped_v);
             }
             merge_state_rule(&mut inherited_states, &canonical_sr);
         }
@@ -296,7 +336,7 @@ impl<'a> CompileCtx<'a> {
         let mut compiled_children = Vec::with_capacity(raw_children.len());
         for (idx, child) in raw_children.iter().enumerate() {
             path.push(idx);
-            let expanded = self.expand_node(child, env, stack, child_in_loop, path)?;
+            let expanded = self.expand_node(child, env, scope_ref, stack, child_in_loop, path)?;
             path.pop();
             compiled_children.push(expanded);
         }
@@ -416,7 +456,7 @@ impl<'a> CompileCtx<'a> {
         }
 
         stack.push(comp.name.clone());
-        let expanded = self.expand_node(&root, &next_env, stack, in_loop, path);
+        let expanded = self.expand_node(&root, &next_env, None, stack, in_loop, path);
         stack.pop();
         expanded
     }
@@ -557,9 +597,20 @@ fn validate_prop(
     Ok(spec.id.clone())
 }
 
-fn subst_prop_value(
+fn resolve_scoped_path(path: &str, scope: Option<&str>) -> String {
+    if let Some(abs) = path.strip_prefix('/') {
+        abs.to_string()
+    } else if let Some(sc) = scope {
+        format!("{sc}.{path}")
+    } else {
+        path.to_string()
+    }
+}
+
+fn subst_and_scope_prop_value(
     val: &PropValue,
     env: &IndexMap<String, PropValue>,
+    scope: Option<&str>,
     span: Option<SourceSpan>,
 ) -> Result<PropValue, UiError> {
     match val {
@@ -590,15 +641,20 @@ fn subst_prop_value(
                     }
                 }
             }
-            Ok(val.clone())
+            Ok(PropValue::Binding(resolve_scoped_path(path, scope)))
+        }
+        PropValue::WritableBinding(path) => {
+            let resolved = subst_and_scope_binding_path(path, env, scope, span)?;
+            Ok(PropValue::WritableBinding(resolved))
         }
         _ => Ok(val.clone()),
     }
 }
 
-fn subst_binding_path(
+fn subst_and_scope_binding_path(
     path: &str,
     env: &IndexMap<String, PropValue>,
+    scope: Option<&str>,
     span: Option<SourceSpan>,
 ) -> Result<String, UiError> {
     let mut segs = path.split('.');
@@ -620,8 +676,16 @@ fn subst_binding_path(
             )),
         }
     } else {
-        Ok(path.to_string())
+        Ok(resolve_scoped_path(path, scope))
     }
+}
+
+fn subst_binding_path(
+    path: &str,
+    env: &IndexMap<String, PropValue>,
+    span: Option<SourceSpan>,
+) -> Result<String, UiError> {
+    subst_and_scope_binding_path(path, env, None, span)
 }
 
 fn subst_action(

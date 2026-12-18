@@ -863,6 +863,118 @@ fn parse_ir_node(item: &IndentedNode, catalog: &Catalog) -> Result<IrNode, UiErr
                 ));
             }
             node.classes.push(cls.to_string());
+        } else if let Some(scope_val) = tok.strip_prefix("scope=") {
+            if scope_val != "/" && !valid_binding_path(scope_val) {
+                return Err(UiError::with_span(
+                    "invalid_scope",
+                    format!("invalid data scope '{scope_val}'"),
+                    item.span,
+                ));
+            }
+            if node.scope.is_some() {
+                return Err(UiError::with_span(
+                    "duplicate_property",
+                    format!("duplicate 'scope' on '{}'", node.kind),
+                    item.span,
+                ));
+            }
+            node.scope = Some(scope_val.to_string());
+        } else if let Some(off_val) = tok.strip_prefix("offset=") {
+            let Some((xs, ys)) = off_val.split_once(',') else {
+                return Err(UiError::with_span(
+                    "invalid_value",
+                    format!("offset shorthand expects 'offset=x,y', got '{tok}'"),
+                    item.span,
+                ));
+            };
+            let ox: f64 = xs.trim().parse().map_err(|_| {
+                UiError::with_span(
+                    "invalid_value",
+                    format!("invalid offset x '{xs}'"),
+                    item.span,
+                )
+            })?;
+            let oy: f64 = ys.trim().parse().map_err(|_| {
+                UiError::with_span(
+                    "invalid_value",
+                    format!("invalid offset y '{ys}'"),
+                    item.span,
+                )
+            })?;
+            if !ox.is_finite() || !oy.is_finite() {
+                return Err(UiError::with_span(
+                    "invalid_value",
+                    "offset values must be finite",
+                    item.span,
+                ));
+            }
+            if node
+                .props
+                .insert(
+                    "x".into(),
+                    PropValue::Literal(TypedValue::Length(axiom_ui_core::Length::Px(ox as f32))),
+                )
+                .is_some()
+                || node
+                    .props
+                    .insert(
+                        "y".into(),
+                        PropValue::Literal(TypedValue::Length(axiom_ui_core::Length::Px(
+                            oy as f32,
+                        ))),
+                    )
+                    .is_some()
+            {
+                return Err(UiError::with_span(
+                    "duplicate_property",
+                    format!("duplicate offset property on '{}'", node.kind),
+                    item.span,
+                ));
+            }
+        } else if let Some(rng_val) = tok.strip_prefix("range=") {
+            let Some((lo_s, hi_s)) = rng_val.split_once("..") else {
+                return Err(UiError::with_span(
+                    "invalid_value",
+                    format!("range shorthand expects 'range=min..max', got '{tok}'"),
+                    item.span,
+                ));
+            };
+            let lo: f64 = lo_s.trim().parse().map_err(|_| {
+                UiError::with_span(
+                    "invalid_value",
+                    format!("invalid range min '{lo_s}'"),
+                    item.span,
+                )
+            })?;
+            let hi: f64 = hi_s.trim().parse().map_err(|_| {
+                UiError::with_span(
+                    "invalid_value",
+                    format!("invalid range max '{hi_s}'"),
+                    item.span,
+                )
+            })?;
+            if !lo.is_finite() || !hi.is_finite() || lo >= hi {
+                return Err(UiError::with_span(
+                    "invalid_value",
+                    format!("range requires finite min < max (got {lo}..{hi})"),
+                    item.span,
+                ));
+            }
+            if node
+                .props
+                .insert("min".into(), PropValue::Literal(TypedValue::Float(lo)))
+                .is_some()
+                || node
+                    .props
+                    .insert("max".into(), PropValue::Literal(TypedValue::Float(hi)))
+                    .is_some()
+            {
+                return Err(UiError::with_span(
+                    "duplicate_property",
+                    format!("duplicate min/max range property on '{}'", node.kind),
+                    item.span,
+                ));
+            }
         } else if tok.contains('=') && !tok.starts_with('"') {
             // Component calls may accept arbitrary parameter names; defer strict catalog check to compiler
             let (prop_k, prop_v) = parse_kv_prop(tok, item.span, catalog, false)?;
@@ -1190,7 +1302,7 @@ pub fn parse_kv_prop(
         }
         PropValue::Binding(b.to_string())
     } else if let Some(tok_name) = raw_val.strip_prefix('$') {
-        if !valid_binding_path(tok_name) {
+        if tok_name.starts_with('/') || !valid_binding_path(tok_name) {
             return Err(UiError::with_span(
                 "invalid_token",
                 format!("invalid theme token '{raw_val}'"),
@@ -1251,7 +1363,7 @@ pub fn parse_generic_prop_value(raw: &str, span: SourceSpan) -> Result<PropValue
         }
         Ok(PropValue::Binding(b.to_string()))
     } else if let Some(tok_name) = raw.strip_prefix('$') {
-        if !valid_binding_path(tok_name) {
+        if tok_name.starts_with('/') || !valid_binding_path(tok_name) {
             return Err(UiError::with_span(
                 "invalid_token",
                 format!("invalid theme token '{raw}'"),
@@ -1278,8 +1390,9 @@ pub fn valid_id(id: &str) -> bool {
 }
 
 pub fn valid_binding_path(path: &str) -> bool {
-    !path.is_empty()
-        && path.split('.').all(|seg| {
+    let trimmed = path.strip_prefix('/').unwrap_or(path);
+    !trimmed.is_empty()
+        && trimmed.split('.').all(|seg| {
             !seg.is_empty() && seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         })
 }

@@ -14,13 +14,13 @@ This report documents the independent verification of **Axiom UI Framework** (`M
 
 ## 2. Measured Application Sizes & Interactive Coverage
 
-| # | Standalone App | AUL Lines (o200k BPE) | Custom `WidgetPaintProvider` | Verified Interactive Flows (M8.4 + M8.5 Hardening) | Hardware `wgpu 24` Render |
+| # | Standalone App | M9 AUL Lines (`o200k` BPE) | Custom `WidgetPaintProvider` | Verified Interactive Flows (M8.4 + M8.5 + M9 Semantic Compression) | Hardware `wgpu 24` Render |
 |---|---|---:|---:|---|---|
-| 1 | `file-explorer` | **34** (`597` tokens) | `0` | Real `std::fs::read_dir`/`create_dir`/`rename` disk mount, `TreeView`, 2k+ virtual `TableView` w/ proportional widths & badges, CJK Rename `Dialog`, `ContextMenu` -> clean copyable path | ![File Explorer](evidence/m8_samples/01_file_explorer.png) |
-| 2 | `text-editor` | **33** (`556` tokens) | `0` | Real `std::fs::write`/`read_to_string` persistence + startup reload, per-canonical-path `doc_id` Undo/Redo isolation (tab switch + same-tab open), `OPEN ERR` / `SAVE ERR` integrity, Word Wrap, Syntax, Find highlights, CJK + Emoji 🚀 | ![Text Editor](evidence/m8_samples/02_text_editor.png) |
-| 3 | `hmi-monitor` | **58** (`1,124` tokens) | `0` | Throttled `on_tick_hz(60.0)` cadence + 0-relayout steady-state ticks, enforced `Interlock`, cross-widget `Reset -> E-STOP` non-trigger check, honest `-0.4s` Charts w/ WARN/LIMIT lines, read-only 6-axis `PropertyGrid` | ![HMI Monitor](evidence/m8_samples/03_hmi_monitor.png) |
-| 4 | `node-editor` | **31** (`494` tokens) | `1` (`NodeCanvas`) | Auto `Fit Graph` framing (all 5 nodes centered), direct pointer port-to-port wire dragging, typed ports (`RGBA`/`Mask`/`HDR`), wheel zoom, read-only `PropertyGrid` + `NODE PARAMETERS` sync | ![Node Editor](evidence/m8_samples/04_node_editor.png) |
-| 5 | `game-character-menu` | **61** (`1,360` tokens) | `0` | 512px 3D Celestial Grimoire & Astrolabe turntable, `naga`-validated `astral_aura` WGSL, circular mask crest, slanted `hit_polygon`, synced 6-node `layout=radial` rune wheel (`Nix`/`NIX`), `Tab` traversal | ![Game Character Menu](evidence/m8_samples/05_game_character_menu.png) |
+| 1 | `file-explorer` | **34** (`504` tokens) | `0` | Real `std::fs::read_dir`/`create_dir`/`rename` disk mount, `TreeView`, 2k+ virtual `TableView` w/ proportional widths & badges, CJK Rename `Dialog`, `ContextMenu` -> clean copyable path | ![File Explorer](evidence/m8_samples/01_file_explorer.png) |
+| 2 | `text-editor` | **33** (`424` tokens) | `0` | Real `std::fs::write`/`read_to_string` persistence + startup reload, per-canonical-path `doc_id` Undo/Redo isolation (tab switch + same-tab open), `OPEN ERR` / `SAVE ERR` integrity, Word Wrap, Syntax, Find highlights, CJK + Emoji 🚀 | ![Text Editor](evidence/m8_samples/02_text_editor.png) |
+| 3 | `hmi-monitor` | **58** (`884` tokens) | `0` | Throttled `on_tick_hz(60.0)` cadence + 0-relayout steady-state ticks, enforced `Interlock`, cross-widget `Reset -> E-STOP` non-trigger check, honest `-0.4s` Charts w/ WARN/LIMIT lines, read-only 6-axis `PropertyGrid` | ![HMI Monitor](evidence/m8_samples/03_hmi_monitor.png) |
+| 4 | `node-editor` | **31** (`383` tokens) | `1` (`NodeCanvas`) | Auto `Fit Graph` framing (all 5 nodes centered), direct pointer port-to-port wire dragging, typed ports (`RGBA`/`Mask`/`HDR`), wheel zoom, read-only `PropertyGrid` + `NODE PARAMETERS` sync | ![Node Editor](evidence/m8_samples/04_node_editor.png) |
+| 5 | `game-character-menu` | **62** (`1,118` tokens) | `0` | 512px 3D Celestial Grimoire & Astrolabe turntable, `naga`-validated `astral_aura` WGSL, circular mask crest, slanted `hit_polygon`, synced 6-node `layout=radial` rune wheel (`Nix`/`NIX`), `Tab` traversal | ![Game Character Menu](evidence/m8_samples/05_game_character_menu.png) |
 
 ## 3. Real Standard-Widget Bugs Caught & Fixed by External Testing
 

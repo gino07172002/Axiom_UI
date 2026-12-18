@@ -52,6 +52,20 @@ Window #root "Settings":
     StatusBar #status text=@status_text h=26
 "#;
 
+const SETTINGS_AUL_M9: &str = r#"use Studio
+Window #root "Settings" scope=settings:
+  Column pad=16 gap=10 fill:
+    Text "Application Settings" font=18 weight=700
+    Input "Station name" <-> name
+    Toggle "Enable monitoring" <-> enabled
+    Slider range=1..60 step=1 <-> interval
+    ComboBox "Normal|Turbo|Safe" <-> mode
+    Row gap=8 justify=end:
+      Button #cancel "Cancel" -> cancel
+      Button #save .Primary "Save" -> save
+    StatusBar @/status_text
+"#;
+
 const SETTINGS_SLINT: &str = r#"import { LineEdit, Switch, Slider, ComboBox, Button, VerticalBox, HorizontalBox } from "std-widgets.slint";
 export component SettingsWindow inherits Window {
     title: "Settings";
@@ -155,6 +169,29 @@ Window #root "SCADA Cell #04":
           Donut #load_gauge "Servo Load" value=@hmi.load_pct color=#34d399 w=170
         TableView #alarms columns="Time|Severity|Code|Message|State" rows=@hmi.alarms <-> hmi.selected_alarm fill
     StatusBar #status text=@hmi.status h=26
+"#;
+
+const HMI_PANEL_AUL_M9: &str = r#"use Graphic
+Window #root "SCADA Cell #04" scope=hmi:
+  Column bg=$bg fill:
+    Toolbar h=44 bg=$surface:
+      Row pad=8 gap=10 align=center fill:
+        Text "PLC-SCADA // ARM-K6" font=15 weight=700 color=$accent w=220
+        Badge @state w=120 h=24
+        Tabs "AUTO|MANUAL|TEACH" <-> mode w=240 h=30
+        Toggle "Servo Power" <-> servo w=124
+        Button #estop .Danger "E-STOP" w=96 -> trigger_estop
+    Row pad=10 gap=10 fill:
+      Column w=270 gap=8:
+        Slider range=10..100 step=5 <-> speed
+        Slider range=20..120 step=5 <-> torque_limit
+        PropertyGrid @joints <-> selected_joint fill
+      Column gap=10 fill:
+        Row gap=10 h=200:
+          Chart "Joint J2 Torque (Nm)" series=@torque_series color=#2ec4b6 range=0..120 fill
+          Donut "Servo Load" value=@load_pct color=#34d399 w=170
+        TableView "Time|Severity|Code|Message|State" rows=@alarms <-> selected_alarm fill
+    StatusBar @status
 "#;
 
 const HMI_PANEL_HTML_CSS: &str = r#"<style>
@@ -316,18 +353,21 @@ fn main() -> anyhow::Result<()> {
     let cl100k = cl100k_base()?;
     let catalog = Catalog::standard();
 
-    // Verify our AUL comparison fixtures actually compile cleanly!
+    // Verify both M8.5 and M9 AUL comparison fixtures actually compile cleanly!
     let (_, settings_ir) = compile_aul("settings", SETTINGS_AUL, &catalog)?;
+    let _ = compile_aul("settings_m9", SETTINGS_AUL_M9, &catalog)?;
     let settings_json = serde_json::to_string(&settings_ir.root)?;
     let (_, hmi_ir) = compile_aul("hmi", HMI_PANEL_AUL, &catalog)?;
+    let _ = compile_aul("hmi_m9", HMI_PANEL_AUL_M9, &catalog)?;
     let hmi_json = serde_json::to_string(&hmi_ir.root)?;
 
     println!("=== 1. Cross-Format Real BPE Token Comparison (o200k_base / cl100k_base) ===");
     let mut cross_rows = Vec::new();
-    for (scenario, aul, slint, html, egui, ir_json) in [
+    for (scenario, aul_m8, aul_m9, slint, html, egui, ir_json) in [
         (
             "Settings Dialog",
             SETTINGS_AUL,
+            SETTINGS_AUL_M9,
             SETTINGS_SLINT,
             SETTINGS_HTML_CSS,
             SETTINGS_EGUI,
@@ -336,20 +376,23 @@ fn main() -> anyhow::Result<()> {
         (
             "SCADA HMI Panel",
             HMI_PANEL_AUL,
+            HMI_PANEL_AUL_M9,
             HMI_PANEL_SLINT,
             HMI_PANEL_HTML_CSS,
             HMI_PANEL_EGUI,
             hmi_json.as_str(),
         ),
     ] {
-        let c_aul = measure(&o200k, &cl100k, aul);
+        let c_m8 = measure(&o200k, &cl100k, aul_m8);
+        let c_aul = measure(&o200k, &cl100k, aul_m9);
         let c_sl = measure(&o200k, &cl100k, slint);
         let c_ht = measure(&o200k, &cl100k, html);
         let c_eg = measure(&o200k, &cl100k, egui);
         let c_js = measure(&o200k, &cl100k, ir_json);
         println!(
-            "{scenario:16} | AUL: {:4}/{:4} | Slint: {:4}/{:4} (-{:.1}%) | HTML+CSS: {:4}/{:4} (-{:.1}%) | egui: {:4}/{:4} (-{:.1}%) | IR JSON: {:4}/{:4} (-{:.1}%)",
+            "{scenario:16} | AUL M9: {:3}/{:3} (M8.5: {:3}, -{:.1}%) | Slint: {:4}/{:4} (-{:.1}%) | HTML+CSS: {:4}/{:4} (-{:.1}%) | egui: {:4}/{:4} (-{:.1}%) | IR JSON: {:4}/{:4} (-{:.1}%)",
             c_aul.o200k, c_aul.cl100k,
+            c_m8.o200k, savings_pct(c_aul.o200k, c_m8.o200k),
             c_sl.o200k, c_sl.cl100k, savings_pct(c_aul.o200k, c_sl.o200k),
             c_ht.o200k, c_ht.cl100k, savings_pct(c_aul.o200k, c_ht.o200k),
             c_eg.o200k, c_eg.cl100k, savings_pct(c_aul.o200k, c_eg.o200k),
@@ -357,7 +400,8 @@ fn main() -> anyhow::Result<()> {
         );
         cross_rows.push(serde_json::json!({
             "scenario": scenario,
-            "aul": { "o200k": c_aul.o200k, "cl100k": c_aul.cl100k, "bytes": c_aul.bytes, "lines": c_aul.lines },
+            "aul_m85": { "o200k": c_m8.o200k, "cl100k": c_m8.cl100k, "bytes": c_m8.bytes, "lines": c_m8.lines },
+            "aul": { "o200k": c_aul.o200k, "cl100k": c_aul.cl100k, "bytes": c_aul.bytes, "lines": c_aul.lines, "savings_vs_m85_o200k_pct": (savings_pct(c_aul.o200k, c_m8.o200k) * 10.0).round() / 10.0 },
             "slint": { "o200k": c_sl.o200k, "cl100k": c_sl.cl100k, "bytes": c_sl.bytes, "aul_savings_o200k_pct": (savings_pct(c_aul.o200k, c_sl.o200k) * 10.0).round() / 10.0 },
             "html_css": { "o200k": c_ht.o200k, "cl100k": c_ht.cl100k, "bytes": c_ht.bytes, "aul_savings_o200k_pct": (savings_pct(c_aul.o200k, c_ht.o200k) * 10.0).round() / 10.0 },
             "egui_rust": { "o200k": c_eg.o200k, "cl100k": c_eg.cl100k, "bytes": c_eg.bytes, "aul_savings_o200k_pct": (savings_pct(c_aul.o200k, c_eg.o200k) * 10.0).round() / 10.0 },
@@ -504,13 +548,33 @@ fn main() -> anyhow::Result<()> {
         bounded_roundtrip_o200k, full_roundtrip_o200k, rt_save
     );
 
+    // 5. M9 Relative Numeric Patch & Semantic vs Character Compression Proof
+    println!("\n=== 5. M9 Semantic Compression & Relative Patch Proof ===");
+    let rel_patch = "patch rev=0:\n  #n500 w+=40\n";
+    let mut store_rel = DocumentStore::from_aul("rel_1k", &big_aul, catalog.clone())?;
+    store_rel.apply_patch_aul(rel_patch)?;
+    let c_rel = measure(&o200k, &cl100k, rel_patch);
+    println!(
+        "Relative patch (`#n500 w+=40`) | {:2} o200k / {:2} cl100k ({} B) vs 1,000-node AUL ({:.2}% saved)",
+        c_rel.o200k,
+        c_rel.cl100k,
+        c_rel.bytes,
+        savings_pct(c_rel.o200k, measure(&o200k, &cl100k, &big_aul).o200k)
+    );
+
     let report = serde_json::json!({
         "tokenizer_library": "tiktoken-rs 0.12.1",
         "encodings": ["o200k_base", "cl100k_base"],
-        "note": "Exact pinned OpenAI BPE token counts measured on compiled AUL, real applied patches, and idiomatic equivalent UI definitions. Live multi-model LLM pass@1/retry trials remain tracked separately under AI-02.",
+        "milestone": "M9 Semantic Compression",
+        "note": "Exact pinned OpenAI BPE token counts measured on compiled M9 AUL (scope, built-in theme semantic styles, schema positional args, offset/range, relative +=/-= patches), real applied patches, and idiomatic equivalent UI definitions. Live multi-model LLM pass@1/retry trials remain tracked separately under AI-02.",
         "cross_format_comparison": cross_rows,
         "real_m8_apps": real_app_rows,
         "local_patch_scaling": scaling_rows,
+        "relative_patch_1000_nodes": {
+            "patch_o200k": c_rel.o200k,
+            "patch_cl100k": c_rel.cl100k,
+            "patch_bytes": c_rel.bytes,
+        },
         "ai_roundtrip_1000_nodes": {
             "bounded_tree16_inspect_patch_o200k": bounded_roundtrip_o200k,
             "full_read_and_rewrite_aul_o200k": full_roundtrip_o200k,

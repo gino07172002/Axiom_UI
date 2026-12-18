@@ -805,6 +805,19 @@ fn collect_contract_diagnostics_rec(
             });
         }
     }
+    if let Some(PropValue::Binding(path)) = &node.positional {
+        if !path.starts_with("system.") && !state.contains_key(path) {
+            out.push(ContractDiagnostic {
+                severity: "warning",
+                code: "undeclared_binding",
+                message: format!(
+                    "node '{}' positional argument reads '@{path}' which has no initial `.state(...)` value",
+                    node.id.as_deref().unwrap_or(&node.kind),
+                ),
+                span: node.span,
+            });
+        }
+    }
     for (prop_k, prop_v) in &node.props {
         if let PropValue::Binding(path) = prop_v {
             if !path.starts_with("system.") && !state.contains_key(path) {

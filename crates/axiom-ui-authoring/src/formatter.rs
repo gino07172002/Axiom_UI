@@ -151,6 +151,9 @@ fn format_node(node: &IrNode, depth: usize, out: &mut String) {
     for (k, v) in &node.props {
         parts.push(format!("{k}={}", format_prop_value(v)));
     }
+    if let Some(scope) = &node.scope {
+        parts.push(format!("scope={scope}"));
+    }
     if let Some(skin) = &node.skin {
         if !node.props.contains_key("skin") {
             let quoted = serde_json::to_string(skin).unwrap_or_else(|_| format!("\"{skin}\""));

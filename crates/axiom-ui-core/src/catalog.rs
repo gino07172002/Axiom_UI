@@ -3,6 +3,7 @@
 //! New widgets, properties, layouts, and materials are registered purely via data/traits —
 //! never by adding parser keywords or renderer switches keyed on widget names.
 
+use crate::ir::{PropValue, StyleDef};
 use crate::types::{
     Color, DirtyFlags, GradientStop, Length, LinearGradient, TypedValue, ValueType,
 };
@@ -126,6 +127,7 @@ pub struct Catalog {
     materials: IndexSet<String>,
     allowed_flags: IndexSet<String>,
     theme_tokens: IndexSet<String>,
+    theme_styles: IndexMap<String, IndexMap<String, StyleDef>>,
 }
 
 impl Default for Catalog {
@@ -145,6 +147,7 @@ impl Catalog {
             materials: IndexSet::new(),
             allowed_flags: IndexSet::new(),
             theme_tokens: IndexSet::new(),
+            theme_styles: IndexMap::new(),
         }
     }
 
@@ -1302,7 +1305,14 @@ impl Catalog {
                 true,
                 Some("flex_row"),
             ),
-            ("Input", Some("text"), Some("text_input"), false, true, None),
+            (
+                "Input",
+                Some("placeholder"),
+                Some("text_input"),
+                false,
+                true,
+                None,
+            ),
             (
                 "NumberInput",
                 Some("value"),
@@ -1315,7 +1325,7 @@ impl Catalog {
             ("Toggle", Some("text"), Some("check_box"), false, true, None),
             (
                 "ComboBox",
-                Some("value"),
+                Some("options"),
                 Some("combo_box"),
                 true,
                 true,
@@ -1336,7 +1346,7 @@ impl Catalog {
             ("Canvas", None, Some("canvas"), true, false, Some("domain")),
             (
                 "Table",
-                Some("value"),
+                Some("columns"),
                 Some("table"),
                 true,
                 false,
@@ -1352,7 +1362,7 @@ impl Catalog {
             ),
             (
                 "TreeView",
-                Some("value"),
+                Some("rows"),
                 Some("tree"),
                 true,
                 false,
@@ -1360,7 +1370,7 @@ impl Catalog {
             ),
             (
                 "PropertyGrid",
-                Some("value"),
+                Some("rows"),
                 Some("grid"),
                 true,
                 false,
@@ -1368,7 +1378,7 @@ impl Catalog {
             ),
             (
                 "MenuBar",
-                Some("value"),
+                Some("options"),
                 Some("menu_bar"),
                 true,
                 false,
@@ -1392,7 +1402,7 @@ impl Catalog {
             ),
             (
                 "StatusBar",
-                None,
+                Some("text"),
                 Some("status"),
                 true,
                 false,
@@ -1462,7 +1472,7 @@ impl Catalog {
                 true,
                 None,
             ),
-            ("ListBox", Some("value"), Some("list"), true, true, None),
+            ("ListBox", Some("options"), Some("list"), true, true, None),
             (
                 "ScrollView",
                 None,
@@ -1473,7 +1483,7 @@ impl Catalog {
             ),
             (
                 "TableView",
-                Some("value"),
+                Some("columns"),
                 Some("table"),
                 true,
                 false,
@@ -1481,7 +1491,7 @@ impl Catalog {
             ),
             (
                 "TreeTable",
-                Some("value"),
+                Some("columns"),
                 Some("tree_grid"),
                 true,
                 false,
@@ -1489,7 +1499,7 @@ impl Catalog {
             ),
             (
                 "ContextMenu",
-                Some("text"),
+                Some("options"),
                 Some("menu"),
                 true,
                 true,
@@ -1497,7 +1507,7 @@ impl Catalog {
             ),
             (
                 "TabGroup",
-                Some("active_tab"),
+                Some("tabs"),
                 Some("tab_list"),
                 true,
                 true,
@@ -1505,7 +1515,7 @@ impl Catalog {
             ),
             (
                 "Tabs",
-                Some("active_tab"),
+                Some("tabs"),
                 Some("tab_list"),
                 true,
                 true,
@@ -1574,7 +1584,155 @@ impl Catalog {
             });
         }
 
+        // Built-in reusable semantic styles per theme (M9 Semantic Compression;
+        // document-defined `style Name:` rules always override built-in theme styles).
+        c.register_default_theme_styles();
+
         c
+    }
+
+    fn register_default_theme_styles(&mut self) {
+        let mk = |name: &str, pairs: Vec<(&str, PropValue)>| -> StyleDef {
+            let mut props = IndexMap::new();
+            for (k, v) in pairs {
+                props.insert(k.to_string(), v);
+            }
+            StyleDef {
+                name: name.to_string(),
+                props,
+                states: Vec::new(),
+                transitions: Vec::new(),
+                span: None,
+            }
+        };
+        let px = |v: f32| PropValue::Literal(TypedValue::Length(Length::Px(v)));
+        let i_v = |v: i64| PropValue::Literal(TypedValue::Int(v));
+        let col = |r: u8, g: u8, b: u8| PropValue::Literal(TypedValue::Color(Color::rgb(r, g, b)));
+        let tok = |t: &str| PropValue::ThemeToken(t.to_string());
+        let en = |s: &str| PropValue::Literal(TypedValue::Enum(s.to_string()));
+        let bl = |b: bool| PropValue::Literal(TypedValue::Bool(b));
+
+        for theme in ["Classic", "Studio", "Modern", "Arcane", "Graphic"] {
+            let primary_fg = match theme {
+                "Graphic" => col(11, 16, 22),
+                "Arcane" => col(18, 15, 28),
+                _ => col(255, 255, 255),
+            };
+            let card_radius = match theme {
+                "Graphic" | "Arcane" => 8.0,
+                _ => 6.0,
+            };
+            let styles = vec![
+                mk(
+                    "Primary",
+                    vec![("background", tok("accent")), ("color", primary_fg)],
+                ),
+                mk(
+                    "Danger",
+                    vec![
+                        ("background", col(217, 56, 67)),
+                        ("color", col(255, 255, 255)),
+                    ],
+                ),
+                mk(
+                    "Secondary",
+                    vec![
+                        ("background", tok("surface")),
+                        ("border", tok("border")),
+                        ("color", tok("text")),
+                    ],
+                ),
+                mk(
+                    "Subtle",
+                    vec![("background", tok("surface")), ("color", tok("muted"))],
+                ),
+                mk(
+                    "SidePanel",
+                    vec![
+                        ("background", tok("bg")),
+                        ("border", tok("border")),
+                        ("padding", px(8.0)),
+                        ("gap", px(6.0)),
+                    ],
+                ),
+                mk(
+                    "BottomPanel",
+                    vec![
+                        ("background", tok("bg")),
+                        ("border", tok("border")),
+                        ("padding", px(6.0)),
+                        ("gap", px(4.0)),
+                    ],
+                ),
+                mk(
+                    "CardPanel",
+                    vec![
+                        ("background", tok("surface")),
+                        ("border", tok("border")),
+                        ("radius", px(card_radius)),
+                        ("padding", px(10.0)),
+                        ("gap", px(8.0)),
+                    ],
+                ),
+                mk(
+                    "CardCompact",
+                    vec![
+                        ("background", tok("surface")),
+                        ("border", tok("border")),
+                        ("radius", px(card_radius)),
+                        ("padding", px(10.0)),
+                        ("gap", px(4.0)),
+                    ],
+                ),
+                mk(
+                    "Heading",
+                    vec![
+                        ("font", px(11.0)),
+                        ("weight", i_v(700)),
+                        ("color", tok("accent")),
+                    ],
+                ),
+                mk(
+                    "Subheading",
+                    vec![
+                        ("font", px(12.0)),
+                        ("weight", i_v(600)),
+                        ("color", tok("text")),
+                    ],
+                ),
+                mk("Muted", vec![("font", px(11.0)), ("color", tok("muted"))]),
+                mk(
+                    "Viewport",
+                    vec![("viewport_hole", bl(true)), ("border", tok("border"))],
+                ),
+                mk(
+                    "ToolRow",
+                    vec![
+                        ("padding", px(6.0)),
+                        ("gap", px(8.0)),
+                        ("align", en("center")),
+                    ],
+                ),
+                mk("VDivider", vec![("width", px(1.0)), ("height", px(22.0))]),
+                mk("HDivider", vec![("height", px(1.0))]),
+            ];
+            for st in styles {
+                self.register_theme_style(theme, st);
+            }
+        }
+    }
+
+    pub fn register_theme_style(&mut self, theme: impl Into<String>, style: StyleDef) {
+        self.theme_styles
+            .entry(theme.into())
+            .or_default()
+            .insert(style.name.clone(), style);
+    }
+
+    pub fn theme_style(&self, theme: &str, name: &str) -> Option<&StyleDef> {
+        self.theme_styles
+            .get(theme)
+            .and_then(|styles| styles.get(name))
     }
 
     pub fn reg_prop(&mut self, spec: PropertySpec) {

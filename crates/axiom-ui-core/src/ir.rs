@@ -332,6 +332,10 @@ pub struct IrNode {
     pub handlers: IndexMap<String, Vec<BehaviorCmd>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skin: Option<String>,
+    /// Optional compile-time data binding scope prefix (e.g. `scope=editor`, `M9`).
+    /// Resolved and cleared during compilation into canonical absolute binding paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<IrNode>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -356,6 +360,7 @@ impl IrNode {
             behaviors: Vec::new(),
             handlers: IndexMap::new(),
             skin: None,
+            scope: None,
             children: Vec::new(),
             span: None,
         }

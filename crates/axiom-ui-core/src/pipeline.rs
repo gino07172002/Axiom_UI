@@ -2625,7 +2625,9 @@ fn canonical_cursor_name(s: &str) -> &'static str {
 
 fn instance_id_for(doc_id: &str, node: &IrNode, path: &[usize]) -> InstanceId {
     let author_id = node.id.clone().unwrap_or_else(|| {
-        if path.is_empty() {
+        if let Some(bind_path) = &node.bind {
+            format!("bind:{bind_path}")
+        } else if path.is_empty() {
             "root".to_string()
         } else {
             format!(

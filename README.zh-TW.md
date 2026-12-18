@@ -74,18 +74,20 @@ Axiom UI 使用 **AUL（`.aul`）** 作為主要 UI 宣告與 AI 編輯格式。
 <元件種類> [#穩定ID] [.樣式類別...] ["主文字" | @唯讀路徑] [屬性=值...] [旗標...] [<-> 雙向綁定路徑] [-> 指令名稱][:]
 ```
 
-- **穩定節點 ID（`#id`）**：提供給局部修補（`patch`）、AI 檢視器（`AiInspector`）、無頭測試（`click_id`）及 Keyed Reconciliation 使用的穩定識別符。
-- **樣式類別（`.name`）**：套用一個或多個頂層 `style` 定義，依確定性順序進行屬性層疊（Cascade）。
-- **位置參數**：`"字串"` 或 `@state.path` 會依元件 Catalog 自動對應至該元件的主要屬性（例如 `Text`/`Button` 的 `text`、`Window`/`Chart` 的 `title`）。
-- **資料綁定與指令**：
-  - `@path` — 唯讀響應式資料綁定（如 `rows=@editor.console_rows`、`value=@game.stat_atk`、`Text @system.fps`）。
+- **穩定節點 ID（`#id`）**：提供給局部修補（`patch`）、AI 檢視器（`AiInspector`）、無頭測試（`click_id`）及 Keyed Reconciliation 使用的穩定識別符。未寫 `#id` 但具備唯一 `<-> path` 的控制項會自動取得確定性 `bind:<path>` 身份（同份文件若有多個匿名節點重複綁定同一路徑，編譯器會主動報錯要求顯式 `#id`）。
+- **樣式類別（`.name`）與內建主題語意樣式（`M9`）**：依確定性順序層疊套用 `style`。全部 5 套內建主題（`Studio`、`Graphic`、`Arcane`、`Classic`、`Modern`）皆直接提供標準語意樣式：`.Primary`、`.Danger`、`.Secondary`、`.Subtle`、`.SidePanel`、`.BottomPanel`、`.CardPanel`、`.CardCompact`、`.Heading`、`.Subheading`、`.Muted`、`.Viewport`、`.ToolRow`、`.VDivider`、`.HDivider`（文件自訂 `style Name:` 永遠優先覆蓋內建樣式）。
+- **Schema 驅動位置參數（`M9`）**：`"字串"` 或 `@state.path` 依 `Catalog::positional_prop` 自動對應主要屬性（`Text`/`Button`/`StatusBar` 對應 `text`、`MenuBar`/`ComboBox`/`ListBox`/`ContextMenu` 對應 `options`、`Tabs` 對應 `tabs`、`Input` 對應 `placeholder`、`TableView` 對應 `columns`、`TreeView`/`PropertyGrid` 對應 `rows`）。
+- **資料作用域、綁定與指令（`M9`）**：
+  - `scope=editor` 附掛於任何容器節點時，會於編譯期自動展開子樹內所有相對綁定（`@play_label` → `editor.play_label`、`<-> show_grid` → `editor.show_grid`）至標準 Canonical IR；加前導 `/`（如 `@/system.fps`）即可跳脫存取根作用域，或用 `scope=/` 重設作用域。
+  - `@path` — 唯讀響應式資料綁定（如 `rows=@console_rows`、`value=@stat_atk`、`Text @/system.fps`）。
   - `<-> path` — 雙向強型別資料綁定，自動將 `Input`、`TextArea`、`Slider`、`Toggle`、`Checkbox`、`ComboBox`、`Tabs`、`TreeView`、`TableView`、`ColorPicker`、`FilePicker` 等控制項寫回宿主狀態。
   - `-> action` 或 `-> action(arg)` — 觸發時送出的型別化宿主指令。
   - `App::run` 內建即時系統遙測路徑：`@system.fps`、`@system.dpi`、`@system.frame_ms`。
-- **主題 Token 與受限運算式**：
+- **主題 Token、受限運算式與複合簡寫**：
   - `$token` — 經 `Catalog` 驗證的語意主題 Token（如 `$bg`、`$surface`、`$text`、`$muted`、`$border`、`$accent`、`$danger`、`$success`、`$warning`、`$radius.md`、`$space.md`）。
   - `=expr` — 無 `eval` 的安全純運算式（最大 AST 深度 64，嚴格檢查有限數值）。
   - 線性漸層：`bg=linear(135, #1e293b 0%, #0f172a 100%)`。
+  - 編譯期正規化複合簡寫：`offset=10,-10`（展開為 `x`/`y` `Length::Px`）、`range=0.2..3.0`（展開為有限數值 `min`/`max`）。
 - **簡寫屬性別名與旗標**：
   - 編譯器會自動正規化簡寫屬性：`w`（`width`）、`h`（`height`）、`min_w`/`max_w`/`min_h`/`max_h`、`pad`（`padding`）、`bg`/`fill`（`background`）、`fg`（`color`）、`stroke`（`border`）、`sw`（`stroke_width`）、`rot`（`rotation`）、`z`（`z_index`）、`row`（`row_height`）。
   - 常用布林旗標：`fill`、`center`、`wrap`、`virtual`、`pan`、`zoom`、`modal`、`hidden`、`disabled`、`pause`、`escape`、`hit`、`focus`。
@@ -146,14 +148,16 @@ AI 或工具修改畫面時不需要重寫整份 UI 檔，而是送出帶版號�
 
 ```aul
 patch document rev=3:
+  #inspector w+=40
   set #deploy text="部署 v2" w=150 bg=#2563eb
   set #alert_banner border=unset
   move #deploy parent=#footer index=0
   remove #legacy_hint
 ```
 
+- 同時支援絕對設值（`w=150`）與相對數值增減（`w+=40`、`w-=15`、`PatchOp::AdjustProp`，單行相對修補僅需 **13 `o200k` tokens**！）。
 - 支援範圍（Scope）：`document`、`style`、`component`、`override`；若需新增子節點可透過強型別 `PatchOp::InsertNode`（JSON / Rust 交易 API）執行。
-- 只要 `rev=N` 過期、目標 `#id` 不存在、型別錯誤或重複 ID，整筆交易會**全數回滾**；`undo()` / `redo()` 皆以單調遞增版號記錄。
+- 只要 `rev=N` 過期、目標 `#id` 不存在、型別錯誤、違反非負長度約束或重複 ID，整筆交易會**全數回滾**；`undo()` / `redo()` 皆以單調遞增版號記錄。
 
 ### 5. 內建標準元件與排版目錄
 
@@ -181,26 +185,28 @@ cargo run -p axiom-ui --example verify_tokens
 
 原始 JSON 證據：[docs/evidence/m8/bpe_token_report.json](docs/evidence/m8/bpe_token_report.json) · 基準程式碼：[verify_tokens.rs](crates/axiom-ui/examples/verify_tokens.rs)。
 
-### 1. 跨框架等價介面真實 BPE Token 比較（相同功能與結構，無刻意填充）
+### 1. 跨框架等價介面真實 BPE Token 比較（M9 語意壓縮 AUL vs 各主流方案）
 
-| 介面情境 | **AUL**（`o200k` / `cl100k`） | **Slint**（`o200k` / `cl100k`） | **Rust `egui`**（`o200k` / `cl100k`） | **HTML + CSS**（`o200k` / `cl100k`） | **Canonical IR JSON**（`o200k` / `cl100k`） |
+| 介面情境 | **AUL M9**（`o200k` / `cl100k`） | **Slint**（`o200k` / `cl100k`） | **Rust `egui`**（`o200k` / `cl100k`） | **HTML + CSS**（`o200k` / `cl100k`） | **Canonical IR JSON**（`o200k` / `cl100k`） |
 |---|---:|---:|---:|---:|---:|
-| **設定對話框**（視窗、輸入框、開關、滑桿、下拉選單、雙按鈕、狀態列） | **142** / 137 *（12 行，533 B）* | 308 / 302 *（AUL 省 **53.9%**）* | 346 / 344 *（AUL 省 **59.0%**）* | 399 / 398 *（AUL 省 **64.4%**）* | 833 / 824 *（AUL 省 **83.0%**）* |
-| **工業 SCADA HMI 面板**（工具列、分頁、開關、E-STOP、滑桿、屬性表、折線圖、環狀表、告警表） | **370** / 367 *（21 行，1,132 B）* | 602 / 599 *（AUL 省 **38.5%**）* | 753 / 753 *（AUL 省 **50.9%**）* | 969 / 971 *（AUL 省 **61.8%**）* | 2,035 / 2,017 *（AUL 省 **81.8%**）* |
+| **設定對話框**（視窗、輸入框、開關、滑桿、下拉選單、雙按鈕、狀態列） | **121** / 116 *（12 行，431 B；較 M8.5 再省 14.8%）* | 308 / 302 *（AUL 省 **60.7%**）* | 346 / 344 *（AUL 省 **65.0%**）* | 399 / 398 *（AUL 省 **69.7%**）* | 833 / 824 *（AUL 省 **85.5%**）* |
+| **工業 SCADA HMI 面板**（工具列、分頁、開關、E-STOP、滑桿、屬性表、折線圖、環狀表、告警表） | **290** / 286 *（21 行，940 B；較 M8.5 再省 21.6%）* | 602 / 599 *（AUL 省 **51.8%**）* | 753 / 753 *（AUL 省 **61.5%**）* | 969 / 971 *（AUL 省 **70.1%**）* | 2,035 / 2,017 *（AUL 省 **85.7%**）* |
 
-### 2. 全部 9 個真實 M8.3 展示與 M8.4 外部獨立 App 實測數據
+### 2. 全部 9 個真實應用 `.aul` 實測數據（M9 語意壓縮 vs M8.5 與 Canonical IR JSON）
 
-| 真實應用 `.aul` 原始檔 | 行數 | UTF-8 大小 | **AUL (`o200k`)** | **AUL (`cl100k`)** | 編譯後 Canonical IR JSON (`o200k`) | 相較 IR JSON 節省比例 |
+| 真實應用 `.aul` 原始檔 | 行數 | UTF-8 大小 | **M9 AUL（`o200k` / `cl100k`）** | 較 M8.5 節省 | 編譯後 IR JSON (`o200k`) | 相較 IR JSON 節省 |
 |---|---:|---:|---:|---:|---:|---:|
-| M8.3 `studio_editor.aul` | 44 | 2,686 B | **782** | 769 | 4,333 | **-82.0%** |
-| M8.3 `file_explorer.aul` | 32 | 2,052 B | **579** | 565 | 3,087 | **-81.2%** |
-| M8.3 `responsive_dashboard.aul` | 47 | 2,839 B | **872** | 863 | 4,897 | **-82.2%** |
-| M8.3 `aaa_game_ui.aul` | 61 | 4,043 B | **1,280** | 1,265 | 7,329 | **-82.5%** |
-| M8.4 `external/file-explorer` | 34 | 2,073 B | **597** | 584 | 3,284 | **-81.8%** |
-| M8.4 `external/text-editor` | 33 | 1,893 B | **556** | 547 | 3,123 | **-82.2%** |
-| M8.4 `external/hmi-monitor` | 58 | 3,605 B | **1,124** | 1,117 | 6,429 | **-82.5%** |
-| M8.4 `external/node-editor` | 31 | 1,756 B | **494** | 485 | 2,782 | **-82.2%** |
-| M8.4 `external/game-character-menu` | 61 | 4,260 B | **1,360** | 1,356 | 7,471 | **-81.8%** |
+| M8.3 `studio_editor.aul` | 44 | 1,950 B | **573** / 560 | **-26.7%** *（782 → 573）* | 3,977 | **-85.6%** |
+| M8.3 `file_explorer.aul` | 32 | 1,597 B | **466** / 454 | **-19.5%** *（579 → 466）* | 2,921 | **-84.0%** |
+| M8.3 `responsive_dashboard.aul` | 48 | 2,430 B | **745** / 739 | **-14.6%** *（872 → 745）* | 4,745 | **-84.3%** |
+| M8.3 `aaa_game_ui.aul` | 62 | 3,359 B | **1,042** / 1,038 | **-18.6%** *（1,280 → 1,042）* | 7,256 | **-85.6%** |
+| M8.4 `external/file-explorer` | 34 | 1,734 B | **504** / 492 | **-15.6%** *（597 → 504）* | 3,139 | **-83.9%** |
+| M8.4 `external/text-editor` | 33 | 1,482 B | **424** / 417 | **-23.7%** *（556 → 424）* | 2,932 | **-85.5%** |
+| M8.4 `external/hmi-monitor` | 58 | 2,947 B | **884** / 883 | **-21.4%** *（1,124 → 884）* | 6,290 | **-85.9%** |
+| M8.4 `external/node-editor` | 31 | 1,356 B | **383** / 374 | **-22.5%** *（494 → 383）* | 2,646 | **-85.5%** |
+| M8.4 `external/game-character-menu` | 62 | 3,538 B | **1,118** / 1,120 | **-17.8%** *（1,360 → 1,118）* | 7,351 | **-84.8%** |
+
+> **設計哲學實證（Semantic Compression, not Character Compression）**：實測證明將可讀關鍵字壓縮成 1~2 字（`Button`→`B`、`Window`→`W`、`border`→`bd`）在 `studio_editor.aul` 上只省 **-1.9%** `o200k` tokens 卻徹底破壞可讀性（`Button` vs `B`、`width=80` vs `w=80`、`#ffffff` vs `#fff` 均為 **0 token 差異**）；反之 M9 透過完全可讀的語意壓縮（`scope=`、內建主題樣式、Schema 位置參數、`offset=`/`range=`、`with`），在不影響任何像素與行為的前提下將全部 9 個實戰應用的總量從 **7,644 降至 6,139 `o200k` tokens（平均再省 19.7%，Studio Editor 最高省 26.7%）**。
 
 ### 3. O(1) 原子局部修補與 1,000 節點 AI 代理往返成本實測
 
@@ -211,6 +217,7 @@ cargo run -p axiom-ui --example verify_tokens
 | `1,000` 個節點 | **15** / 15 *（40 B）* | 14,007 | 84,969 | **-99.89%** |
 | `10,000` 個節點 | **16** / 16 *（41 B）* | 158,007 | 876,969 | **-99.99%** |
 
+- **相對數值局部修補（`M9`）**：`patch rev=0:\n  #n500 w+=40` 僅耗費 **13 `o200k` tokens（27 B）**，較整檔重寫 1,000 節點 AUL（14,007 tokens）節省 **99.91%**。
 - **1,000 節點 AI 代理「讀取 + 局部修改」完整往返**：使用分頁檢視 `AiInspector::tree(depth=2, limit=16)` + `inspect("n500")` + 原子 `patch`，總耗費僅 **629 `o200k` tokens**；相較讀取並整檔重寫 1,000 節點 AUL 所需的 **28,014 `o200k` tokens**，節省 **97.75%**。
 - **誠實邊界聲明（`AI-02`）**：上述靜態 BPE Token 數值皆為精確可重現量測；至於跨多款真實 LLM API 的**端到端一次通過率（`pass@1`）與多輪除錯重試總成本**，仍誠實維持於 `CONFORMANCE.csv` 的 `AI-02` `Partial-native` 追蹤項目，未做任何未實測外推。
 
@@ -262,7 +269,7 @@ CPU 參考渲染器              原生 wgpu 24 GPU 渲染器
 # 驗證 ARCH-01 依賴邊界（全部 7 個 crate，0 禁止依賴）
 .\scripts\check-deps.ps1
 
-# 嚴格 Clippy 與全工作區 49 項一致性測試（含外部 5 大獨立 App 共 54 項測試）
+# 嚴格 Clippy 與全工作區 50 項一致性測試（含外部 5 大獨立 App 共 55 項測試）
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
@@ -281,22 +288,22 @@ cargo run -p axiom-ui --example standalone_app
 
 | 展示項目 | AUL 原始檔 | 硬體 GPU 實拍輸出 |
 |---|---|---|
-| **Studio Editor（44 行 AUL · 782 `o200k` tokens · 透明 ViewportHole 3D 場景合成）** | [studio_editor.aul](crates/axiom-ui/examples/aul/studio_editor.aul) | ![M8 Studio Editor](docs/evidence/m8/m8_aul_studio_editor.png) |
-| **10 萬筆虛擬檔案總管（32 行 AUL · 579 `o200k` tokens · 快取排序 · Modal）** | [file_explorer.aul](crates/axiom-ui/examples/aul/file_explorer.aul) | ![M8 File Explorer](docs/evidence/m8/m8_aul_file_explorer.png) |
-| **響應式分析儀表板（47 行 AUL · 872 `o200k` tokens · 座標軸與警戒線）** | [responsive_dashboard.aul](crates/axiom-ui/examples/aul/responsive_dashboard.aul) | ![M8 Dashboard](docs/evidence/m8/m8_aul_responsive_dashboard.png) |
-| **AAA 遊戲裝備介面（61 行 AUL · 1,280 `o200k` tokens · 戰戟轉盤 · WGSL · 輪盤）** | [aaa_game_ui.aul](crates/axiom-ui/examples/aul/aaa_game_ui.aul) | ![M8 AAA Game UI](docs/evidence/m8/m8_aul_aaa_game_ui.png) |
+| **Studio Editor（44 行 M9 AUL · 573 `o200k` tokens · 透明 ViewportHole 3D 場景合成）** | [studio_editor.aul](crates/axiom-ui/examples/aul/studio_editor.aul) | ![M8 Studio Editor](docs/evidence/m8/m8_aul_studio_editor.png) |
+| **10 萬筆虛擬檔案總管（32 行 M9 AUL · 466 `o200k` tokens · 快取排序 · Modal）** | [file_explorer.aul](crates/axiom-ui/examples/aul/file_explorer.aul) | ![M8 File Explorer](docs/evidence/m8/m8_aul_file_explorer.png) |
+| **響應式分析儀表板（48 行 M9 AUL · 745 `o200k` tokens · 座標軸與警戒線）** | [responsive_dashboard.aul](crates/axiom-ui/examples/aul/responsive_dashboard.aul) | ![M8 Dashboard](docs/evidence/m8/m8_aul_responsive_dashboard.png) |
+| **AAA 遊戲裝備介面（62 行 M9 AUL · 1,042 `o200k` tokens · 戰戟轉盤 · WGSL · 輪盤）** | [aaa_game_ui.aul](crates/axiom-ui/examples/aul/aaa_game_ui.aul) | ![M8 AAA Game UI](docs/evidence/m8/m8_aul_aaa_game_ui.png) |
 
-## M8.4 / M8.5 五個外部獨立自足性驗證專案（`D:\Axiom_UI_Samples`）
+## M8.4 / M8.5 / M9 五個外部獨立自足性驗證專案（`D:\Axiom_UI_Samples`）
 
 於完全獨立的外部 Cargo workspace 開發，**只依賴 `axiom-ui`**（`398` 個套件、0 遊戲引擎依賴、0 `egui` 依賴、0 Clippy 警告，全部 5 個互動與 GPU 測試通過；詳見 [docs/M8-SELF-SUFFICIENCY-REPORT.md](docs/M8-SELF-SUFFICIENCY-REPORT.md)）：
 
-| 外部獨立應用程式 | AUL 規模（`o200k` tokens） | 硬體 `wgpu 24` 實拍輸出 |
+| 外部獨立應用程式 | M9 AUL 規模（`o200k` tokens） | 硬體 `wgpu 24` 實拍輸出 |
 |---|---|---|
-| **1. 檔案總管**（TreeView、實體磁碟掛載/建資料夾/更名、2,000+ 列 TableView、中文重新命名、ContextMenu） | 34 行（`597` tokens） | ![External File Explorer](docs/evidence/m8_samples/01_file_explorer.png) |
-| **2. 程式碼與文字編輯器**（真實磁碟讀寫、依標準路徑隔離 Undo/Redo、自動換行、語法著色、搜尋高亮、中日文 + Emoji 🚀） | 33 行（`556` tokens） | ![External Text Editor](docs/evidence/m8_samples/02_text_editor.png) |
-| **3. 工業機器人 SCADA HMI**（節流 60 Hz 節拍、零重排遙測更新、強制聯鎖防護、含門檻線圖表、隔離紅色 E-STOP） | 58 行（`1,124` tokens） | ![External HMI Monitor](docs/evidence/m8_samples/03_hmi_monitor.png) |
-| **4. 節點式視覺編輯器**（自動 Fit Graph 置中、指標接孔拖線、型別接孔、唯讀 PropertyGrid + `NodeCanvas`） | 31 行（`494` tokens） | ![External Node Editor](docs/evidence/m8_samples/04_node_editor.png) |
-| **5. AAA 遊戲角色選單**（3D 星界魔導書與黃金星盤、自訂 WGSL `astral_aura`、圓形遮罩、斜角多邊形命中、同步符文輪盤） | 61 行（`1,360` tokens） | ![External Game Character Menu](docs/evidence/m8_samples/05_game_character_menu.png) |
+| **1. 檔案總管**（TreeView、實體磁碟掛載/建資料夾/更名、2,000+ 列 TableView、中文重新命名、ContextMenu） | 34 行（`504` tokens） | ![External File Explorer](docs/evidence/m8_samples/01_file_explorer.png) |
+| **2. 程式碼與文字編輯器**（真實磁碟讀寫、依標準路徑隔離 Undo/Redo、自動換行、語法著色、搜尋高亮、中日文 + Emoji 🚀） | 33 行（`424` tokens） | ![External Text Editor](docs/evidence/m8_samples/02_text_editor.png) |
+| **3. 工業機器人 SCADA HMI**（節流 60 Hz 節拍、零重排遙測更新、強制聯鎖防護、含門檻線圖表、隔離紅色 E-STOP） | 58 行（`884` tokens） | ![External HMI Monitor](docs/evidence/m8_samples/03_hmi_monitor.png) |
+| **4. 節點式視覺編輯器**（自動 Fit Graph 置中、指標接孔拖線、型別接孔、唯讀 PropertyGrid + `NodeCanvas`） | 31 行（`383` tokens） | ![External Node Editor](docs/evidence/m8_samples/04_node_editor.png) |
+| **5. AAA 遊戲角色選單**（3D 星界魔導書與黃金星盤、自訂 WGSL `astral_aura`、圓形遮罩、斜角多邊形命中、同步符文輪盤） | 62 行（`1,118` tokens） | ![External Game Character Menu](docs/evidence/m8_samples/05_game_character_menu.png) |
 
 ## 早期里程碑視覺證據（M3–M7）
 

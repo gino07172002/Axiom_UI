@@ -953,3 +953,223 @@ Window #root w=800 h=600:
     assert!(diff.entries.iter().any(|e| e.path.contains("/#b/index")));
     let _ = Rect::new(0.0, 0.0, 1.0, 1.0);
 }
+
+#[test]
+fn m9_semantic_compression_equivalence_scope_theme_and_relative_patch() {
+    let catalog = Catalog::standard();
+
+    // 1. Exact Canonical IR equivalence: verbose M8.5 syntax vs M9 semantic compression
+    //    (scope=, @/abs.path, built-in theme .Primary/.SidePanel/.CardPanel/.Heading/.Viewport/.VDivider,
+    //    positional MenuBar/ComboBox/Tabs/Input/TreeView/PropertyGrid/StatusBar, offset=x,y, range=a..b)
+    let verbose = r#"
+use Studio
+Window #root "Studio":
+  Column fill:
+    MenuBar #menu options="File|Edit" <-> editor.menu
+    Row pad=6 gap=8 align=center:
+      Button #play @editor.play_label w=80 bg=$accent color=#ffffff -> toggle_play
+      Divider w=1 h=22
+      ComboBox #gizmo options="Translate|Rotate" <-> editor.gizmo w=116
+    Row fill:
+      Column bg=$bg border=$border pad=8 gap=6 w=214:
+        Tabs #ltabs tabs="Hierarchy|Assets" <-> editor.left_tab
+        Input #filter placeholder="Filter..." <-> editor.filter
+        TreeView #tree rows=@editor.hierarchy <-> editor.selected_entity fill
+      Stack fill:
+        Panel #vp viewport_hole=true border=$border fill
+        Row anchor=top-left offset_x=10 offset_y=12 gap=6:
+          Badge #fps @system.fps
+      Column #inspector bg=$surface border=$border radius=6 pad=10 gap=8 w=264:
+        Text "Exposure" font=11 weight=700 color=$accent
+        Slider #exp min=0.2 max=3.0 step=0.1 <-> editor.exposure
+        PropertyGrid #pg rows=@editor.props <-> editor.sel_prop fill
+    StatusBar #sb text=@editor.status
+"#;
+
+    let compressed = r#"
+use Studio
+Window #root "Studio" scope=editor:
+  Column fill:
+    MenuBar #menu "File|Edit" <-> menu
+    Row .ToolRow:
+      Button #play .Primary @play_label w=80 -> toggle_play
+      Divider .VDivider
+      ComboBox #gizmo "Translate|Rotate" <-> gizmo w=116
+    Row fill:
+      Column .SidePanel w=214:
+        Tabs #ltabs "Hierarchy|Assets" <-> left_tab
+        Input #filter "Filter..." <-> filter
+        TreeView #tree @hierarchy <-> selected_entity fill
+      Stack fill:
+        Panel #vp .Viewport fill
+        Row anchor=top-left offset=10,12 gap=6:
+          Badge #fps @/system.fps
+      Column #inspector .CardPanel w=264:
+        Text "Exposure" .Heading
+        Slider #exp range=0.2..3.0 step=0.1 <-> exposure
+        PropertyGrid #pg @props <-> sel_prop fill
+    StatusBar #sb @status
+"#;
+
+    let (v_doc, v_ir) = compile_aul("studio_v", verbose, &catalog).unwrap();
+    let (c_doc, c_ir) = compile_aul("studio_c", compressed, &catalog).unwrap();
+
+    // Verify scope resolved cleanly and cleared from compiled IR
+    assert_eq!(c_ir.root.scope, None);
+    assert_eq!(
+        c_ir.node_by_id("menu").unwrap().bind.as_deref(),
+        Some("editor.menu")
+    );
+    assert_eq!(
+        c_ir.node_by_id("gizmo").unwrap().bind.as_deref(),
+        Some("editor.gizmo")
+    );
+    assert_eq!(
+        c_ir.node_by_id("exp").unwrap().bind.as_deref(),
+        Some("editor.exposure")
+    );
+    assert_eq!(
+        c_ir.node_by_id("fps").unwrap().positional,
+        Some(PropValue::Binding("system.fps".into())),
+        "@/system.fps must bypass scope=editor"
+    );
+
+    // Verify props compiled identically across all checked nodes!
+    for id in ["play", "vp", "inspector", "exp"] {
+        assert_eq!(
+            v_ir.node_by_id(id).unwrap().props,
+            c_ir.node_by_id(id).unwrap().props,
+            "compiled props for '#{id}' must match identically between verbose and M9 semantic AUL"
+        );
+    }
+    // Verify offset=10,12 expanded into exact canonical x=10px, y=12px
+    let overlay_row = &c_ir.root.children[0].children[2].children[1].children[1];
+    assert_eq!(
+        overlay_row.props.get("x"),
+        Some(&PropValue::Literal(TypedValue::Length(Length::Px(10.0))))
+    );
+    assert_eq!(
+        overlay_row.props.get("y"),
+        Some(&PropValue::Literal(TypedValue::Length(Length::Px(12.0))))
+    );
+
+    // 2. Lossless formatter round-trip preserves `scope=editor` and recompiles identically!
+    let formatted = format_document(&c_doc);
+    assert!(formatted.contains("scope=editor"));
+    let (_, rt_ir) = compile_aul("studio_c", &formatted, &catalog).unwrap();
+    assert!(c_ir.semantically_equal(&rt_ir));
+    let _ = v_doc;
+
+    // 3. Nested scope + scope=/ reset + component call inside scope (zero double-prefixing!)
+    let nested_src = r#"
+use Studio
+component Readout(val:ref<float>):
+  Text @val
+Window #root scope=cell:
+  Column scope=arm:
+    Text #j2 @torque
+    Text #sys @/system.fps
+    Readout #comp val=@temp
+    Column scope=/:
+      Text #glob @alarm_flag
+"#;
+    let (_, n_ir) = compile_aul("nested", nested_src, &catalog).unwrap();
+    assert_eq!(
+        n_ir.node_by_id("j2").unwrap().positional,
+        Some(PropValue::Binding("cell.arm.torque".into()))
+    );
+    assert_eq!(
+        n_ir.node_by_id("sys").unwrap().positional,
+        Some(PropValue::Binding("system.fps".into()))
+    );
+    assert_eq!(
+        n_ir.node_by_id("comp").unwrap().positional,
+        Some(PropValue::Binding("cell.arm.temp".into())),
+        "component param must resolve in caller scope ONCE without double-scoping"
+    );
+    assert_eq!(
+        n_ir.node_by_id("glob").unwrap().positional,
+        Some(PropValue::Binding("alarm_flag".into()))
+    );
+
+    // 4. Document `style Primary:` overrides built-in theme `.Primary` (`PROP-01`)
+    let override_src = r#"
+use Studio
+style Primary:
+  bg=#ff6644 color=#000000
+Window #root:
+  Button #b .Primary "Go"
+"#;
+    let (_, o_ir) = compile_aul("ov", override_src, &catalog).unwrap();
+    assert_eq!(
+        o_ir.node_by_id("b").unwrap().props.get("background"),
+        Some(&PropValue::Literal(TypedValue::Color(Color::rgb(
+            255, 102, 68
+        ))))
+    );
+
+    // 5. Duplicate anonymous `<->` binding guard requires explicit `#id`
+    let dup_anon = r#"
+use Studio
+Window #root scope=editor:
+  Column:
+    Toggle "Grid A" <-> show_grid
+    Toggle "Grid B" <-> show_grid
+"#;
+    let err = compile_aul("dup", dup_anon, &catalog).unwrap_err();
+    assert_eq!(err.diagnostics[0].code, "duplicate_anonymous_binding");
+
+    // 6. Malformed offset / range / scope rejected with exact SourceSpan
+    for bad in [
+        "use Studio\nWindow #r:\n  Row offset=10\n",
+        "use Studio\nWindow #r:\n  Slider range=5..2\n",
+        "use Studio\nWindow #r scope=bad..scope:\n  Text \"x\"\n",
+    ] {
+        let e = compile_aul("bad", bad, &catalog).unwrap_err();
+        assert!(
+            e.diagnostics[0].span.is_some(),
+            "expected exact SourceSpan for error {e}"
+        );
+    }
+
+    // 7. Atomic relative numeric patch (`w+=40`, `w-=15`), Undo/Redo, and atomic rollback on invalid delta!
+    let mut store = DocumentStore::from_aul("studio_c", compressed, catalog.clone()).unwrap();
+    let rec = store
+        .apply_patch_aul("patch rev=0:\n  #inspector w+=40\n")
+        .unwrap();
+    assert_eq!(rec.to_rev, 1);
+    assert_eq!(
+        store
+            .compiled()
+            .node_by_id("inspector")
+            .unwrap()
+            .props
+            .get("width"),
+        Some(&PropValue::Literal(TypedValue::Length(Length::Px(304.0))))
+    );
+    // Negative result violates NonNegative validator -> MUST reject and roll back cleanly!
+    let bad_delta = store.apply_patch_aul("patch rev=1:\n  #inspector w-=500\n");
+    assert!(bad_delta.is_err());
+    assert_eq!(store.revision(), 1);
+    assert_eq!(
+        store
+            .compiled()
+            .node_by_id("inspector")
+            .unwrap()
+            .props
+            .get("width"),
+        Some(&PropValue::Literal(TypedValue::Length(Length::Px(304.0))))
+    );
+    // Undo restores 264px cleanly with monotonic revision 2
+    let u_rev = store.undo().unwrap();
+    assert_eq!(u_rev, 2);
+    assert_eq!(
+        store
+            .compiled()
+            .node_by_id("inspector")
+            .unwrap()
+            .props
+            .get("width"),
+        Some(&PropValue::Literal(TypedValue::Length(Length::Px(264.0))))
+    );
+}

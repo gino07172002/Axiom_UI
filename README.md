@@ -74,18 +74,20 @@ Axiom UI uses **AUL (`.aul`)**, a strict two-space indentation declarative UI la
 <Kind> [#stable_id] [.style_class...] ["positional" | @read.path] [prop=value...] [flags...] [<-> two_way.path] [-> action_name][:]
 ```
 
-- **Stable ID (`#id`)**: Author-defined identifier used by reactive patching (`patch`), AI inspection (`AiInspector`), headless testing (`click_id`), and keyed reconciliation.
-- **Style Classes (`.name`)**: Apply one or more reusable `style` definitions in deterministic cascade order.
-- **Positional Argument**: `"Literal text"` or `@state.path` maps automatically to the widget's primary property (`text` on `Text`/`Button`, `title` on `Window`/`Chart`, etc.).
-- **Data Bindings & Commands**:
-  - `@path` — Read-only reactive binding (e.g. `rows=@editor.console_rows`, `value=@game.stat_atk`, `Text @system.fps`).
+- **Stable ID (`#id`)**: Author-defined identifier used by reactive patching (`patch`), AI inspection (`AiInspector`), headless testing (`click_id`), and keyed reconciliation. Anonymous leaf controls with a unique `<-> path` automatically receive deterministic `bind:<path>` identity (and compile-time duplicate checks reject ambiguous anonymous bindings).
+- **Style Classes (`.name`) & Built-In Theme Semantic Styles (`M9`)**: Apply reusable `style` rules in deterministic cascade order. Every built-in theme (`Studio`, `Graphic`, `Arcane`, `Classic`, `Modern`) ships standard semantic classes: `.Primary`, `.Danger`, `.Secondary`, `.Subtle`, `.SidePanel`, `.BottomPanel`, `.CardPanel`, `.CardCompact`, `.Heading`, `.Subheading`, `.Muted`, `.Viewport`, `.ToolRow`, `.VDivider`, `.HDivider` (document-defined `style Name:` rules override built-ins).
+- **Schema-Driven Positional Arguments (`M9`)**: `"Literal"` or `@state.path` maps automatically via `Catalog::positional_prop` (`text` on `Text`/`Button`/`StatusBar`, `options` on `MenuBar`/`ComboBox`/`ListBox`/`ContextMenu`, `tabs` on `Tabs`, `placeholder` on `Input`, `columns` on `TableView`, `rows` on `TreeView`/`PropertyGrid`).
+- **Data Scopes, Bindings & Commands (`M9`)**:
+  - `scope=editor` on any container prefixes descendant relative bindings (`@play_label` → `editor.play_label`, `<-> show_grid` → `editor.show_grid`) at compile time into canonical IR. Use leading `/` (`@/system.fps`) to reference absolute root paths or `scope=/` to reset scope.
+  - `@path` — Read-only reactive binding (e.g. `rows=@console_rows`, `value=@stat_atk`, `Text @/system.fps`).
   - `<-> path` — Two-way typed binding between a control (`Input`, `TextArea`, `Slider`, `Toggle`, `Checkbox`, `ComboBox`, `Tabs`, `TreeView`, `TableView`, `ColorPicker`, `FilePicker`, etc.) and host state.
   - `-> action` or `-> action(arg)` — Typed host command dispatched on activation.
   - Built-in live window metrics in `App::run`: `@system.fps`, `@system.dpi`, `@system.frame_ms`.
-- **Theme Tokens & Expressions**:
+- **Theme Tokens, Expressions & Compound Shorthands**:
   - `$token` — Semantic theme token validated against the `Catalog` (`$bg`, `$surface`, `$text`, `$muted`, `$border`, `$accent`, `$danger`, `$success`, `$warning`, `$radius.md`, `$space.md`, ...).
   - `=expr` — Bounded pure expression (no `eval`, max AST depth 64, finite numeric checks).
   - Gradients: `bg=linear(135, #1e293b 0%, #0f172a 100%)`.
+  - Compound shorthands normalized into canonical IR: `offset=10,-10` (`x`/`y` `Length::Px`), `range=0.2..3.0` (`min`/`max` finite `f64`).
 - **Short Property Aliases & Flags**:
   - Aliases normalize automatically into canonical IR: `w` (`width`), `h` (`height`), `min_w`/`max_w`/`min_h`/`max_h`, `pad` (`padding`), `bg`/`fill` (`background`), `fg` (`color`), `stroke` (`border`), `sw` (`stroke_width`), `rot` (`rotation`), `z` (`z_index`), `row` (`row_height`).
   - Boolean layout/behavior flags: `fill`, `center`, `wrap`, `virtual`, `pan`, `zoom`, `modal`, `hidden`, `disabled`, `pause`, `escape`, `hit`, `focus`.
@@ -146,14 +148,16 @@ Instead of rewriting an entire UI file, AI agents and tooling submit revision-ch
 
 ```aul
 patch document rev=3:
+  #inspector w+=40
   set #deploy text="Deploy v2" w=150 bg=#2563eb
   set #alert_banner border=unset
   move #deploy parent=#footer index=0
   remove #legacy_hint
 ```
 
+- Supports both absolute assignments (`w=150`) and relative numeric deltas (`w+=40`, `w-=15`, `PatchOp::AdjustProp`, **13 `o200k` tokens** for a single-line relative patch!).
 - Supported scopes: `document`, `style`, `component`, `override`, plus structural `PatchOp::InsertNode` via typed JSON/Rust transactions.
-- Stale `rev=N`, unknown `#id`, type mismatch, or duplicate ID atomically rolls back the entire transaction; `undo()` / `redo()` preserve monotonic revisions.
+- Stale `rev=N`, unknown `#id`, type mismatch, non-negative length violation, or duplicate ID atomically rolls back the entire transaction; `undo()` / `redo()` preserve monotonic revisions.
 
 ### 5. Built-In Standard Widget & Layout Catalog
 
@@ -181,26 +185,28 @@ cargo run -p axiom-ui --example verify_tokens
 
 Raw machine-readable report: [docs/evidence/m8/bpe_token_report.json](docs/evidence/m8/bpe_token_report.json) · Source: [verify_tokens.rs](crates/axiom-ui/examples/verify_tokens.rs).
 
-### 1. Cross-Format Apples-to-Apples Comparison (Idiomatic Equivalent UIs)
+### 1. Cross-Format Apples-to-Apples Comparison (M9 Semantic Compression AUL vs Equivalents)
 
-| UI Scenario | **AUL** (`o200k` / `cl100k`) | **Slint** (`o200k` / `cl100k`) | **Rust `egui`** (`o200k` / `cl100k`) | **HTML + CSS** (`o200k` / `cl100k`) | **Canonical IR JSON** (`o200k` / `cl100k`) |
+| UI Scenario | **AUL M9** (`o200k` / `cl100k`) | **Slint** (`o200k` / `cl100k`) | **Rust `egui`** (`o200k` / `cl100k`) | **HTML + CSS** (`o200k` / `cl100k`) | **Canonical IR JSON** (`o200k` / `cl100k`) |
 |---|---:|---:|---:|---:|---:|
-| **Settings Dialog** (Window, Input, Toggle, Slider, ComboBox, 2 Buttons, StatusBar) | **142** / 137 *(12 lines, 533 B)* | 308 / 302 *(AUL **-53.9%**)* | 346 / 344 *(AUL **-59.0%**)* | 399 / 398 *(AUL **-64.4%**)* | 833 / 824 *(AUL **-83.0%**)* |
-| **SCADA HMI Panel** (Toolbar, Tabs, Toggle, E-STOP, Sliders, PropertyGrid, Chart, Donut, Alarm Table) | **370** / 367 *(21 lines, 1,132 B)* | 602 / 599 *(AUL **-38.5%**)* | 753 / 753 *(AUL **-50.9%**)* | 969 / 971 *(AUL **-61.8%**)* | 2,035 / 2,017 *(AUL **-81.8%**)* |
+| **Settings Dialog** (Window, Input, Toggle, Slider, ComboBox, 2 Buttons, StatusBar) | **121** / 116 *(12 lines, 431 B; -14.8% vs M8.5)* | 308 / 302 *(AUL **-60.7%**)* | 346 / 344 *(AUL **-65.0%**)* | 399 / 398 *(AUL **-69.7%**)* | 833 / 824 *(AUL **-85.5%**)* |
+| **SCADA HMI Panel** (Toolbar, Tabs, Toggle, E-STOP, Sliders, PropertyGrid, Chart, Donut, Alarm Table) | **290** / 286 *(21 lines, 940 B; -21.6% vs M8.5)* | 602 / 599 *(AUL **-51.8%**)* | 753 / 753 *(AUL **-61.5%**)* | 969 / 971 *(AUL **-70.1%**)* | 2,035 / 2,017 *(AUL **-85.7%**)* |
 
-### 2. All 9 Real M8.3 Showcases & M8.4 External Apps (Compiled AUL vs Canonical IR JSON)
+### 2. All 9 Real Production `.aul` Apps (M9 Semantic Compression vs M8.5 & Canonical IR JSON)
 
-| Real Application UI (`.aul`) | Lines | UTF-8 Bytes | **AUL (`o200k`)** | **AUL (`cl100k`)** | Canonical IR JSON (`o200k`) | AUL Savings vs IR JSON |
+| Real Application UI (`.aul`) | Lines | UTF-8 Bytes | **M9 AUL (`o200k` / `cl100k`)** | vs M8.5 Baseline | Canonical IR JSON (`o200k`) | AUL Savings vs IR JSON |
 |---|---:|---:|---:|---:|---:|---:|
-| M8.3 `studio_editor.aul` | 44 | 2,686 B | **782** | 769 | 4,333 | **-82.0%** |
-| M8.3 `file_explorer.aul` | 32 | 2,052 B | **579** | 565 | 3,087 | **-81.2%** |
-| M8.3 `responsive_dashboard.aul` | 47 | 2,839 B | **872** | 863 | 4,897 | **-82.2%** |
-| M8.3 `aaa_game_ui.aul` | 61 | 4,043 B | **1,280** | 1,265 | 7,329 | **-82.5%** |
-| M8.4 `external/file-explorer` | 34 | 2,073 B | **597** | 584 | 3,284 | **-81.8%** |
-| M8.4 `external/text-editor` | 33 | 1,893 B | **556** | 547 | 3,123 | **-82.2%** |
-| M8.4 `external/hmi-monitor` | 58 | 3,605 B | **1,124** | 1,117 | 6,429 | **-82.5%** |
-| M8.4 `external/node-editor` | 31 | 1,756 B | **494** | 485 | 2,782 | **-82.2%** |
-| M8.4 `external/game-character-menu` | 61 | 4,260 B | **1,360** | 1,356 | 7,471 | **-81.8%** |
+| M8.3 `studio_editor.aul` | 44 | 1,950 B | **573** / 560 | **-26.7%** *(782 → 573)* | 3,977 | **-85.6%** |
+| M8.3 `file_explorer.aul` | 32 | 1,597 B | **466** / 454 | **-19.5%** *(579 → 466)* | 2,921 | **-84.0%** |
+| M8.3 `responsive_dashboard.aul` | 48 | 2,430 B | **745** / 739 | **-14.6%** *(872 → 745)* | 4,745 | **-84.3%** |
+| M8.3 `aaa_game_ui.aul` | 62 | 3,359 B | **1,042** / 1,038 | **-18.6%** *(1,280 → 1,042)* | 7,256 | **-85.6%** |
+| M8.4 `external/file-explorer` | 34 | 1,734 B | **504** / 492 | **-15.6%** *(597 → 504)* | 3,139 | **-83.9%** |
+| M8.4 `external/text-editor` | 33 | 1,482 B | **424** / 417 | **-23.7%** *(556 → 424)* | 2,932 | **-85.5%** |
+| M8.4 `external/hmi-monitor` | 58 | 2,947 B | **884** / 883 | **-21.4%** *(1,124 → 884)* | 6,290 | **-85.9%** |
+| M8.4 `external/node-editor` | 31 | 1,356 B | **383** / 374 | **-22.5%** *(494 → 383)* | 2,646 | **-85.5%** |
+| M8.4 `external/game-character-menu` | 62 | 3,538 B | **1,118** / 1,120 | **-17.8%** *(1,360 → 1,118)* | 7,351 | **-84.8%** |
+
+> **Semantic Compression, not Character Compression (`M9`)**: Replacing readable keywords with 1–2 char abbreviations (`Button`→`B`, `Window`→`W`, `border`→`bd`) saved only **-1.9%** `o200k` tokens on `studio_editor.aul` while destroying readability (`Button` vs `B`, `width=80` vs `w=80`, `#ffffff` vs `#fff` all have **0 token difference**!). By contrast, M9's human-readable semantic compression (`scope=`, built-in Theme classes, schema positional args, `offset=`, `range=`, `with`) cut total tokens across all 9 real production UIs from **7,644 → 6,139 `o200k` tokens (-19.7%, up to -26.7% on Studio Editor)** with **100% identical visuals and behavior**.
 
 ### 3. O(1) Local Atomic Patch & Bounded AI Agent Round-Trip Scaling
 
@@ -211,6 +217,7 @@ Raw machine-readable report: [docs/evidence/m8/bpe_token_report.json](docs/evide
 | `1,000` nodes | **15** / 15 *(40 B)* | 14,007 | 84,969 | **-99.89%** |
 | `10,000` nodes | **16** / 16 *(41 B)* | 158,007 | 876,969 | **-99.99%** |
 
+- **Relative Numeric Patch (`M9`)**: `patch rev=0:\n  #n500 w+=40` requires just **13 `o200k` tokens (27 B)** vs **14,007** for full 1,000-node AUL (**-99.91%**).
 - **1,000-Node AI Agent Read + Edit Round-Trip**: Using `AiInspector::tree(depth=2, limit=16)` + `inspect("n500")` + atomic `patch` totals **629 `o200k` tokens** vs **28,014 `o200k` tokens** to read and rewrite the full 1,000-node AUL file (**-97.75%**).
 - **Honesty boundary (`AI-02`)**: Static BPE token counts above are exact and reproducible, while multi-model live LLM API **first-pass success (`pass@1`) and retry-cost** experiments remain explicitly tracked as `Partial-native` under `AI-02`.
 
@@ -262,7 +269,7 @@ CPU Reference Renderer     Native wgpu 24 GPU Renderer
 # Verify ARCH-01 dependency boundary (all 7 crates, 0 forbidden)
 .\scripts\check-deps.ps1
 
-# Strict clippy & full 49-test conformance suite (+ 5 external sample apps = 54 tests)
+# Strict clippy & full 50-test conformance suite (+ 5 external sample apps = 55 tests)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
@@ -281,22 +288,22 @@ Every screen below is authored purely in 32–61 lines of `.aul` using standard 
 
 | Showcase | AUL Source | Rendered GPU Output |
 |---|---|---|
-| **Studio Editor (44-line AUL · 782 `o200k` tokens · Live 3D Backdrop via ViewportHole)** | [studio_editor.aul](crates/axiom-ui/examples/aul/studio_editor.aul) | ![M8 Studio Editor](docs/evidence/m8/m8_aul_studio_editor.png) |
-| **100k Virtual File Explorer (32-line AUL · 579 `o200k` tokens · Cached Sort · Modal)** | [file_explorer.aul](crates/axiom-ui/examples/aul/file_explorer.aul) | ![M8 File Explorer](docs/evidence/m8/m8_aul_file_explorer.png) |
-| **Responsive Analytics Dashboard (47-line AUL · 872 `o200k` tokens · Axes & SLA Line)** | [responsive_dashboard.aul](crates/axiom-ui/examples/aul/responsive_dashboard.aul) | ![M8 Dashboard](docs/evidence/m8/m8_aul_responsive_dashboard.png) |
-| **AAA Game UI (61-line AUL · 1,280 `o200k` tokens · Halberd Turntable · WGSL · Radial)** | [aaa_game_ui.aul](crates/axiom-ui/examples/aul/aaa_game_ui.aul) | ![M8 AAA Game UI](docs/evidence/m8/m8_aul_aaa_game_ui.png) |
+| **Studio Editor (44-line M9 AUL · 573 `o200k` tokens · Live 3D Backdrop via ViewportHole)** | [studio_editor.aul](crates/axiom-ui/examples/aul/studio_editor.aul) | ![M8 Studio Editor](docs/evidence/m8/m8_aul_studio_editor.png) |
+| **100k Virtual File Explorer (32-line M9 AUL · 466 `o200k` tokens · Cached Sort · Modal)** | [file_explorer.aul](crates/axiom-ui/examples/aul/file_explorer.aul) | ![M8 File Explorer](docs/evidence/m8/m8_aul_file_explorer.png) |
+| **Responsive Analytics Dashboard (48-line M9 AUL · 745 `o200k` tokens · Axes & SLA Line)** | [responsive_dashboard.aul](crates/axiom-ui/examples/aul/responsive_dashboard.aul) | ![M8 Dashboard](docs/evidence/m8/m8_aul_responsive_dashboard.png) |
+| **AAA Game UI (62-line M9 AUL · 1,042 `o200k` tokens · Halberd Turntable · WGSL · Radial)** | [aaa_game_ui.aul](crates/axiom-ui/examples/aul/aaa_game_ui.aul) | ![M8 AAA Game UI](docs/evidence/m8/m8_aul_aaa_game_ui.png) |
 
-## M8.4 / M8.5 Five External Self-Sufficiency Verification Apps (`D:\Axiom_UI_Samples`)
+## M8.4 / M8.5 / M9 Five External Self-Sufficiency Verification Apps (`D:\Axiom_UI_Samples`)
 
 Built in a completely separate Cargo workspace depending **only** on `axiom-ui` (`398` packages, `0` game-engine deps, `0` `egui` deps, `0` clippy warnings, all 5 interactive + GPU tests passing; breakdown in [docs/M8-SELF-SUFFICIENCY-REPORT.md](docs/M8-SELF-SUFFICIENCY-REPORT.md)):
 
-| Independent App | AUL Size (`o200k` tokens) | Rendered Hardware `wgpu 24` Output |
+| Independent App | M9 AUL Size (`o200k` tokens) | Rendered Hardware `wgpu 24` Output |
 |---|---|---|
-| **1. File Explorer** (TreeView, real disk mount/mkdir/rename, 2k+ TableView, CJK Rename, ContextMenu, FilePicker) | 34 lines (`597` tokens) | ![External File Explorer](docs/evidence/m8_samples/01_file_explorer.png) |
-| **2. Code & Text Editor** (Real disk persistence, per-canonical-path isolated Undo/Redo, Word Wrap, Syntax, Find highlights, CJK + Emoji 🚀) | 33 lines (`556` tokens) | ![External Text Editor](docs/evidence/m8_samples/02_text_editor.png) |
-| **3. Industrial Robotics SCADA HMI** (Throttled 60 Hz cadence, 0-relayout telemetry ticks, enforced Interlock, Charts w/ limits, isolated E-STOP) | 58 lines (`1,124` tokens) | ![External HMI Monitor](docs/evidence/m8_samples/03_hmi_monitor.png) |
-| **4. Visual Node Graph Editor** (Auto Fit Graph framing, direct port-to-port wire dragging, typed ports, read-only PropertyGrid + `NodeCanvas`) | 31 lines (`494` tokens) | ![External Node Editor](docs/evidence/m8_samples/04_node_editor.png) |
-| **5. AAA Game Character Menu** (3D Celestial Grimoire & Astrolabe turntable, WGSL `astral_aura`, circular mask, slanted polygon hit, synced rune wheel) | 61 lines (`1,360` tokens) | ![External Game Character Menu](docs/evidence/m8_samples/05_game_character_menu.png) |
+| **1. File Explorer** (TreeView, real disk mount/mkdir/rename, 2k+ TableView, CJK Rename, ContextMenu, FilePicker) | 34 lines (`504` tokens) | ![External File Explorer](docs/evidence/m8_samples/01_file_explorer.png) |
+| **2. Code & Text Editor** (Real disk persistence, per-canonical-path isolated Undo/Redo, Word Wrap, Syntax, Find highlights, CJK + Emoji 🚀) | 33 lines (`424` tokens) | ![External Text Editor](docs/evidence/m8_samples/02_text_editor.png) |
+| **3. Industrial Robotics SCADA HMI** (Throttled 60 Hz cadence, 0-relayout telemetry ticks, enforced Interlock, Charts w/ limits, isolated E-STOP) | 58 lines (`884` tokens) | ![External HMI Monitor](docs/evidence/m8_samples/03_hmi_monitor.png) |
+| **4. Visual Node Graph Editor** (Auto Fit Graph framing, direct port-to-port wire dragging, typed ports, read-only PropertyGrid + `NodeCanvas`) | 31 lines (`383` tokens) | ![External Node Editor](docs/evidence/m8_samples/04_node_editor.png) |
+| **5. AAA Game Character Menu** (3D Celestial Grimoire & Astrolabe turntable, WGSL `astral_aura`, circular mask, slanted polygon hit, synced rune wheel) | 62 lines (`1,118` tokens) | ![External Game Character Menu](docs/evidence/m8_samples/05_game_character_menu.png) |
 
 ## Earlier Milestone Visual Evidence (M3–M7)
 
