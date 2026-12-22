@@ -496,7 +496,8 @@ impl RuntimeCommandBus {
             RuntimeCommand::Call { .. }
             | RuntimeCommand::Choose { .. }
             | RuntimeCommand::Emit { .. }
-            | RuntimeCommand::Batch { .. } => {}
+            | RuntimeCommand::Batch { .. }
+            | RuntimeCommand::Host { .. } => {}
         }
 
         Ok(DispatchedCommand {

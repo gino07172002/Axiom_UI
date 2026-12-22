@@ -55,6 +55,23 @@ pub struct FileDialogRequest {
     pub title: String,
 }
 
+/// Non-dispatching hit-test query result (`B2`, `G-15`, `M10a`).
+///
+/// Allows embedded hosts (e.g. game engines, editors) to decide pointer ownership BEFORE
+/// dispatching input events, cleanly distinguishing interactive controls, opaque panel
+/// chrome that blocks 3D clicks, and transparent `ViewportHole` cutouts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiHitResult {
+    pub author_id: String,
+    pub kind: String,
+    /// True if the hit node is an interactive widget or carries an action/binding/handler.
+    pub interactive: bool,
+    /// True if the hit node should block pointer clicks from falling through to a 3D viewport.
+    pub blocks_pointer: bool,
+    /// True if the hit node is a transparent `ViewportHole` cutout.
+    pub viewport_hole: bool,
+}
+
 /// Read-only paint context delivered to `WidgetPaintProvider::emit_display_cmds_ctx` (`M8.1`, `M8.5`).
 pub struct WidgetPaintCtx<'a> {
     pub author_id: &'a str,
@@ -65,6 +82,8 @@ pub struct WidgetPaintCtx<'a> {
     pub hovered: bool,
     pub pressed: bool,
     pub focused: bool,
+    /// True only when focus was acquired via keyboard navigation (`:focus-visible`, `G-16`, `M10a`).
+    pub focus_visible: bool,
     pub disabled: bool,
     pub theme: &'a str,
     pub elapsed_time_s: f32,
@@ -321,6 +340,7 @@ pub struct UnifiedUiEngine {
     pub resolved_props: IndexMap<InstanceId, IndexMap<String, TypedValue>>,
     pub layout: LayoutOutput,
     pub hit_tree: Vec<HitNode>,
+    query_hit_tree: Vec<HitNode>,
     pub last_lifecycle: Vec<LifecycleEvent>,
     pub counters: UnifiedFrameCounters,
     pub elapsed_time_s: f32,
@@ -333,6 +353,9 @@ pub struct UnifiedUiEngine {
     active_press_chains: IndexMap<(u64, u32, PointerButton), Vec<InstanceId>>,
     id_to_node_index: IndexMap<InstanceId, Vec<usize>>,
     focus_order: Vec<InstanceId>,
+    focus_visible: bool,
+    last_focus_visible: bool,
+    last_pointer_down: Option<(u64, PointerButton, InstanceId, [f32; 2], u64)>,
     dirty_layout: bool,
     dirty_paint: bool,
     has_time_materials: bool,
@@ -372,6 +395,7 @@ impl UnifiedUiEngine {
             resolved_props: IndexMap::new(),
             layout: LayoutOutput::default(),
             hit_tree: Vec::new(),
+            query_hit_tree: Vec::new(),
             last_lifecycle: Vec::new(),
             counters: UnifiedFrameCounters::default(),
             elapsed_time_s: 0.0,
@@ -384,6 +408,9 @@ impl UnifiedUiEngine {
             active_press_chains: IndexMap::new(),
             id_to_node_index: IndexMap::new(),
             focus_order: Vec::new(),
+            focus_visible: false,
+            last_focus_visible: false,
+            last_pointer_down: None,
             dirty_layout: true,
             dirty_paint: true,
             has_time_materials: false,
@@ -541,7 +568,8 @@ impl UnifiedUiEngine {
         let overrides_changed = self.instance_overrides != self.last_overrides;
         let pseudo_changed = self.hovered != self.last_hovered
             || self.pressed != self.last_pressed
-            || self.instances.focus != self.last_focus;
+            || self.instances.focus != self.last_focus
+            || self.focus_visible != self.last_focus_visible;
 
         // Idle fast-path: ZERO evaluate_all, ZERO resolve, ZERO layout, ZERO paint!
         if !self.dirty_layout
@@ -603,24 +631,44 @@ impl UnifiedUiEngine {
 
         // Build paint-ordered hierarchical HitNode tree & DisplayList from the SAME resolved properties & layout!
         let mut dl = DisplayList::new(viewport.w, viewport.h, color_profile);
+        let mut bg_cmds = Vec::new();
+        let mut bg_hits = Vec::new();
+        let mut bg_query_hits = Vec::new();
+        let mut normal_cmds = Vec::new();
         let mut hit_nodes = Vec::new();
+        let mut query_hits = Vec::new();
         let mut overlay_cmds = Vec::new();
         let mut overlay_hits = Vec::new();
+        let mut overlay_query_hits = Vec::new();
         let mut uses_time_materials = false;
         self.emit_node_paint_and_hit(
             &self.template.root,
             &mut Vec::new(),
             color_profile,
             measurer,
-            &mut dl.commands,
+            true,
+            &mut bg_cmds,
+            &mut bg_hits,
+            &mut bg_query_hits,
+            &mut normal_cmds,
             &mut hit_nodes,
+            &mut query_hits,
             &mut overlay_cmds,
             &mut overlay_hits,
+            &mut overlay_query_hits,
             &mut uses_time_materials,
         );
+        dl.commands.extend(bg_cmds);
+        dl.commands.extend(normal_cmds);
         dl.commands.extend(overlay_cmds);
-        hit_nodes.extend(overlay_hits);
-        self.hit_tree = hit_nodes;
+        let mut all_hits = bg_hits;
+        all_hits.extend(hit_nodes);
+        all_hits.extend(overlay_hits);
+        let mut all_query_hits = bg_query_hits;
+        all_query_hits.extend(query_hits);
+        all_query_hits.extend(overlay_query_hits);
+        self.hit_tree = all_hits;
+        self.query_hit_tree = all_query_hits;
         self.has_time_materials = uses_time_materials;
         dl.validate()?;
 
@@ -633,6 +681,7 @@ impl UnifiedUiEngine {
             self.last_hovered = self.hovered.clone();
             self.last_pressed = self.pressed.clone();
             self.last_focus = self.instances.focus.clone();
+            self.last_focus_visible = self.focus_visible;
         }
         if overrides_changed {
             self.last_overrides = self.instance_overrides.clone();
@@ -699,8 +748,9 @@ impl UnifiedUiEngine {
                     self.dirty_paint = true;
                 }
             } else if kind == "pointerdown" {
-                if self.instances.focus.is_some() {
+                if self.instances.focus.is_some() || self.focus_visible {
                     let _ = self.instances.set_focus(None);
+                    self.focus_visible = false;
                     self.dirty_paint = true;
                 }
             } else if kind == "pointerup" || kind == "pointercancel" {
@@ -742,7 +792,19 @@ impl UnifiedUiEngine {
                 let chain = self.ancestor_chain(&target);
                 self.active_press_chains
                     .insert((surface_id, pointer_id, button), chain);
-                let _ = self.instances.set_focus(Some(target.clone()));
+                let target_focusable = !matches!(
+                    self.resolved_props
+                        .get(&target)
+                        .and_then(|p| p.get("focusable")),
+                    Some(TypedValue::Bool(false))
+                );
+                if target_focusable {
+                    let _ = self.instances.set_focus(Some(target.clone()));
+                } else {
+                    let _ = self.instances.set_focus(None);
+                }
+                // Pointer click never turns on keyboard `:focus-visible` ring (`G-16`, `M10a`)
+                self.focus_visible = false;
                 self.dirty_paint = true;
                 if button == PointerButton::Left {
                     self.gestures.pointer_down(
@@ -999,6 +1061,98 @@ impl UnifiedUiEngine {
                             .release_capture_on_surface(surface_id, pointer_id);
                     }
                 }
+            }
+        }
+
+        if kind == "pointerdown" {
+            let is_dbl =
+                self.last_pointer_down
+                    .as_ref()
+                    .is_some_and(|(ps, pb, pt, [px, py], pt_ms)| {
+                        *ps == surface_id
+                            && *pb == button
+                            && *pt == target
+                            && now_ms >= *pt_ms
+                            && now_ms.saturating_sub(*pt_ms) <= 400
+                            && (x - *px).hypot(y - *py) <= 6.0
+                    });
+            if is_dbl {
+                self.last_pointer_down = None;
+                // Deliver synthetic `doubleclick` to the same target widget if it handles it (`N3`, `M10a`)
+                if let Some(path) = self.id_to_node_index.get(&target).cloned() {
+                    if let Some(ir_node) = node_at_path(&self.template.root, &path).cloned() {
+                        if !is_node_disabled(&ir_node, self.resolved_props.get(&target)) {
+                            if let Some(provider) = self.widget_registry.get(&ir_node.kind).cloned()
+                            {
+                                let rect = self
+                                    .layout
+                                    .rects
+                                    .get(&target.author_id)
+                                    .copied()
+                                    .unwrap_or_default();
+                                let props = self
+                                    .resolved_props
+                                    .get_mut(&target)
+                                    .map(std::mem::take)
+                                    .unwrap_or_default();
+                                let clip_copy = self.clipboard_text.clone();
+                                let measurer = Arc::clone(&self.text_measurer);
+                                let mut state_buf =
+                                    self.instances.state(&target).cloned().unwrap_or_default();
+                                let mut wctx = WidgetEventCtx {
+                                    author_id: &target.author_id,
+                                    kind: &ir_node.kind,
+                                    rect,
+                                    props: &props,
+                                    state: &mut state_buf,
+                                    hovered: self.hovered.contains(&target),
+                                    pressed: self.pressed.contains(&target),
+                                    focused: self.instances.focus.as_ref() == Some(&target),
+                                    disabled: false,
+                                    press_matched: true,
+                                    bind_path: ir_node.bind.as_deref(),
+                                    action: ir_node.action.as_ref(),
+                                    clipboard_text: &clip_copy,
+                                    text_measurer: measurer.as_ref(),
+                                    emitted_actions: Vec::new(),
+                                    write_proposals: Vec::new(),
+                                    request_capture: None,
+                                    clipboard_write: None,
+                                    request_file_dialog: None,
+                                    dirty_layout: false,
+                                    dirty_paint: false,
+                                };
+                                let handled = provider.on_pointer_event(
+                                    &mut wctx,
+                                    "doubleclick",
+                                    button,
+                                    x,
+                                    y,
+                                );
+                                self.apply_widget_event_side_effects(
+                                    surface_id,
+                                    pointer_id,
+                                    &target,
+                                    wctx,
+                                    &mut staged_actions,
+                                    &mut staged_writes,
+                                    &mut outcome,
+                                );
+                                if let Some(slot) = self.resolved_props.get_mut(&target) {
+                                    *slot = props;
+                                }
+                                if let Some(live) = self.instances.nodes.get_mut(&target) {
+                                    live.state = state_buf;
+                                }
+                                if handled {
+                                    outcome.consumed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                self.last_pointer_down = Some((surface_id, button, target.clone(), [x, y], now_ms));
             }
         }
 
@@ -1413,6 +1567,105 @@ impl UnifiedUiEngine {
         Some(rect)
     }
 
+    /// Non-dispatching hit-test query at logical coordinate `(x, y)` (`B2`, `G-15`, `M10a`).
+    ///
+    /// Never mutates state or fires commands. Respects transforms, clips, scroll offsets,
+    /// `z_layer`, `pointer_events="none"`, opaque panels, and `ViewportHole` cutouts.
+    pub fn hit_test_query(&self, x: f32, y: f32) -> Option<UiHitResult> {
+        let mut root_hit = HitNode::new("__query_hit_root");
+        root_hit.children = self.query_hit_tree.clone();
+        let aid = hit_test(&root_hit, [x, y])?;
+        let inst_id = self
+            .id_to_node_index
+            .keys()
+            .find(|id| id.author_id == aid)
+            .cloned();
+        let Some(inst_id) = inst_id else {
+            return Some(UiHitResult {
+                author_id: aid,
+                kind: "Unknown".into(),
+                interactive: false,
+                blocks_pointer: true,
+                viewport_hole: false,
+            });
+        };
+        let path = self.id_to_node_index.get(&inst_id)?;
+        let ir_node = node_at_path(&self.template.root, path)?;
+        let props = self.resolved_props.get(&inst_id);
+        let is_hole = matches!(
+            props.and_then(|p| p.get("viewport_hole")),
+            Some(TypedValue::Bool(true))
+        ) || ir_node.flags.iter().any(|f| f == "viewport_hole");
+        let disabled = is_node_disabled(ir_node, props);
+        let interactive = !is_hole
+            && !disabled
+            && (self.widget_registry.contains(&ir_node.kind)
+                || ir_node.action.is_some()
+                || !ir_node.handlers.is_empty()
+                || !ir_node.behaviors.is_empty()
+                || ir_node.bind.is_some()
+                || ir_node.flags.iter().any(|f| f == "hit" || f == "focus"));
+        Some(UiHitResult {
+            author_id: aid,
+            kind: ir_node.kind.clone(),
+            interactive,
+            blocks_pointer: !is_hole,
+            viewport_hole: is_hole,
+        })
+    }
+
+    /// Return the currently focused node's author ID, if any (`N8`, `M10a`).
+    pub fn focused_author_id(&self) -> Option<&str> {
+        self.instances.focus.as_ref().map(|i| i.author_id.as_str())
+    }
+
+    /// Return `true` when focus is on a text-editing control (`Input` / `TextArea` / `NumberInput`)
+    /// so host single-key shortcuts can yield cleanly (`N8`, `M10a`).
+    pub fn is_text_input_focused(&self) -> bool {
+        let Some(ref fid) = self.instances.focus else {
+            return false;
+        };
+        let Some(path) = self.id_to_node_index.get(fid) else {
+            return false;
+        };
+        let Some(node) = node_at_path(&self.template.root, path) else {
+            return false;
+        };
+        matches!(node.kind.as_str(), "Input" | "TextArea" | "NumberInput")
+    }
+
+    /// Programmatically set or clear focus by author ID (`N8`, `M10a`).
+    pub fn set_focus_by_author(&mut self, author_id: Option<&str>, focus_visible: bool) -> bool {
+        match author_id {
+            None => {
+                let changed = self.instances.focus.is_some() || self.focus_visible;
+                let _ = self.instances.set_focus(None);
+                self.focus_visible = false;
+                if changed {
+                    self.dirty_paint = true;
+                }
+                changed
+            }
+            Some(aid) => {
+                let Some(id) = self.instance_id_by_author(aid) else {
+                    return false;
+                };
+                if matches!(
+                    self.resolved_props
+                        .get(&id)
+                        .and_then(|p| p.get("focusable")),
+                    Some(TypedValue::Bool(false))
+                ) {
+                    return false;
+                }
+                let _ = self.instances.set_focus(Some(id));
+                self.focus_visible = focus_visible;
+                self.dirty_paint = true;
+                true
+            }
+        }
+    }
+
     /// Determine the OS cursor icon name at logical coordinate `(x, y)` (`M8.1`).
     pub fn cursor_at(&self, x: f32, y: f32) -> &'static str {
         let Some(target) = self.hit_instance_at(x, y) else {
@@ -1566,6 +1819,10 @@ impl UnifiedUiEngine {
                         props.and_then(|p| p.get("disabled")),
                         Some(TypedValue::Bool(true))
                     )
+                    && !matches!(
+                        props.and_then(|p| p.get("focusable")),
+                        Some(TypedValue::Bool(false))
+                    )
             })
             .cloned()
             .collect();
@@ -1592,6 +1849,7 @@ impl UnifiedUiEngine {
         let _ = self
             .instances
             .set_focus(Some(visible_focusable[next].clone()));
+        self.focus_visible = true;
         self.dirty_paint = true;
     }
 
@@ -1909,10 +2167,16 @@ impl UnifiedUiEngine {
         path: &mut Vec<usize>,
         color_profile: ColorProfile,
         measurer: &dyn TextMeasurer,
+        parent_pointer_events: bool,
+        bg_cmds: &mut Vec<DisplayCmd>,
+        bg_hits: &mut Vec<HitNode>,
+        bg_query_hits: &mut Vec<HitNode>,
         cmds: &mut Vec<DisplayCmd>,
         hits: &mut Vec<HitNode>,
+        query_hits: &mut Vec<HitNode>,
         overlay_cmds: &mut Vec<DisplayCmd>,
         overlay_hits: &mut Vec<HitNode>,
+        overlay_query_hits: &mut Vec<HitNode>,
         uses_time_materials: &mut bool,
     ) {
         let inst_id = instance_id_for(&self.template.document_id, node, path);
@@ -1927,10 +2191,20 @@ impl UnifiedUiEngine {
         let Some(&rect) = self.layout.rects.get(&inst_id.author_id) else {
             return;
         };
+        let eff_pointer_events = match props.get("pointer_events") {
+            Some(TypedValue::Enum(s) | TypedValue::String(s)) if s == "none" => false,
+            Some(TypedValue::Enum(s) | TypedValue::String(s)) if s == "auto" => true,
+            _ => parent_pointer_events,
+        };
+        let z_layer = match props.get("z_layer") {
+            Some(TypedValue::Enum(s) | TypedValue::String(s)) => s.as_str(),
+            _ => "normal",
+        };
         let state = self.instances.state(&inst_id).unwrap_or(&empty);
         let hovered = self.hovered.contains(&inst_id);
         let pressed = self.pressed.contains(&inst_id);
         let focused = self.instances.focus.as_ref() == Some(&inst_id);
+        let focus_visible = focused && self.focus_visible;
         let disabled = is_node_disabled(node, Some(props));
 
         // Check transforms (`translate_x`, `translate_y`, `rotation`, `scale`, `scale_x`, `scale_y`)
@@ -2059,6 +2333,7 @@ impl UnifiedUiEngine {
         // Emit self commands into `self_cmds` and determine self hit shape
         let mut self_cmds = Vec::new();
         let mut self_hit_shape: Option<Shape> = None;
+        let mut self_query_shape: Option<Shape> = None;
 
         // 1. ViewportHole (transparent 3D swapchain cutout)
         let is_viewport_hole = matches!(props.get("viewport_hole"), Some(TypedValue::Bool(true)))
@@ -2068,6 +2343,15 @@ impl UnifiedUiEngine {
                 id: inst_id.author_id.clone(),
                 rect,
             });
+            if eff_pointer_events {
+                self_query_shape = Some(Shape::Rect {
+                    x: rect.x,
+                    y: rect.y,
+                    w: rect.w,
+                    h: rect.h,
+                    radius,
+                });
+            }
         }
 
         // 2. External RenderTexture surface (`DrawExternalSurface`)
@@ -2149,7 +2433,10 @@ impl UnifiedUiEngine {
                 let hit_shape = parsed_polygon
                     .clone()
                     .unwrap_or_else(|| provider.hit_shape_with_state(rect, props, state));
-                self_hit_shape = Some(hit_shape);
+                if eff_pointer_events {
+                    self_hit_shape = Some(hit_shape.clone());
+                    self_query_shape = Some(hit_shape);
+                }
                 let pctx = WidgetPaintCtx {
                     author_id: &inst_id.author_id,
                     kind: &node.kind,
@@ -2159,6 +2446,7 @@ impl UnifiedUiEngine {
                     hovered,
                     pressed,
                     focused,
+                    focus_visible,
                     disabled,
                     theme: &self.template.theme,
                     elapsed_time_s: self.elapsed_time_s,
@@ -2168,7 +2456,13 @@ impl UnifiedUiEngine {
                 provider.emit_display_cmds_ctx(&pctx, &mut self_cmds);
                 if let Some(ov_shape) = provider.overlay_hit_shape(rect, props, state) {
                     provider.emit_overlay_cmds_ctx(&pctx, overlay_cmds);
-                    overlay_hits.push(HitNode::new(inst_id.author_id.clone()).with_shape(ov_shape));
+                    if eff_pointer_events {
+                        overlay_hits.push(
+                            HitNode::new(inst_id.author_id.clone()).with_shape(ov_shape.clone()),
+                        );
+                        overlay_query_hits
+                            .push(HitNode::new(inst_id.author_id.clone()).with_shape(ov_shape));
+                    }
                 }
             } else {
                 let bg = props.get("background").and_then(|v| match v {
@@ -2223,7 +2517,8 @@ impl UnifiedUiEngine {
                     radius,
                 });
 
-                if bg.is_some() || stroke.is_some() || shadow.is_some() {
+                let has_opaque_chrome = bg.is_some() || stroke.is_some();
+                if has_opaque_chrome || shadow.is_some() {
                     self_cmds.push(DisplayCmd::DrawGeometry {
                         shape: geom_shape.clone(),
                         fill: bg,
@@ -2296,23 +2591,29 @@ impl UnifiedUiEngine {
                     || node.bind.is_some()
                     || parsed_polygon.is_some()
                     || node.flags.iter().any(|f| f == "hit" || f == "focus");
-                if interactive {
-                    self_hit_shape = Some(geom_shape);
+                if eff_pointer_events && interactive {
+                    self_hit_shape = Some(geom_shape.clone());
+                    self_query_shape = Some(geom_shape);
+                } else if eff_pointer_events && has_opaque_chrome && self_query_shape.is_none() {
+                    self_query_shape = Some(geom_shape);
                 }
             }
-        } else {
-            self_hit_shape = Some(parsed_polygon.unwrap_or(Shape::Rect {
+        } else if eff_pointer_events {
+            let s = parsed_polygon.unwrap_or(Shape::Rect {
                 x: rect.x,
                 y: rect.y,
                 w: rect.w,
                 h: rect.h,
                 radius,
-            }));
+            });
+            self_hit_shape = Some(s.clone());
+            self_query_shape = Some(s);
         }
 
         // Emit children recursively into child buffers
         let mut child_cmds = Vec::new();
         let mut child_hits = Vec::new();
+        let mut child_query_hits = Vec::new();
         for (i, ch) in node.children.iter().enumerate() {
             path.push(i);
             self.emit_node_paint_and_hit(
@@ -2320,10 +2621,16 @@ impl UnifiedUiEngine {
                 path,
                 color_profile,
                 measurer,
+                eff_pointer_events,
+                bg_cmds,
+                bg_hits,
+                bg_query_hits,
                 &mut child_cmds,
                 &mut child_hits,
+                &mut child_query_hits,
                 overlay_cmds,
                 overlay_hits,
+                overlay_query_hits,
                 uses_time_materials,
             );
             path.pop();
@@ -2365,23 +2672,31 @@ impl UnifiedUiEngine {
             combined_cmds
         };
 
+        // Route into target z-layer (`background`, `normal`, or `foreground`)
+        let (target_cmds, target_hits, target_query_hits) = match z_layer {
+            "background" => (bg_cmds, bg_hits, bg_query_hits),
+            "foreground" => (overlay_cmds, overlay_hits, overlay_query_hits),
+            _ => (cmds, hits, query_hits),
+        };
+
         // Wrap in Transform Group if needed
         if has_transform && !layered_cmds.is_empty() {
-            cmds.push(DisplayCmd::Group {
+            target_cmds.push(DisplayCmd::Group {
                 matrix: transform,
                 children: layered_cmds,
             });
         } else {
-            cmds.extend(layered_cmds);
+            target_cmds.extend(layered_cmds);
         }
 
         // Build matching hierarchical HitNode!
-        let mut hit_node = HitNode::new(inst_id.author_id);
+        let mut hit_node = HitNode::new(inst_id.author_id.clone());
+        hit_node.pointer_events = eff_pointer_events;
         if has_transform {
             hit_node.matrix = transform;
         }
-        if let Some(cshape) = clip_shape {
-            hit_node.clip = Some((cshape, FillRule::EvenOdd));
+        if let Some(ref cshape) = clip_shape {
+            hit_node.clip = Some((cshape.clone(), FillRule::EvenOdd));
         }
         if let Some(hshape) = self_hit_shape {
             hit_node.hit_shape = Some((hshape, FillRule::EvenOdd));
@@ -2397,7 +2712,32 @@ impl UnifiedUiEngine {
         }
         if hit_node.hit_shape.is_some() || !hit_node.children.is_empty() || hit_node.clip.is_some()
         {
-            hits.push(hit_node);
+            target_hits.push(hit_node);
+        }
+
+        // Build matching hierarchical Query HitNode (includes opaque panels & ViewportHole)!
+        let mut qhit = HitNode::new(inst_id.author_id);
+        qhit.pointer_events = eff_pointer_events;
+        if has_transform {
+            qhit.matrix = transform;
+        }
+        if let Some(cshape) = clip_shape {
+            qhit.clip = Some((cshape, FillRule::EvenOdd));
+        }
+        if let Some(qshape) = self_query_shape {
+            qhit.hit_shape = Some((qshape, FillRule::EvenOdd));
+        }
+        if has_scroll && !child_query_hits.is_empty() {
+            let mut scroll_group = HitNode::new("__scroll_offset");
+            scroll_group.matrix = Affine2D::translate(-scroll_x, -scroll_y);
+            scroll_group.pointer_events = false;
+            scroll_group.children = child_query_hits;
+            qhit.children = vec![scroll_group];
+        } else {
+            qhit.children = child_query_hits;
+        }
+        if qhit.hit_shape.is_some() || !qhit.children.is_empty() || qhit.clip.is_some() {
+            target_query_hits.push(qhit);
         }
     }
 }
@@ -2410,6 +2750,9 @@ pub fn apply_resolved_props_to_layout_style(
 ) {
     if let Some(TypedValue::Enum(alg) | TypedValue::String(alg)) = props.get("layout") {
         style.algorithm = alg.clone();
+    }
+    if let Some(TypedValue::Enum(dir) | TypedValue::String(dir)) = props.get("direction") {
+        style.rtl = dir == "rtl";
     }
     if let Some(TypedValue::Length(l)) = props.get("width") {
         style.width = *l;

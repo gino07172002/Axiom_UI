@@ -45,6 +45,14 @@ impl UiViewport {
     }
 }
 
+/// Texture sampling filter for uploaded UI images (`N10`, `M10a`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextureFilter {
+    #[default]
+    Linear,
+    Nearest,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct GpuFrameStats {
     pub draw_calls: u32,
@@ -58,6 +66,8 @@ pub struct GpuFrameStats {
     pub gpu_time_ms: Option<f64>,
     pub adapter_name: String,
     pub backend: String,
+    /// True when the renderer replayed cached GPU vertex/index buffers with zero shaping/tessellation (`B1`, `M10a`).
+    pub batch_cache_hit: bool,
 }
 
 #[repr(C)]
@@ -670,15 +680,49 @@ impl HeadlessGpuContext {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CachedDrawKind {
+    Solid {
+        premul: bool,
+    },
+    Glyph {
+        page_index: usize,
+    },
+    Image {
+        handle: ResourceHandle,
+        premul: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct CachedDrawOp {
+    kind: CachedDrawKind,
+    scissor: [u32; 4],
+    index_start: u32,
+    index_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct CachedBatchMeta {
+    viewport: UiViewport,
+    profile: ColorProfile,
+    textures_version: u64,
+    atlas_pages: usize,
+    atlas_entries: usize,
+    list: DisplayList,
+}
+
 /// Native `wgpu 24` GPU UI Renderer supporting solid/gradient/polygon shapes, glyph atlas,
 /// images, 9-slice, offscreen layers, alpha masks, blend modes, custom WGSL materials, and ExternalSurfaces.
 pub struct AxiomWgpuRenderer {
     target_format: wgpu::TextureFormat,
+    #[allow(dead_code)]
     globals_bgl: wgpu::BindGroupLayout,
     tex_bgl: wgpu::BindGroupLayout,
     composite_bgl: wgpu::BindGroupLayout,
     material_bgl: wgpu::BindGroupLayout,
     sampler_linear: wgpu::Sampler,
+    sampler_nearest: wgpu::Sampler,
     solid_pipeline: wgpu::RenderPipeline,
     solid_pipeline_premul: wgpu::RenderPipeline,
     glyph_pipeline: wgpu::RenderPipeline,
@@ -688,10 +732,24 @@ pub struct AxiomWgpuRenderer {
     materials: IndexMap<String, RegisteredMaterial>,
     glyph_atlas: GlyphAtlas,
     textures: IndexMap<ResourceHandle, RegisteredTexture>,
+    textures_version: u64,
+    next_auto_texture_id: u32,
     offscreen_pool: Vec<PooledOffscreen>,
     device_generation: u64,
     dummy_white_tex: wgpu::Texture,
     dummy_white_bg: wgpu::BindGroup,
+    // Persistent reusable GPU buffers + retained DisplayList batch cache (`B1`, `G-17`, `G-31`)
+    globals_buf: wgpu::Buffer,
+    globals_bg: wgpu::BindGroup,
+    globals_size_px: [u32; 2],
+    batch_vb: Option<wgpu::Buffer>,
+    batch_vb_cap: u64,
+    batch_ib: Option<wgpu::Buffer>,
+    batch_ib_cap: u64,
+    scratch_verts: Vec<UiVertex>,
+    scratch_indices: Vec<u32>,
+    cached_ops: Vec<CachedDrawOp>,
+    cached_batch_meta: Option<CachedBatchMeta>,
     pub last_stats: GpuFrameStats,
 }
 
@@ -807,6 +865,14 @@ impl AxiomWgpuRenderer {
             label: Some("axiom_ui_sampler"),
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+        let sampler_nearest = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("axiom_ui_sampler_nearest"),
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             ..Default::default()
@@ -1023,6 +1089,7 @@ impl AxiomWgpuRenderer {
 
         let glyph_atlas = GlyphAtlas::new(device, &tex_bgl, &sampler_linear);
 
+        // Fixed Rgba8Unorm 1x1 white fallback works with ANY render target format including HDR Rgba16Float (`G-19`, `B7`).
         let dummy_white_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("axiom_ui_dummy_white"),
             size: wgpu::Extent3d {
@@ -1033,7 +1100,7 @@ impl AxiomWgpuRenderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: target_format,
+            format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
@@ -1073,6 +1140,23 @@ impl AxiomWgpuRenderer {
             ],
         });
 
+        let globals_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("axiom_ui_globals_persistent"),
+            contents: bytemuck::bytes_of(&GlobalsUniform {
+                viewport_px: [1.0, 1.0],
+                _pad: [0.0, 0.0],
+            }),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let globals_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("axiom_ui_globals_bg_persistent"),
+            layout: &globals_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: globals_buf.as_entire_binding(),
+            }],
+        });
+
         let mut this = Self {
             target_format,
             globals_bgl,
@@ -1080,6 +1164,7 @@ impl AxiomWgpuRenderer {
             composite_bgl,
             material_bgl,
             sampler_linear,
+            sampler_nearest,
             solid_pipeline,
             solid_pipeline_premul,
             glyph_pipeline,
@@ -1089,10 +1174,23 @@ impl AxiomWgpuRenderer {
             materials: IndexMap::new(),
             glyph_atlas,
             textures: IndexMap::new(),
+            textures_version: 1,
+            next_auto_texture_id: 1_000_000,
             offscreen_pool: Vec::new(),
             device_generation: 1,
             dummy_white_tex,
             dummy_white_bg,
+            globals_buf,
+            globals_bg,
+            globals_size_px: [1, 1],
+            batch_vb: None,
+            batch_vb_cap: 0,
+            batch_ib: None,
+            batch_ib_cap: 0,
+            scratch_verts: Vec::with_capacity(2048),
+            scratch_indices: Vec::with_capacity(4096),
+            cached_ops: Vec::with_capacity(64),
+            cached_batch_meta: None,
             last_stats: GpuFrameStats::default(),
         };
         let _ = this.register_wgsl_material(device, "holo_sheen", DEFAULT_HOLO_MATERIAL_WGSL);
@@ -1104,10 +1202,75 @@ impl AxiomWgpuRenderer {
     }
 
     /// Notify renderer of GPU device loss/recreation (`P2.8`): increments `device_generation`
-    /// and clears pooled offscreen targets so stale handles fail preflight explicitly until rebound.
+    /// and clears pooled offscreen targets and cached GPU batches so stale handles fail preflight explicitly until rebound.
     pub fn on_device_recreated(&mut self) {
         self.device_generation += 1;
         self.offscreen_pool.clear();
+        self.cached_batch_meta = None;
+        self.cached_ops.clear();
+        self.batch_vb = None;
+        self.batch_vb_cap = 0;
+        self.batch_ib = None;
+        self.batch_ib_cap = 0;
+    }
+
+    /// Clear cached retained DisplayList GPU batches (next render rebuilds persistent buffers).
+    pub fn invalidate_cache(&mut self) {
+        self.cached_batch_meta = None;
+        self.cached_ops.clear();
+    }
+
+    /// Pre-warm glyph atlas & persistent vertex/index GPU buffers ahead of frame 0 (`B4`, `G-4`, `G-13`).
+    pub fn warm_up(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        fonts: &FontSystem,
+        preload_chars: Option<&str>,
+        dpi_scale: f32,
+    ) {
+        let chars = preload_chars.unwrap_or(
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 .,:/-+%()[]{}!?'\"·",
+        );
+        let scale = dpi_scale.clamp(0.5, 4.0);
+        for &logical_size in &[12.0f32, 14.0, 16.0, 18.0] {
+            for &weight in &[400u16, 600] {
+                let shaped =
+                    fonts.shape_text_styled(chars, "sans", logical_size, weight, None, scale);
+                let px_tenths = ((logical_size * scale) * 10.0).round().max(10.0) as u32;
+                let bold = weight >= 650;
+                for g in &shaped.glyphs {
+                    let key = AtlasKey {
+                        font_index: g.font_index,
+                        glyph_id: g.glyph_id,
+                        ch: g.ch,
+                        px_tenths,
+                        bold,
+                    };
+                    let _ = self.glyph_atlas.get_or_upload(
+                        device,
+                        queue,
+                        &self.tex_bgl,
+                        &self.sampler_linear,
+                        key,
+                        &g.raster,
+                    );
+                }
+            }
+        }
+        // Pre-allocate modest persistent vertex & index buffers so frame 0 does zero buffer creation.
+        self.ensure_batch_buffers(
+            device,
+            (2048 * std::mem::size_of::<UiVertex>()) as u64,
+            (4096 * std::mem::size_of::<u32>()) as u64,
+        );
+    }
+
+    /// Allocate a unique generation-checked `ResourceHandle` for host-managed images (`G-37`).
+    pub fn allocate_texture_handle(&mut self) -> ResourceHandle {
+        let id = self.next_auto_texture_id;
+        self.next_auto_texture_id = self.next_auto_texture_id.wrapping_add(1).max(1_000_000);
+        ResourceHandle::new(id, (self.device_generation as u32).max(1))
     }
 
     pub fn atlas_page_count(&self) -> usize {
@@ -1207,6 +1370,29 @@ impl AxiomWgpuRenderer {
         height: u32,
         rgba: &[u8],
     ) {
+        self.upload_rgba_texture_filtered(
+            device,
+            queue,
+            handle,
+            width,
+            height,
+            rgba,
+            TextureFilter::Linear,
+        );
+    }
+
+    /// Upload an RGBA8 image with explicit `TextureFilter` (`Linear` or `Nearest`, `N10`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_rgba_texture_filtered(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        handle: ResourceHandle,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        filter: TextureFilter,
+    ) {
         let format = if self.target_format.is_srgb() {
             wgpu::TextureFormat::Rgba8UnormSrgb
         } else {
@@ -1246,6 +1432,10 @@ impl AxiomWgpuRenderer {
             },
         );
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let sampler = match filter {
+            TextureFilter::Linear => &self.sampler_linear,
+            TextureFilter::Nearest => &self.sampler_nearest,
+        };
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("axiom_ui_image_bg"),
             layout: &self.tex_bgl,
@@ -1256,7 +1446,7 @@ impl AxiomWgpuRenderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler_linear),
+                    resource: wgpu::BindingResource::Sampler(sampler),
                 },
             ],
         });
@@ -1277,6 +1467,43 @@ impl AxiomWgpuRenderer {
                 min_sync_fence: 0,
             },
         );
+        self.textures_version = self.textures_version.wrapping_add(1);
+    }
+
+    /// Auto-allocate a `ResourceHandle` and upload straight or premultiplied RGBA8 pixels (`G-37`, `N10`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_rgba_auto(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        premultiplied_input: bool,
+        filter: TextureFilter,
+    ) -> ResourceHandle {
+        let handle = self.allocate_texture_handle();
+        if premultiplied_input {
+            let mut straight = Vec::with_capacity(rgba.len());
+            for px in rgba.as_chunks::<4>().0 {
+                let a = px[3];
+                if a == 0 || a == 255 {
+                    straight.extend_from_slice(px);
+                } else {
+                    let inv = 255.0 / a as f32;
+                    straight.push(((px[0] as f32 * inv).round().clamp(0.0, 255.0)) as u8);
+                    straight.push(((px[1] as f32 * inv).round().clamp(0.0, 255.0)) as u8);
+                    straight.push(((px[2] as f32 * inv).round().clamp(0.0, 255.0)) as u8);
+                    straight.push(a);
+                }
+            }
+            self.upload_rgba_texture_filtered(
+                device, queue, handle, width, height, &straight, filter,
+            );
+        } else {
+            self.upload_rgba_texture_filtered(device, queue, handle, width, height, rgba, filter);
+        }
+        handle
     }
 
     /// Bind an externally owned `wgpu::TextureView` (e.g., 3D scene RenderTexture — `REND-09`).
@@ -1338,10 +1565,13 @@ impl AxiomWgpuRenderer {
                 min_sync_fence,
             },
         );
+        self.textures_version = self.textures_version.wrapping_add(1);
     }
 
     pub fn release_texture(&mut self, handle: ResourceHandle) {
-        self.textures.shift_remove(&handle);
+        if self.textures.shift_remove(&handle).is_some() {
+            self.textures_version = self.textures_version.wrapping_add(1);
+        }
     }
 
     /// Preflight-validate all texture handles, external surfaces, device generations, sync fences,
@@ -1552,18 +1782,61 @@ impl AxiomWgpuRenderer {
         }
     }
 
-    /// Render a validated `DisplayList` into an existing `wgpu::Texture` (supports `LoadOp::Load`
-    /// for swapchain compositing over Axiom's 3D world or `LoadOp::Clear` for standalone surfaces).
+    fn ensure_globals(&mut self, queue: &wgpu::Queue, size_px: [u32; 2]) {
+        let w = size_px[0].max(1);
+        let h = size_px[1].max(1);
+        if self.globals_size_px != [w, h] {
+            let uniform = GlobalsUniform {
+                viewport_px: [w as f32, h as f32],
+                _pad: [0.0, 0.0],
+            };
+            queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&uniform));
+            self.globals_size_px = [w, h];
+        }
+    }
+
+    fn ensure_batch_buffers(&mut self, device: &wgpu::Device, need_vb: u64, need_ib: u64) {
+        let req_vb = need_vb.max(256).next_power_of_two();
+        if self.batch_vb.is_none() || self.batch_vb_cap < need_vb {
+            self.batch_vb = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("axiom_ui_persistent_vb"),
+                size: req_vb,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            self.batch_vb_cap = req_vb;
+        }
+        let req_ib = need_ib.max(256).next_power_of_two();
+        if self.batch_ib.is_none() || self.batch_ib_cap < need_ib {
+            self.batch_ib = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("axiom_ui_persistent_ib"),
+                size: req_ib,
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            self.batch_ib_cap = req_ib;
+        }
+    }
+
+    /// Encode a validated `DisplayList` directly into the host's `&mut wgpu::CommandEncoder`
+    /// and `&wgpu::TextureView` with ZERO internal `queue.submit` calls (`B1`, `B3`, `G-1`, `G-17`, `G-31`).
+    ///
+    /// Pass `backdrop_texture: Some(tex)` when the `DisplayList` uses `Layer` blend/backdrop effects
+    /// that must read back from the destination texture; simple HUDs and pure-opacity layers work
+    /// with `backdrop_texture: None`.
     #[allow(clippy::too_many_arguments)]
-    pub fn render_to_texture(
+    pub fn encode_to_view<'a>(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        target_texture: &wgpu::Texture,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        backdrop_texture: Option<&wgpu::Texture>,
         viewport: UiViewport,
         list: &DisplayList,
         fonts: &FontSystem,
         clear_color: Option<Color>,
+        timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'a>>,
     ) -> Result<GpuFrameStats, UiError> {
         list.validate()?;
         self.preflight_display_list(list)?;
@@ -1588,38 +1861,8 @@ impl AxiomWgpuRenderer {
             gpu_time_ms: None,
             adapter_name: self.last_stats.adapter_name.clone(),
             backend: self.last_stats.backend.clone(),
+            batch_cache_hit: false,
         };
-
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("axiom_ui_encoder"),
-        });
-
-        let target_view = target_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        if let Some(cc) = clear_color {
-            let cf = match effective_profile {
-                ColorProfile::SrgbCompatibility => cc.to_srgb_f32(),
-                ColorProfile::LinearPremultiplied => cc.to_linear_f32(),
-            };
-            let _rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("axiom_ui_clear"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &target_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: cf[0] as f64,
-                            g: cf[1] as f64,
-                            b: cf[2] as f64,
-                            a: cf[3] as f64,
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-        }
 
         let root_xform = Affine2D::translate(viewport.origin_px[0], viewport.origin_px[1]).compose(
             Affine2D::scale(viewport.scale_factor, viewport.scale_factor),
@@ -1629,25 +1872,616 @@ impl AxiomWgpuRenderer {
                 .scissor_px
                 .unwrap_or([0, 0, viewport.size_px[0], viewport.size_px[1]]);
 
-        self.render_cmds_into(
-            device,
-            queue,
-            &mut encoder,
-            target_texture,
-            viewport.size_px,
-            &list.commands,
-            effective_profile,
-            root_xform,
-            base_scissor,
-            fonts,
-            &mut stats,
-        )?;
+        self.ensure_globals(queue, viewport.size_px);
 
-        queue.submit(std::iter::once(encoder.finish()));
+        // Fast retained single-pass path: zero per-frame buffer creation, and when the DisplayList
+        // is unchanged, ZERO shaping, ZERO tessellation, and ZERO vertex uploads (`B1`, `G-17`, `G-31`).
+        if can_use_fast_batch(&list.commands, root_xform) {
+            let cache_hit = self.cached_batch_meta.as_ref().is_some_and(|m| {
+                m.viewport == viewport
+                    && m.profile == effective_profile
+                    && m.textures_version == self.textures_version
+                    && m.atlas_pages == self.glyph_atlas.pages.len()
+                    && m.atlas_entries == self.glyph_atlas.entries.len()
+                    && m.list == *list
+            });
+            if !cache_hit {
+                self.build_fast_batch(
+                    device,
+                    queue,
+                    viewport.size_px,
+                    &list.commands,
+                    effective_profile,
+                    root_xform,
+                    base_scissor,
+                    fonts,
+                );
+                self.cached_batch_meta = Some(CachedBatchMeta {
+                    viewport,
+                    profile: effective_profile,
+                    textures_version: self.textures_version,
+                    atlas_pages: self.glyph_atlas.pages.len(),
+                    atlas_entries: self.glyph_atlas.entries.len(),
+                    list: list.clone(),
+                });
+            } else {
+                stats.batch_cache_hit = true;
+            }
+            self.replay_fast_batch(
+                encoder,
+                target_view,
+                effective_profile,
+                clear_color,
+                timestamp_writes,
+                &mut stats,
+            );
+        } else {
+            if let Some(cc) = clear_color {
+                let cf = match effective_profile {
+                    ColorProfile::SrgbCompatibility => cc.to_srgb_f32(),
+                    ColorProfile::LinearPremultiplied => cc.to_linear_f32(),
+                };
+                let _rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("axiom_ui_clear"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: target_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                r: cf[0] as f64,
+                                g: cf[1] as f64,
+                                b: cf[2] as f64,
+                                a: cf[3] as f64,
+                            }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+            }
+            self.render_cmds_into(
+                device,
+                queue,
+                encoder,
+                target_view,
+                backdrop_texture,
+                viewport.size_px,
+                &list.commands,
+                effective_profile,
+                root_xform,
+                base_scissor,
+                fonts,
+                &mut stats,
+            )?;
+            let _ = timestamp_writes;
+        }
+
         stats.glyph_uploads = self.glyph_atlas.uploads_this_frame;
         stats.atlas_pages = self.glyph_atlas.pages.len() as u32;
         stats.cpu_encode_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.last_stats = stats.clone();
+        Ok(stats)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_fast_batch(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        size_px: [u32; 2],
+        cmds: &[DisplayCmd],
+        profile: ColorProfile,
+        world: Affine2D,
+        scissor: [u32; 4],
+        fonts: &FontSystem,
+    ) {
+        self.scratch_verts.clear();
+        self.scratch_indices.clear();
+        self.cached_ops.clear();
+        self.collect_fast_batch_cmds(device, queue, size_px, cmds, profile, world, scissor, fonts);
+
+        if !self.scratch_verts.is_empty() && !self.scratch_indices.is_empty() {
+            let need_vb = (self.scratch_verts.len() * std::mem::size_of::<UiVertex>()) as u64;
+            let need_ib = (self.scratch_indices.len() * std::mem::size_of::<u32>()) as u64;
+            self.ensure_batch_buffers(device, need_vb, need_ib);
+            if let Some(ref vb) = self.batch_vb {
+                queue.write_buffer(vb, 0, bytemuck::cast_slice(&self.scratch_verts));
+            }
+            if let Some(ref ib) = self.batch_ib {
+                queue.write_buffer(ib, 0, bytemuck::cast_slice(&self.scratch_indices));
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_fast_batch_cmds(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        size_px: [u32; 2],
+        cmds: &[DisplayCmd],
+        profile: ColorProfile,
+        world: Affine2D,
+        scissor: [u32; 4],
+        fonts: &FontSystem,
+    ) {
+        if scissor[2] == 0 || scissor[3] == 0 {
+            return;
+        }
+        let use_premul = profile == ColorProfile::LinearPremultiplied;
+        let record_range =
+            |ops: &mut Vec<CachedDrawOp>, kind: CachedDrawKind, start: u32, end: u32| {
+                let count = end.saturating_sub(start);
+                if count == 0 {
+                    return;
+                }
+                if let Some(last) = ops.last_mut() {
+                    if last.kind == kind
+                        && last.scissor == scissor
+                        && last.index_start + last.index_count == start
+                    {
+                        last.index_count += count;
+                        return;
+                    }
+                }
+                ops.push(CachedDrawOp {
+                    kind,
+                    scissor,
+                    index_start: start,
+                    index_count: count,
+                });
+            };
+
+        for cmd in cmds {
+            match cmd {
+                DisplayCmd::Group { matrix, children } => {
+                    let next_world = world.compose(*matrix);
+                    self.collect_fast_batch_cmds(
+                        device, queue, size_px, children, profile, next_world, scissor, fonts,
+                    );
+                }
+                DisplayCmd::Clip {
+                    shape, children, ..
+                } => {
+                    let bounds = world.transform_rect_bounds(shape.bounds());
+                    let next_sc = intersect_scissor(scissor, bounds, size_px);
+                    self.collect_fast_batch_cmds(
+                        device, queue, size_px, children, profile, world, next_sc, fonts,
+                    );
+                }
+                DisplayCmd::DrawGeometry {
+                    shape,
+                    fill,
+                    stroke,
+                    shadow,
+                    ..
+                } => {
+                    let idx_start = self.scratch_indices.len() as u32;
+                    if let Some(sh) = shadow {
+                        if sh.blur > 0.0 && sh.color.a > 0 {
+                            let rings = 3usize;
+                            for r in (1..=rings).rev() {
+                                let frac = r as f32 / rings as f32;
+                                let expand = sh.blur * 0.45 * frac;
+                                let alpha = ((sh.color.a as f32) * (0.28 / rings as f32))
+                                    .round()
+                                    .clamp(1.0, 255.0)
+                                    as u8;
+                                let sh_col = Color::rgba(sh.color.r, sh.color.g, sh.color.b, alpha);
+                                let sh_shape = expand_shape_for_shadow(shape, expand);
+                                let sh_xform =
+                                    world.compose(Affine2D::translate(sh.offset_x, sh.offset_y));
+                                tessellate_shape_fill(
+                                    &sh_shape,
+                                    sh_xform,
+                                    sh_col,
+                                    profile,
+                                    &mut self.scratch_verts,
+                                    &mut self.scratch_indices,
+                                );
+                            }
+                        }
+                    }
+                    if let Some(f) = fill {
+                        match f {
+                            PaintFill::Solid(c) => tessellate_shape_fill(
+                                shape,
+                                world,
+                                *c,
+                                profile,
+                                &mut self.scratch_verts,
+                                &mut self.scratch_indices,
+                            ),
+                            PaintFill::LinearGradient { rect, gradient } => {
+                                tessellate_gradient_fill(
+                                    shape,
+                                    *rect,
+                                    gradient,
+                                    world,
+                                    profile,
+                                    &mut self.scratch_verts,
+                                    &mut self.scratch_indices,
+                                );
+                            }
+                        }
+                    }
+                    if let Some(st) = stroke {
+                        let pts = shape.to_polygon_points(48);
+                        tessellate_polyline_stroke(
+                            &pts,
+                            true,
+                            st.width,
+                            world,
+                            st.color,
+                            profile,
+                            &mut self.scratch_verts,
+                            &mut self.scratch_indices,
+                        );
+                    }
+                    let idx_end = self.scratch_indices.len() as u32;
+                    record_range(
+                        &mut self.cached_ops,
+                        CachedDrawKind::Solid { premul: use_premul },
+                        idx_start,
+                        idx_end,
+                    );
+                }
+                DisplayCmd::DrawArc {
+                    cx,
+                    cy,
+                    r,
+                    start_deg,
+                    end_deg,
+                    stroke,
+                } => {
+                    let idx_start = self.scratch_indices.len() as u32;
+                    tessellate_arc_stroke(
+                        *cx,
+                        *cy,
+                        *r,
+                        *start_deg,
+                        *end_deg,
+                        stroke.width,
+                        world,
+                        stroke.color,
+                        profile,
+                        &mut self.scratch_verts,
+                        &mut self.scratch_indices,
+                    );
+                    let idx_end = self.scratch_indices.len() as u32;
+                    record_range(
+                        &mut self.cached_ops,
+                        CachedDrawKind::Solid { premul: use_premul },
+                        idx_start,
+                        idx_end,
+                    );
+                }
+                DisplayCmd::DrawLine {
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    stroke,
+                } => {
+                    let idx_start = self.scratch_indices.len() as u32;
+                    tessellate_polyline_stroke(
+                        &[[*x1, *y1], [*x2, *y2]],
+                        false,
+                        stroke.width,
+                        world,
+                        stroke.color,
+                        profile,
+                        &mut self.scratch_verts,
+                        &mut self.scratch_indices,
+                    );
+                    let idx_end = self.scratch_indices.len() as u32;
+                    record_range(
+                        &mut self.cached_ops,
+                        CachedDrawKind::Solid { premul: use_premul },
+                        idx_start,
+                        idx_end,
+                    );
+                }
+                DisplayCmd::DrawGlyphRun {
+                    font_family,
+                    text,
+                    x,
+                    y,
+                    size,
+                    weight,
+                    color,
+                    align,
+                    max_width,
+                    glyphs,
+                } => {
+                    let scale_est = world.determinant().abs().sqrt().max(0.5);
+                    let shaped = fonts.shape_text_styled(
+                        text,
+                        font_family,
+                        *size,
+                        *weight,
+                        *max_width,
+                        scale_est,
+                    );
+                    let anchor = world.transform_point([*x, *y]);
+                    let start_x = match align {
+                        TextAlign::Left => anchor[0],
+                        TextAlign::Center => anchor[0] - shaped.width * 0.5,
+                        TextAlign::Right => anchor[0] - shaped.width,
+                    };
+                    let baseline_y = anchor[1] + shaped.ascent * 0.35;
+                    let mut rgba = color_to_profile_rgba(*color, profile);
+                    if profile == ColorProfile::SrgbCompatibility {
+                        rgba = [
+                            rgba[0] * rgba[3],
+                            rgba[1] * rgba[3],
+                            rgba[2] * rgba[3],
+                            rgba[3],
+                        ];
+                    }
+                    let px_tenths = ((*size * scale_est) * 10.0).round().max(10.0) as u32;
+                    let bold = *weight >= 650;
+
+                    for (idx, g) in shaped.glyphs.iter().enumerate() {
+                        let key = AtlasKey {
+                            font_index: g.font_index,
+                            glyph_id: g.glyph_id,
+                            ch: g.ch,
+                            px_tenths,
+                            bold,
+                        };
+                        if let Some(reg) = self.glyph_atlas.get_or_upload(
+                            device,
+                            queue,
+                            &self.tex_bgl,
+                            &self.sampler_linear,
+                            key,
+                            &g.raster,
+                        ) {
+                            let idx_start = self.scratch_indices.len() as u32;
+                            let (ox, oy) = glyphs
+                                .get(idx)
+                                .map(|gi| (gi.x * scale_est, gi.y * scale_est))
+                                .unwrap_or((g.x, g.y));
+                            let gx = (start_x + ox + reg.offset_x).round();
+                            let gy = (baseline_y + oy + reg.offset_y).round();
+                            let base = self.scratch_verts.len() as u32;
+                            self.scratch_verts.push(UiVertex {
+                                pos: [gx, gy],
+                                uv: [reg.uv_min[0], reg.uv_min[1]],
+                                color: rgba,
+                            });
+                            self.scratch_verts.push(UiVertex {
+                                pos: [gx + reg.w, gy],
+                                uv: [reg.uv_max[0], reg.uv_min[1]],
+                                color: rgba,
+                            });
+                            self.scratch_verts.push(UiVertex {
+                                pos: [gx + reg.w, gy + reg.h],
+                                uv: [reg.uv_max[0], reg.uv_max[1]],
+                                color: rgba,
+                            });
+                            self.scratch_verts.push(UiVertex {
+                                pos: [gx, gy + reg.h],
+                                uv: [reg.uv_min[0], reg.uv_max[1]],
+                                color: rgba,
+                            });
+                            self.scratch_indices.extend_from_slice(&[
+                                base,
+                                base + 1,
+                                base + 2,
+                                base,
+                                base + 2,
+                                base + 3,
+                            ]);
+                            let idx_end = self.scratch_indices.len() as u32;
+                            record_range(
+                                &mut self.cached_ops,
+                                CachedDrawKind::Glyph {
+                                    page_index: reg.page_index,
+                                },
+                                idx_start,
+                                idx_end,
+                            );
+                        }
+                    }
+                }
+                DisplayCmd::DrawImage {
+                    texture,
+                    src_rect,
+                    dst_rect,
+                    tint,
+                    nine_slice,
+                } => {
+                    if let Some(tex) = self.textures.get(texture) {
+                        let tw = tex.width.max(1) as f32;
+                        let th = tex.height.max(1) as f32;
+                        let idx_start = self.scratch_indices.len() as u32;
+                        append_textured_quad_or_9slice_verts(
+                            tw,
+                            th,
+                            *src_rect,
+                            *dst_rect,
+                            *tint,
+                            nine_slice.as_ref(),
+                            world,
+                            profile,
+                            &mut self.scratch_verts,
+                            &mut self.scratch_indices,
+                        );
+                        let idx_end = self.scratch_indices.len() as u32;
+                        record_range(
+                            &mut self.cached_ops,
+                            CachedDrawKind::Image {
+                                handle: *texture,
+                                premul: profile == ColorProfile::LinearPremultiplied,
+                            },
+                            idx_start,
+                            idx_end,
+                        );
+                    }
+                }
+                DisplayCmd::DrawExternalSurface {
+                    surface,
+                    src_rect,
+                    dst_rect,
+                    color_profile,
+                    ..
+                } => {
+                    if let Some(tex) = self.textures.get(surface) {
+                        let tw = tex.width.max(1) as f32;
+                        let th = tex.height.max(1) as f32;
+                        let ext_profile = if self.target_format.is_srgb() {
+                            ColorProfile::LinearPremultiplied
+                        } else {
+                            *color_profile
+                        };
+                        let idx_start = self.scratch_indices.len() as u32;
+                        append_textured_quad_or_9slice_verts(
+                            tw,
+                            th,
+                            *src_rect,
+                            *dst_rect,
+                            Color::WHITE,
+                            None,
+                            world,
+                            ext_profile,
+                            &mut self.scratch_verts,
+                            &mut self.scratch_indices,
+                        );
+                        let idx_end = self.scratch_indices.len() as u32;
+                        record_range(
+                            &mut self.cached_ops,
+                            CachedDrawKind::Image {
+                                handle: *surface,
+                                premul: ext_profile == ColorProfile::LinearPremultiplied,
+                            },
+                            idx_start,
+                            idx_end,
+                        );
+                    }
+                }
+                DisplayCmd::Layer { .. }
+                | DisplayCmd::DrawMaterial { .. }
+                | DisplayCmd::ViewportHole { .. } => {}
+            }
+        }
+    }
+
+    fn replay_fast_batch<'a>(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        profile: ColorProfile,
+        clear_color: Option<Color>,
+        timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'a>>,
+        stats: &mut GpuFrameStats,
+    ) {
+        let load = if let Some(cc) = clear_color {
+            let cf = match profile {
+                ColorProfile::SrgbCompatibility => cc.to_srgb_f32(),
+                ColorProfile::LinearPremultiplied => cc.to_linear_f32(),
+            };
+            wgpu::LoadOp::Clear(wgpu::Color {
+                r: cf[0] as f64,
+                g: cf[1] as f64,
+                b: cf[2] as f64,
+                a: cf[3] as f64,
+            })
+        } else {
+            wgpu::LoadOp::Load
+        };
+        if self.cached_ops.is_empty() && clear_color.is_none() {
+            return;
+        }
+        let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("axiom_ui_batched_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes,
+            occlusion_query_set: None,
+        });
+        let (Some(ref vb), Some(ref ib)) = (&self.batch_vb, &self.batch_ib) else {
+            return;
+        };
+        rp.set_bind_group(0, &self.globals_bg, &[]);
+        rp.set_vertex_buffer(0, vb.slice(..));
+        rp.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+
+        for op in &self.cached_ops {
+            if op.scissor[2] == 0 || op.scissor[3] == 0 || op.index_count == 0 {
+                continue;
+            }
+            rp.set_scissor_rect(op.scissor[0], op.scissor[1], op.scissor[2], op.scissor[3]);
+            match op.kind {
+                CachedDrawKind::Solid { premul } => {
+                    rp.set_pipeline(if premul {
+                        &self.solid_pipeline_premul
+                    } else {
+                        &self.solid_pipeline
+                    });
+                }
+                CachedDrawKind::Glyph { page_index } => {
+                    rp.set_pipeline(&self.glyph_pipeline);
+                    rp.set_bind_group(1, self.glyph_atlas.page_bind_group(page_index), &[]);
+                }
+                CachedDrawKind::Image { handle, premul } => {
+                    let Some(tex) = self.textures.get(&handle) else {
+                        continue;
+                    };
+                    rp.set_pipeline(if premul {
+                        &self.image_pipeline_premul
+                    } else {
+                        &self.image_pipeline
+                    });
+                    rp.set_bind_group(1, &tex.bind_group, &[]);
+                }
+            }
+            rp.draw_indexed(op.index_start..(op.index_start + op.index_count), 0, 0..1);
+            stats.draw_calls += 1;
+            stats.triangles += op.index_count / 3;
+        }
+    }
+
+    /// Render a validated `DisplayList` into an existing `wgpu::Texture` (supports `LoadOp::Load`
+    /// for swapchain compositing over Axiom's 3D world or `LoadOp::Clear` for standalone surfaces).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_to_texture(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target_texture: &wgpu::Texture,
+        viewport: UiViewport,
+        list: &DisplayList,
+        fonts: &FontSystem,
+        clear_color: Option<Color>,
+    ) -> Result<GpuFrameStats, UiError> {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("axiom_ui_encoder"),
+        });
+        let target_view = target_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let stats = self.encode_to_view(
+            device,
+            queue,
+            &mut encoder,
+            &target_view,
+            Some(target_texture),
+            viewport,
+            list,
+            fonts,
+            clear_color,
+            None,
+        )?;
+        queue.submit(std::iter::once(encoder.finish()));
         Ok(stats)
     }
 
@@ -1657,7 +2491,8 @@ impl AxiomWgpuRenderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        target_tex: &wgpu::Texture,
+        target_view: &wgpu::TextureView,
+        target_tex: Option<&wgpu::Texture>,
         size_px: [u32; 2],
         cmds: &[DisplayCmd],
         profile: ColorProfile,
@@ -1666,22 +2501,7 @@ impl AxiomWgpuRenderer {
         fonts: &FontSystem,
         stats: &mut GpuFrameStats,
     ) -> Result<(), UiError> {
-        let globals_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("axiom_ui_globals"),
-            contents: bytemuck::bytes_of(&GlobalsUniform {
-                viewport_px: [size_px[0] as f32, size_px[1] as f32],
-                _pad: [0.0, 0.0],
-            }),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let globals_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("axiom_ui_globals_bg"),
-            layout: &self.globals_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: globals_buf.as_entire_binding(),
-            }],
-        });
+        self.ensure_globals(queue, size_px);
 
         let mut solid_verts: Vec<UiVertex> = Vec::new();
         let mut solid_indices: Vec<u32> = Vec::new();
@@ -1698,6 +2518,7 @@ impl AxiomWgpuRenderer {
                              stats: &mut GpuFrameStats,
                              solid_pipe: &wgpu::RenderPipeline,
                              glyph_pipe: &wgpu::RenderPipeline,
+                             globals_bg: &wgpu::BindGroup,
                              atlas_bg: &wgpu::BindGroup| {
             if solid_i.is_empty() && glyph_i.is_empty() {
                 return;
@@ -1709,7 +2530,6 @@ impl AxiomWgpuRenderer {
                 glyph_i.clear();
                 return;
             }
-            let view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
             if !solid_i.is_empty() {
                 let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("axiom_ui_solid_vb"),
@@ -1724,7 +2544,7 @@ impl AxiomWgpuRenderer {
                 let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("axiom_ui_solid_pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
+                        view: target_view,
                         resolve_target: None,
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Load,
@@ -1737,7 +2557,7 @@ impl AxiomWgpuRenderer {
                 });
                 rp.set_scissor_rect(scissor[0], scissor[1], scissor[2], scissor[3]);
                 rp.set_pipeline(solid_pipe);
-                rp.set_bind_group(0, &globals_bg, &[]);
+                rp.set_bind_group(0, globals_bg, &[]);
                 rp.set_vertex_buffer(0, vb.slice(..));
                 rp.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
                 rp.draw_indexed(0..solid_i.len() as u32, 0, 0..1);
@@ -1760,7 +2580,7 @@ impl AxiomWgpuRenderer {
                 let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("axiom_ui_glyph_pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
+                        view: target_view,
                         resolve_target: None,
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Load,
@@ -1773,7 +2593,7 @@ impl AxiomWgpuRenderer {
                 });
                 rp.set_scissor_rect(scissor[0], scissor[1], scissor[2], scissor[3]);
                 rp.set_pipeline(glyph_pipe);
-                rp.set_bind_group(0, &globals_bg, &[]);
+                rp.set_bind_group(0, globals_bg, &[]);
                 rp.set_bind_group(1, atlas_bg, &[]);
                 rp.set_vertex_buffer(0, vb.slice(..));
                 rp.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
@@ -1802,12 +2622,14 @@ impl AxiomWgpuRenderer {
                         stats,
                         active_solid_pipe,
                         &self.glyph_pipeline,
+                        &self.globals_bg,
                         self.glyph_atlas.page_bind_group(current_glyph_page),
                     );
                     self.render_cmds_into(
                         device,
                         queue,
                         encoder,
+                        target_view,
                         target_tex,
                         size_px,
                         children,
@@ -1832,6 +2654,7 @@ impl AxiomWgpuRenderer {
                         stats,
                         active_solid_pipe,
                         &self.glyph_pipeline,
+                        &self.globals_bg,
                         self.glyph_atlas.page_bind_group(current_glyph_page),
                     );
                     if let Shape::Rect { x, y, w, h, radius } = *shape {
@@ -1839,8 +2662,18 @@ impl AxiomWgpuRenderer {
                             let bounds = world.transform_rect_bounds(Rect::new(x, y, w, h));
                             let next_sc = intersect_scissor(scissor, bounds, size_px);
                             self.render_cmds_into(
-                                device, queue, encoder, target_tex, size_px, children, profile,
-                                world, next_sc, fonts, stats,
+                                device,
+                                queue,
+                                encoder,
+                                target_view,
+                                target_tex,
+                                size_px,
+                                children,
+                                profile,
+                                world,
+                                next_sc,
+                                fonts,
+                                stats,
                             )?;
                             continue;
                         }
@@ -1850,6 +2683,7 @@ impl AxiomWgpuRenderer {
                         device,
                         queue,
                         encoder,
+                        target_view,
                         target_tex,
                         size_px,
                         None,
@@ -1883,12 +2717,14 @@ impl AxiomWgpuRenderer {
                         stats,
                         active_solid_pipe,
                         &self.glyph_pipeline,
+                        &self.globals_bg,
                         self.glyph_atlas.page_bind_group(current_glyph_page),
                     );
                     self.render_offscreen_layer(
                         device,
                         queue,
                         encoder,
+                        target_view,
                         target_tex,
                         size_px,
                         *bounds,
@@ -1923,6 +2759,7 @@ impl AxiomWgpuRenderer {
                             stats,
                             active_solid_pipe,
                             &self.glyph_pipeline,
+                            &self.globals_bg,
                             self.glyph_atlas.page_bind_group(current_glyph_page),
                         );
                     }
@@ -2009,6 +2846,7 @@ impl AxiomWgpuRenderer {
                             stats,
                             active_solid_pipe,
                             &self.glyph_pipeline,
+                            &self.globals_bg,
                             self.glyph_atlas.page_bind_group(current_glyph_page),
                         );
                     }
@@ -2043,6 +2881,7 @@ impl AxiomWgpuRenderer {
                             stats,
                             active_solid_pipe,
                             &self.glyph_pipeline,
+                            &self.globals_bg,
                             self.glyph_atlas.page_bind_group(current_glyph_page),
                         );
                     }
@@ -2079,6 +2918,7 @@ impl AxiomWgpuRenderer {
                             stats,
                             active_solid_pipe,
                             &self.glyph_pipeline,
+                            &self.globals_bg,
                             self.glyph_atlas.page_bind_group(current_glyph_page),
                         );
                     }
@@ -2143,6 +2983,7 @@ impl AxiomWgpuRenderer {
                                         stats,
                                         active_sp,
                                         &self.glyph_pipeline,
+                                        &self.globals_bg,
                                         self.glyph_atlas.page_bind_group(current_glyph_page),
                                     );
                                 }
@@ -2202,13 +3043,14 @@ impl AxiomWgpuRenderer {
                         stats,
                         active_solid_pipe,
                         &self.glyph_pipeline,
+                        &self.globals_bg,
                         self.glyph_atlas.page_bind_group(current_glyph_page),
                     );
                     self.draw_textured_quad_or_9slice(
                         device,
                         encoder,
-                        target_tex,
-                        &globals_bg,
+                        target_view,
+                        &self.globals_bg,
                         *texture,
                         *src_rect,
                         *dst_rect,
@@ -2236,6 +3078,7 @@ impl AxiomWgpuRenderer {
                         stats,
                         active_solid_pipe,
                         &self.glyph_pipeline,
+                        &self.globals_bg,
                         self.glyph_atlas.page_bind_group(current_glyph_page),
                     );
                     let ext_profile = if self.target_format.is_srgb() {
@@ -2246,8 +3089,8 @@ impl AxiomWgpuRenderer {
                     self.draw_textured_quad_or_9slice(
                         device,
                         encoder,
-                        target_tex,
-                        &globals_bg,
+                        target_view,
+                        &self.globals_bg,
                         *surface,
                         *src_rect,
                         *dst_rect,
@@ -2274,6 +3117,7 @@ impl AxiomWgpuRenderer {
                         stats,
                         active_solid_pipe,
                         &self.glyph_pipeline,
+                        &self.globals_bg,
                         self.glyph_atlas.page_bind_group(current_glyph_page),
                     );
                     if let Some(mat) = self.materials.get(material_id) {
@@ -2326,12 +3170,10 @@ impl AxiomWgpuRenderer {
                                 .and_then(|h| self.textures.get(h))
                                 .map(|t| &t.bind_group)
                                 .unwrap_or(&self.dummy_white_bg);
-                            let view =
-                                target_tex.create_view(&wgpu::TextureViewDescriptor::default());
                             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                                 label: Some("axiom_ui_mat_pass"),
                                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                    view: &view,
+                                    view: target_view,
                                     resolve_target: None,
                                     ops: wgpu::Operations {
                                         load: wgpu::LoadOp::Load,
@@ -2376,6 +3218,7 @@ impl AxiomWgpuRenderer {
             stats,
             final_solid_pipe,
             &self.glyph_pipeline,
+            &self.globals_bg,
             self.glyph_atlas.page_bind_group(current_glyph_page),
         );
         Ok(())
@@ -2387,7 +3230,8 @@ impl AxiomWgpuRenderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        parent_tex: &wgpu::Texture,
+        parent_view: &wgpu::TextureView,
+        parent_tex: Option<&wgpu::Texture>,
         size_px: [u32; 2],
         bounds: Option<Rect>,
         opacity: f32,
@@ -2405,16 +3249,15 @@ impl AxiomWgpuRenderer {
         let w = size_px[0].max(1);
         let h = size_px[1].max(1);
         let layer_tex = self.acquire_offscreen(device, w, h, "axiom_ui_layer_offscreen", stats);
-        let backdrop_tex = self.acquire_offscreen(device, w, h, "axiom_ui_backdrop_copy", stats);
         stats.offscreen_layers += 1;
 
         // Clear layer_tex to transparent (0,0,0,0)
+        let layer_view = layer_tex.create_view(&wgpu::TextureViewDescriptor::default());
         {
-            let lv = layer_tex.create_view(&wgpu::TextureViewDescriptor::default());
             let _rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("axiom_ui_layer_clear"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &lv,
+                    view: &layer_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
@@ -2429,9 +3272,114 @@ impl AxiomWgpuRenderer {
 
         // Render isolated children into `layer_tex`
         self.render_cmds_into(
-            device, queue, encoder, &layer_tex, size_px, children, profile, world, scissor, fonts,
+            device,
+            queue,
+            encoder,
+            &layer_view,
+            Some(&layer_tex),
+            size_px,
+            children,
+            profile,
+            world,
+            scissor,
+            fonts,
             stats,
         )?;
+
+        // View-only pure-opacity Layer fast composite (no backdrop texture copy required — `B3`, `A5`)
+        if parent_tex.is_none()
+            && blend == BlendMode::SourceOver
+            && mask.is_none()
+            && filters.is_empty()
+        {
+            if scissor[2] > 0 && scissor[3] > 0 {
+                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("axiom_ui_layer_direct_bg"),
+                    layout: &self.tex_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&layer_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&self.sampler_linear),
+                        },
+                    ],
+                });
+                let a = opacity.clamp(0.0, 1.0);
+                let col = [a, a, a, a];
+                let wf = w as f32;
+                let hf = h as f32;
+                let verts = [
+                    UiVertex {
+                        pos: [0.0, 0.0],
+                        uv: [0.0, 0.0],
+                        color: col,
+                    },
+                    UiVertex {
+                        pos: [wf, 0.0],
+                        uv: [1.0, 0.0],
+                        color: col,
+                    },
+                    UiVertex {
+                        pos: [wf, hf],
+                        uv: [1.0, 1.0],
+                        color: col,
+                    },
+                    UiVertex {
+                        pos: [0.0, hf],
+                        uv: [0.0, 1.0],
+                        color: col,
+                    },
+                ];
+                let indices: [u32; 6] = [0, 1, 2, 0, 2, 3];
+                let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("axiom_ui_layer_direct_vb"),
+                    contents: bytemuck::cast_slice(&verts),
+                    usage: wgpu::BufferUsages::VERTEX,
+                });
+                let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("axiom_ui_layer_direct_ib"),
+                    contents: bytemuck::cast_slice(&indices),
+                    usage: wgpu::BufferUsages::INDEX,
+                });
+                let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("axiom_ui_layer_direct_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: parent_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                rp.set_scissor_rect(scissor[0], scissor[1], scissor[2], scissor[3]);
+                rp.set_pipeline(&self.image_pipeline_premul);
+                rp.set_bind_group(0, &self.globals_bg, &[]);
+                rp.set_bind_group(1, &bg, &[]);
+                rp.set_vertex_buffer(0, vb.slice(..));
+                rp.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                rp.draw_indexed(0..6, 0, 0..1);
+                stats.draw_calls += 1;
+                stats.triangles += 2;
+            }
+            self.release_offscreen(w, h, layer_tex);
+            return Ok(());
+        }
+
+        let Some(parent_tex) = parent_tex else {
+            self.release_offscreen(w, h, layer_tex);
+            return Err(UiError::code(
+                "backdrop_texture_required",
+                "Layer with blend/mask/filters requires backdrop_texture: Some(tex) in encode_to_view",
+            ));
+        };
+        let backdrop_tex = self.acquire_offscreen(device, w, h, "axiom_ui_backdrop_copy", stats);
 
         // Optional alpha mask pass (exact CPU coverage for Polygon/EvenOdd to guarantee winding parity)
         let mask_tex_opt = if let Some(mask_shape) = mask {
@@ -2486,8 +3434,8 @@ impl AxiomWgpuRenderer {
                     },
                 );
             } else {
+                let mv = mtex.create_view(&wgpu::TextureViewDescriptor::default());
                 {
-                    let mv = mtex.create_view(&wgpu::TextureViewDescriptor::default());
                     let _rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("axiom_ui_mask_clear"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2514,7 +3462,8 @@ impl AxiomWgpuRenderer {
                     device,
                     queue,
                     encoder,
-                    &mtex,
+                    &mv,
+                    Some(&mtex),
                     size_px,
                     &[mask_cmd],
                     profile,
@@ -2594,7 +3543,6 @@ impl AxiomWgpuRenderer {
             usage: wgpu::BufferUsages::UNIFORM,
         });
 
-        let layer_view = layer_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let mask_view = mask_tex_opt
             .as_ref()
             .unwrap_or(&self.dummy_white_tex)
@@ -2635,12 +3583,11 @@ impl AxiomWgpuRenderer {
             scissor
         };
 
-        let parent_view = parent_tex.create_view(&wgpu::TextureViewDescriptor::default());
         {
             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("axiom_ui_composite_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &parent_view,
+                    view: parent_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Load,
@@ -2680,7 +3627,7 @@ impl AxiomWgpuRenderer {
         &self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
-        target_tex: &wgpu::Texture,
+        target_view: &wgpu::TextureView,
         globals_bg: &wgpu::BindGroup,
         handle: ResourceHandle,
         src: Rect,
@@ -2698,131 +3645,22 @@ impl AxiomWgpuRenderer {
         if scissor[2] == 0 || scissor[3] == 0 {
             return;
         }
-        let rgba = color_to_profile_rgba(tint, profile);
         let tw = tex.width.max(1) as f32;
         let th = tex.height.max(1) as f32;
         let mut verts = Vec::new();
         let mut indices = Vec::new();
-
-        let mut push_quad = |sr: Rect, dr: Rect| {
-            if !sr.is_positive() || !dr.is_positive() {
-                return;
-            }
-            let (u0, v0, u1, v1) = if nine_slice.is_none()
-                && sr.x == 0.0
-                && sr.y == 0.0
-                && (sr.w - 1.0).abs() < 1e-4
-                && (sr.h - 1.0).abs() < 1e-4
-                && tw > 1.0
-                && th > 1.0
-            {
-                (0.0, 0.0, 1.0, 1.0)
-            } else {
-                (sr.x / tw, sr.y / th, sr.right() / tw, sr.bottom() / th)
-            };
-            let base = verts.len() as u32;
-            let p0 = world.transform_point([dr.x, dr.y]);
-            let p1 = world.transform_point([dr.right(), dr.y]);
-            let p2 = world.transform_point([dr.right(), dr.bottom()]);
-            let p3 = world.transform_point([dr.x, dr.bottom()]);
-            verts.push(UiVertex {
-                pos: p0,
-                uv: [u0, v0],
-                color: rgba,
-            });
-            verts.push(UiVertex {
-                pos: p1,
-                uv: [u1, v0],
-                color: rgba,
-            });
-            verts.push(UiVertex {
-                pos: p2,
-                uv: [u1, v1],
-                color: rgba,
-            });
-            verts.push(UiVertex {
-                pos: p3,
-                uv: [u0, v1],
-                color: rgba,
-            });
-            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
-        };
-
-        if let Some(ns) = nine_slice {
-            let [ml, mt, mr, mb] = ns.margins.map(|m| m as f32);
-            let sx = [src.x, src.x + ml, src.right() - mr, src.right()];
-            let sy = [src.y, src.y + mt, src.bottom() - mb, src.bottom()];
-            let scale_x = if ml + mr > dst.w {
-                dst.w / (ml + mr).max(1e-4)
-            } else {
-                1.0
-            };
-            let scale_y = if mt + mb > dst.h {
-                dst.h / (mt + mb).max(1e-4)
-            } else {
-                1.0
-            };
-            let dx = [
-                dst.x,
-                dst.x + ml * scale_x,
-                dst.right() - mr * scale_x,
-                dst.right(),
-            ];
-            let dy = [
-                dst.y,
-                dst.y + mt * scale_y,
-                dst.bottom() - mb * scale_y,
-                dst.bottom(),
-            ];
-            for row in 0..3 {
-                for col in 0..3 {
-                    if row == 1 && col == 1 && ns.center == NineSliceCenter::Hidden {
-                        continue;
-                    }
-                    let sr = Rect::new(
-                        sx[col],
-                        sy[row],
-                        (sx[col + 1] - sx[col]).max(0.0),
-                        (sy[row + 1] - sy[row]).max(0.0),
-                    );
-                    let dr = Rect::new(
-                        dx[col],
-                        dy[row],
-                        (dx[col + 1] - dx[col]).max(0.0),
-                        (dy[row + 1] - dy[row]).max(0.0),
-                    );
-                    if row == 1
-                        && col == 1
-                        && ns.center == NineSliceCenter::Tile
-                        && sr.is_positive()
-                    {
-                        let mut ty = dr.y;
-                        let mut rows_drawn = 0usize;
-                        while ty < dr.bottom() - 0.01 && rows_drawn < 256 {
-                            let tile_h = (dr.bottom() - ty).min(sr.h);
-                            let mut tx = dr.x;
-                            let mut cols_drawn = 0usize;
-                            while tx < dr.right() - 0.01 && cols_drawn < 256 {
-                                let tile_w = (dr.right() - tx).min(sr.w);
-                                push_quad(
-                                    Rect::new(sr.x, sr.y, tile_w, tile_h),
-                                    Rect::new(tx, ty, tile_w, tile_h),
-                                );
-                                tx += sr.w;
-                                cols_drawn += 1;
-                            }
-                            ty += sr.h;
-                            rows_drawn += 1;
-                        }
-                    } else {
-                        push_quad(sr, dr);
-                    }
-                }
-            }
-        } else {
-            push_quad(src, dst);
-        }
-
+        append_textured_quad_or_9slice_verts(
+            tw,
+            th,
+            src,
+            dst,
+            tint,
+            nine_slice,
+            world,
+            profile,
+            &mut verts,
+            &mut indices,
+        );
         if indices.is_empty() {
             return;
         }
@@ -2836,11 +3674,10 @@ impl AxiomWgpuRenderer {
             contents: bytemuck::cast_slice(&indices),
             usage: wgpu::BufferUsages::INDEX,
         });
-        let view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("axiom_ui_img_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &view,
+                view: target_view,
                 resolve_target: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Load,
@@ -2975,6 +3812,161 @@ pub fn readback_texture_rgba8(
     drop(data);
     readback.unmap();
     Ok(img)
+}
+
+fn can_use_fast_batch(cmds: &[DisplayCmd], world: Affine2D) -> bool {
+    for cmd in cmds {
+        match cmd {
+            DisplayCmd::Group { matrix, children } => {
+                if !can_use_fast_batch(children, world.compose(*matrix)) {
+                    return false;
+                }
+            }
+            DisplayCmd::Clip {
+                shape, children, ..
+            } => {
+                let axis_rect = matches!(shape, Shape::Rect { radius, .. } if *radius <= 0.01)
+                    && world.0[1].abs() < 1e-5
+                    && world.0[2].abs() < 1e-5;
+                if !axis_rect || !can_use_fast_batch(children, world) {
+                    return false;
+                }
+            }
+            DisplayCmd::Layer { .. } | DisplayCmd::DrawMaterial { .. } => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_textured_quad_or_9slice_verts(
+    tw: f32,
+    th: f32,
+    src: Rect,
+    dst: Rect,
+    tint: Color,
+    nine_slice: Option<&axiom_ui_core::NineSlice>,
+    world: Affine2D,
+    profile: ColorProfile,
+    verts: &mut Vec<UiVertex>,
+    indices: &mut Vec<u32>,
+) {
+    let rgba = color_to_profile_rgba(tint, profile);
+    let mut push_quad = |sr: Rect, dr: Rect| {
+        if !sr.is_positive() || !dr.is_positive() {
+            return;
+        }
+        let (u0, v0, u1, v1) = if nine_slice.is_none()
+            && sr.x == 0.0
+            && sr.y == 0.0
+            && (sr.w - 1.0).abs() < 1e-4
+            && (sr.h - 1.0).abs() < 1e-4
+            && tw > 1.0
+            && th > 1.0
+        {
+            (0.0, 0.0, 1.0, 1.0)
+        } else {
+            (sr.x / tw, sr.y / th, sr.right() / tw, sr.bottom() / th)
+        };
+        let base = verts.len() as u32;
+        let p0 = world.transform_point([dr.x, dr.y]);
+        let p1 = world.transform_point([dr.right(), dr.y]);
+        let p2 = world.transform_point([dr.right(), dr.bottom()]);
+        let p3 = world.transform_point([dr.x, dr.bottom()]);
+        verts.push(UiVertex {
+            pos: p0,
+            uv: [u0, v0],
+            color: rgba,
+        });
+        verts.push(UiVertex {
+            pos: p1,
+            uv: [u1, v0],
+            color: rgba,
+        });
+        verts.push(UiVertex {
+            pos: p2,
+            uv: [u1, v1],
+            color: rgba,
+        });
+        verts.push(UiVertex {
+            pos: p3,
+            uv: [u0, v1],
+            color: rgba,
+        });
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    };
+
+    if let Some(ns) = nine_slice {
+        let [ml, mt, mr, mb] = ns.margins.map(|m| m as f32);
+        let sx = [src.x, src.x + ml, src.right() - mr, src.right()];
+        let sy = [src.y, src.y + mt, src.bottom() - mb, src.bottom()];
+        let scale_x = if ml + mr > dst.w {
+            dst.w / (ml + mr).max(1e-4)
+        } else {
+            1.0
+        };
+        let scale_y = if mt + mb > dst.h {
+            dst.h / (mt + mb).max(1e-4)
+        } else {
+            1.0
+        };
+        let dx = [
+            dst.x,
+            dst.x + ml * scale_x,
+            dst.right() - mr * scale_x,
+            dst.right(),
+        ];
+        let dy = [
+            dst.y,
+            dst.y + mt * scale_y,
+            dst.bottom() - mb * scale_y,
+            dst.bottom(),
+        ];
+        for row in 0..3 {
+            for col in 0..3 {
+                if row == 1 && col == 1 && ns.center == NineSliceCenter::Hidden {
+                    continue;
+                }
+                let sr = Rect::new(
+                    sx[col],
+                    sy[row],
+                    (sx[col + 1] - sx[col]).max(0.0),
+                    (sy[row + 1] - sy[row]).max(0.0),
+                );
+                let dr = Rect::new(
+                    dx[col],
+                    dy[row],
+                    (dx[col + 1] - dx[col]).max(0.0),
+                    (dy[row + 1] - dy[row]).max(0.0),
+                );
+                if row == 1 && col == 1 && ns.center == NineSliceCenter::Tile && sr.is_positive() {
+                    let mut ty = dr.y;
+                    let mut rows_drawn = 0usize;
+                    while ty < dr.bottom() - 0.01 && rows_drawn < 256 {
+                        let tile_h = (dr.bottom() - ty).min(sr.h);
+                        let mut tx = dr.x;
+                        let mut cols_drawn = 0usize;
+                        while tx < dr.right() - 0.01 && cols_drawn < 256 {
+                            let tile_w = (dr.right() - tx).min(sr.w);
+                            push_quad(
+                                Rect::new(sr.x, sr.y, tile_w, tile_h),
+                                Rect::new(tx, ty, tile_w, tile_h),
+                            );
+                            tx += sr.w;
+                            cols_drawn += 1;
+                        }
+                        ty += sr.h;
+                        rows_drawn += 1;
+                    }
+                } else {
+                    push_quad(sr, dr);
+                }
+            }
+        }
+    } else {
+        push_quad(src, dst);
+    }
 }
 
 fn intersect_scissor(cur: [u32; 4], r: Rect, size_px: [u32; 2]) -> [u32; 4] {

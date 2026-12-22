@@ -183,6 +183,10 @@ pub enum RuntimeCommand {
         #[serde(default, skip_serializing_if = "Value::is_null")]
         value: Value,
     },
+    /// Host-owned UI action (e.g. `"save"`, `"load"`, `"quit"`) without faking a gameplay command (`A7`, `G-32`).
+    Host {
+        action: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -494,6 +498,8 @@ pub enum PanelLayout {
     Row,
     Grid,
     Stack,
+    /// Horizontal wrapping flow (`A1`, `G-40`, `doc.flow`).
+    Wrap,
 }
 
 fn is_column(l: &PanelLayout) -> bool {
@@ -740,7 +746,7 @@ pub struct UiUse {
     pub count: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct UiDocument {
     #[serde(default, skip_serializing_if = "is_false")]

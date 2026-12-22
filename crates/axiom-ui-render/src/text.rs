@@ -50,6 +50,7 @@ struct CosmicState {
     swash: SwashCache,
     font_id_map: HashMap<cosmic_text::fontdb::ID, usize>,
     raster_cache: HashMap<CacheKey, RasterizedGlyph>,
+    family_aliases: HashMap<String, String>,
     loaded_sources: usize,
 }
 
@@ -61,6 +62,7 @@ impl CosmicState {
             swash: SwashCache::new(),
             font_id_map: HashMap::new(),
             raster_cache: HashMap::new(),
+            family_aliases: HashMap::new(),
             loaded_sources,
         }
     }
@@ -91,32 +93,57 @@ impl FontSystem {
         }
     }
 
+    /// Build a `FontSystem` exclusively from host-provided `(alias, font_bytes)` entries without
+    /// touching OS font directories (fast, deterministic, background-thread safe — `B6`, `G-20`).
+    pub fn from_font_bytes(fonts: Vec<(String, Vec<u8>)>) -> Result<Self, String> {
+        let fs = Self::empty();
+        let mut first_family: Option<String> = None;
+        for (alias, bytes) in fonts {
+            let extracted = extract_ttf_family_name(&bytes);
+            if first_family.is_none() {
+                first_family = extracted;
+            }
+            fs.load_font_bytes_shared(&alias, bytes)?;
+        }
+        if let Some(fam) = first_family {
+            if let Ok(mut eng) = fs.state.lock() {
+                eng.fs.db_mut().set_sans_serif_family(&fam);
+                eng.fs.db_mut().set_serif_family(&fam);
+                eng.fs.db_mut().set_monospace_family(&fam);
+            }
+        }
+        Ok(fs)
+    }
+
     /// Load curated OS UI, Bold, CJK, Monospace, Emoji, and Arabic/Hebrew fonts quickly (~5ms)
-    /// without redistributing proprietary fonts (`REND-07`, `M8.1b`).
+    /// without redistributing proprietary fonts (`REND-07`, `M8.1b`, `G-20`).
     pub fn with_system_defaults() -> Self {
         let mut db = cosmic_text::fontdb::Database::new();
         let mut loaded = 0usize;
 
-        let candidates: &[&str] = &[
+        let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let win_fonts = Path::new(&windir).join("Fonts");
+        let win_files: &[&str] = &[
             // Windows UI Sans (Regular + Bold)
-            r"C:\Windows\Fonts\segoeui.ttf",
-            r"C:\Windows\Fonts\segoeuib.ttf",
-            r"C:\Windows\Fonts\arial.ttf",
-            r"C:\Windows\Fonts\arialbd.ttf",
+            "segoeui.ttf",
+            "segoeuib.ttf",
+            "arial.ttf",
+            "arialbd.ttf",
             // Windows CJK (Traditional Chinese, Japanese, Simplified Chinese)
-            r"C:\Windows\Fonts\msjh.ttc",
-            r"C:\Windows\Fonts\msjhbd.ttc",
-            r"C:\Windows\Fonts\meiryo.ttc",
-            r"C:\Windows\Fonts\YuGothR.ttc",
+            "msjh.ttc",
+            "msjhbd.ttc",
+            "meiryo.ttc",
+            "YuGothR.ttc",
             // Windows Monospace (Regular + Bold)
-            r"C:\Windows\Fonts\consola.ttf",
-            r"C:\Windows\Fonts\consolab.ttf",
-            r"C:\Windows\Fonts\CascadiaMono.ttf",
+            "consola.ttf",
+            "consolab.ttf",
+            "CascadiaMono.ttf",
             // Windows Emoji + BiDi / Arabic / Hebrew coverage
-            r"C:\Windows\Fonts\seguiemj.ttf",
-            r"C:\Windows\Fonts\tahoma.ttf",
-            r"C:\Windows\Fonts\georgia.ttf",
-            // Linux / macOS portable fallbacks
+            "seguiemj.ttf",
+            "tahoma.ttf",
+            "georgia.ttf",
+        ];
+        let unix_candidates: &[&str] = &[
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
@@ -131,16 +158,23 @@ impl FontSystem {
         let mut has_consolas = false;
         let mut has_dejavu_mono = false;
 
-        for path_str in candidates {
+        for fname in win_files {
+            let p = win_fonts.join(fname);
+            if p.exists() && db.load_font_file(&p).is_ok() {
+                loaded += 1;
+                if *fname == "segoeui.ttf" {
+                    has_segoe = true;
+                } else if *fname == "consola.ttf" {
+                    has_consolas = true;
+                }
+            }
+        }
+        for path_str in unix_candidates {
             let p = Path::new(path_str);
             if p.exists() && db.load_font_file(p).is_ok() {
                 loaded += 1;
-                if path_str.ends_with("segoeui.ttf") {
-                    has_segoe = true;
-                } else if path_str.ends_with("DejaVuSans.ttf") {
+                if path_str.ends_with("DejaVuSans.ttf") {
                     has_dejavu = true;
-                } else if path_str.ends_with("consola.ttf") {
-                    has_consolas = true;
                 } else if path_str.ends_with("DejaVuSansMono.ttf") {
                     has_dejavu_mono = true;
                 }
@@ -179,24 +213,110 @@ impl FontSystem {
                 swash: SwashCache::new(),
                 font_id_map: HashMap::new(),
                 raster_cache: HashMap::new(),
+                family_aliases: HashMap::new(),
                 loaded_sources: loaded,
             }),
         }
     }
 
-    pub fn load_font_bytes(&mut self, _family: &str, bytes: Vec<u8>) -> Result<usize, String> {
+    /// Register an explicit alias mapping a logical font ID (e.g. `ui.document` font ID)
+    /// to an installed font family name (`A8`, `G-22`).
+    pub fn register_family_alias(&self, alias: impl Into<String>, real_family: impl Into<String>) {
+        if let Ok(mut eng) = self.state.lock() {
+            eng.family_aliases.insert(alias.into(), real_family.into());
+        }
+    }
+
+    /// Thread-safe font bytes loader usable on a shared `Arc<FontSystem>` (`A8`, `B6`, `G-22`).
+    /// Automatically extracts the internal TTF/OTF family name and binds `family` as an alias!
+    pub fn load_font_bytes_shared(&self, family: &str, bytes: Vec<u8>) -> Result<usize, String> {
+        let extracted = extract_ttf_family_name(&bytes);
         ttf_parser::Face::parse(&bytes, 0).map_err(|e| format!("invalid font bytes: {e}"))?;
         let mut eng = self.state.lock().map_err(|_| "font lock poisoned")?;
         let before = eng.fs.db().faces().count();
         eng.fs.db_mut().load_font_data(bytes);
         let after = eng.fs.db().faces().count();
+        let resolved_name = extracted.or_else(|| {
+            eng.fs
+                .db()
+                .faces()
+                .last()
+                .and_then(|f| f.families.first().map(|(n, _)| n.clone()))
+        });
+        if !family.is_empty() {
+            if let Some(real_name) = resolved_name {
+                eng.family_aliases.insert(family.to_string(), real_name);
+            }
+        }
         eng.loaded_sources += 1;
         Ok(after.saturating_sub(before).max(1))
     }
 
+    pub fn load_font_bytes(&mut self, family: &str, bytes: Vec<u8>) -> Result<usize, String> {
+        self.load_font_bytes_shared(family, bytes)
+    }
+
     pub fn load_font_file(&mut self, family: &str, path: &Path) -> Result<usize, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-        self.load_font_bytes(family, bytes)
+        self.load_font_bytes_shared(family, bytes)
+    }
+
+    /// Resolve a logical font ID / alias to its effective font family name (`A8`, `G-22`).
+    pub fn resolve_alias(&self, family: &str) -> Option<String> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|g| g.family_aliases.get(family).cloned())
+    }
+
+    /// Check whether `ch` resolves to a real non-missing glyph (`glyph_id != 0`) through the
+    /// active font + system fallback chain (`N7`, replaces `egui::FontDefinitions` coverage check).
+    pub fn has_glyph(&self, font_family: &str, ch: char) -> bool {
+        if ch.is_whitespace() || ch.is_control() {
+            return true;
+        }
+        let Ok(mut eng) = self.state.lock() else {
+            return false;
+        };
+        if eng.fs.db().faces().next().is_none() {
+            return false;
+        }
+        let resolved = eng.family_aliases.get(font_family).cloned();
+        let fam = map_family(resolved.as_deref().unwrap_or(font_family));
+        let attrs = Attrs::new().family(fam);
+        let metrics = Metrics::new(16.0, 21.0);
+        let mut buf = CosmicBuffer::new(&mut eng.fs, metrics);
+        buf.set_wrap(Wrap::None);
+        let mut s = [0u8; 4];
+        let txt = ch.encode_utf8(&mut s);
+        buf.set_text(txt, &attrs, Shaping::Advanced, None);
+        buf.shape_until_scroll(&mut eng.fs, false);
+        buf.layout_runs()
+            .flat_map(|r| r.glyphs.iter())
+            .any(|g| g.glyph_id != 0)
+    }
+
+    /// Return unique non-whitespace characters in `text` that have no glyph in the active font
+    /// + fallback chain (`N7`).
+    pub fn find_missing_glyphs(&self, font_family: &str, text: &str) -> Vec<char> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut missing = Vec::new();
+        for ch in text.chars() {
+            if ch.is_whitespace() || ch.is_control() || !seen.insert(ch) {
+                continue;
+            }
+            if !self.has_glyph(font_family, ch) {
+                missing.push(ch);
+            }
+        }
+        missing
+    }
+
+    /// Pre-shape and pre-rasterize `chars` into the CPU swash cache ahead of frame 0 (`B4`).
+    pub fn preload_chars(&self, font_family: &str, logical_size: f32, dpi_scale: f32, chars: &str) {
+        if !chars.is_empty() {
+            let _ = self.shape_text_styled(chars, font_family, logical_size, 400, None, dpi_scale);
+        }
     }
 
     pub fn font_count(&self) -> usize {
@@ -276,7 +396,8 @@ impl FontSystem {
             return fallback_shape_boxes(text, px_size, line_height, max_width_logical, dpi_scale);
         }
 
-        let fam = map_family(font_family);
+        let resolved = eng.family_aliases.get(font_family).cloned();
+        let fam = map_family(resolved.as_deref().unwrap_or(font_family));
         let attrs = Attrs::new().family(fam).weight(Weight(weight));
         let metrics = Metrics::new(px_size, line_height);
 
@@ -370,7 +491,8 @@ impl FontSystem {
         if eng.fs.db().faces().next().is_none() {
             return fallback_cursor_x(text, clamped, logical_size);
         }
-        let fam = map_family(font_family);
+        let resolved = eng.family_aliases.get(font_family).cloned();
+        let fam = map_family(resolved.as_deref().unwrap_or(font_family));
         let attrs = Attrs::new().family(fam).weight(Weight(weight));
         let metrics = Metrics::new(logical_size.max(1.0), (logical_size * 1.32).ceil());
         let mut buffer = CosmicBuffer::new(&mut eng.fs, metrics);
@@ -428,7 +550,8 @@ impl FontSystem {
         if eng.fs.db().faces().next().is_none() {
             return (0, 0);
         }
-        let fam = map_family(font_family);
+        let resolved = eng.family_aliases.get(font_family).cloned();
+        let fam = map_family(resolved.as_deref().unwrap_or(font_family));
         let attrs = Attrs::new().family(fam).weight(Weight(weight));
         let metrics = Metrics::new(logical_size.max(1.0), (logical_size * 1.32).ceil());
         let mut buffer = CosmicBuffer::new(&mut eng.fs, metrics);
@@ -455,6 +578,30 @@ impl FontSystem {
     pub fn cache_len(&self) -> usize {
         self.state.lock().map(|g| g.raster_cache.len()).unwrap_or(0)
     }
+}
+
+fn extract_ttf_family_name(bytes: &[u8]) -> Option<String> {
+    let face = ttf_parser::Face::parse(bytes, 0).ok()?;
+    let mut fallback: Option<String> = None;
+    for name in face.names() {
+        let nid = name.name_id;
+        if nid != ttf_parser::name_id::TYPOGRAPHIC_FAMILY && nid != ttf_parser::name_id::FAMILY {
+            continue;
+        }
+        if let Some(s) = name.to_string() {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if nid == ttf_parser::name_id::TYPOGRAPHIC_FAMILY {
+                return Some(trimmed.to_string());
+            }
+            if fallback.is_none() {
+                fallback = Some(trimmed.to_string());
+            }
+        }
+    }
+    fallback
 }
 
 fn map_family(font_family: &str) -> Family<'_> {
@@ -620,8 +767,48 @@ impl TextMeasurer for FontSystem {
         font_size: f32,
         max_width: Option<f32>,
     ) -> (f32, f32) {
-        let shaped = self.shape_text_styled(text, font_family, font_size, 400, max_width, 1.0);
-        (shaped.width.ceil(), shaped.height.ceil())
+        let px_size = font_size.max(1.0);
+        let line_height = (px_size * 1.32).ceil().max(px_size + 2.0);
+        if text.is_empty() {
+            return (0.0, line_height);
+        }
+        let Ok(mut eng) = self.state.lock() else {
+            return axiom_ui_core::HeuristicTextMeasurer.measure_text(
+                text,
+                font_family,
+                font_size,
+                max_width,
+            );
+        };
+        if eng.fs.db().faces().next().is_none() {
+            return axiom_ui_core::HeuristicTextMeasurer.measure_text(
+                text,
+                font_family,
+                font_size,
+                max_width,
+            );
+        }
+        let resolved = eng.family_aliases.get(font_family).cloned();
+        let fam = map_family(resolved.as_deref().unwrap_or(font_family));
+        let attrs = Attrs::new().family(fam).weight(Weight(400));
+        let metrics = Metrics::new(px_size, line_height);
+        let mut buffer = CosmicBuffer::new(&mut eng.fs, metrics);
+        buffer.set_wrap(if max_width.is_some() {
+            Wrap::WordOrGlyph
+        } else {
+            Wrap::None
+        });
+        buffer.set_size(max_width.map(|w| w.max(px_size)), None);
+        buffer.set_text(text, &attrs, Shaping::Advanced, None);
+        buffer.shape_until_scroll(&mut eng.fs, false);
+
+        let mut max_line_w = 0.0f32;
+        let mut last_bottom = line_height;
+        for run in buffer.layout_runs() {
+            max_line_w = max_line_w.max(run.line_w);
+            last_bottom = last_bottom.max(run.line_top + run.line_height);
+        }
+        (max_line_w.ceil(), last_bottom.max(line_height).ceil())
     }
 
     fn cursor_x_for_byte(

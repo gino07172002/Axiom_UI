@@ -204,6 +204,7 @@ impl Catalog {
         for l in [
             "flex_row",
             "flex_column",
+            "flex_wrap",
             "grid",
             "stack",
             "block",
@@ -1254,6 +1255,50 @@ impl Catalog {
             animation: AnimationSupport::None,
             dirty: DirtyFlags::PAINT,
         });
+        c.reg_prop(PropertySpec {
+            id: "pointer_events".into(),
+            aliases: vec![],
+            value_type: ValueType::Enum(vec!["auto".into(), "none".into()]),
+            default: TypedValue::Enum("auto".into()),
+            inherited: true,
+            validator: PropertyValidator::Any,
+            animation: AnimationSupport::None,
+            dirty: DirtyFlags::HIT,
+        });
+        c.reg_prop(PropertySpec {
+            id: "z_layer".into(),
+            aliases: vec![],
+            value_type: ValueType::Enum(vec![
+                "background".into(),
+                "normal".into(),
+                "foreground".into(),
+            ]),
+            default: TypedValue::Enum("normal".into()),
+            inherited: false,
+            validator: PropertyValidator::Any,
+            animation: AnimationSupport::None,
+            dirty: DirtyFlags::PAINT | DirtyFlags::HIT,
+        });
+        c.reg_prop(PropertySpec {
+            id: "focusable".into(),
+            aliases: vec![],
+            value_type: ValueType::Bool,
+            default: TypedValue::Bool(true),
+            inherited: false,
+            validator: PropertyValidator::Any,
+            animation: AnimationSupport::None,
+            dirty: DirtyFlags::HIT,
+        });
+        c.reg_prop(PropertySpec {
+            id: "direction".into(),
+            aliases: vec![],
+            value_type: ValueType::Enum(vec!["ltr".into(), "rtl".into()]),
+            default: TypedValue::Enum("ltr".into()),
+            inherited: false,
+            validator: PropertyValidator::Any,
+            animation: AnimationSupport::None,
+            dirty: DirtyFlags::LAYOUT,
+        });
 
         // --- Standard Built-In Node Kinds (extensible via `register_node_kind`) ---
         type KindRow<'a> = (
@@ -1274,6 +1319,7 @@ impl Catalog {
                 Some("flex_column"),
             ),
             ("Screen", None, Some("window"), true, false, Some("stack")),
+            ("Overlay", None, Some("group"), true, false, Some("stack")),
             (
                 "Column",
                 None,
@@ -1283,6 +1329,14 @@ impl Catalog {
                 Some("flex_column"),
             ),
             ("Row", None, Some("group"), true, false, Some("flex_row")),
+            (
+                "WrapRow",
+                None,
+                Some("group"),
+                true,
+                false,
+                Some("flex_wrap"),
+            ),
             ("Grid", None, Some("grid"), true, false, Some("grid")),
             ("Stack", None, Some("group"), true, false, Some("stack")),
             (

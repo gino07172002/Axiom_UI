@@ -122,6 +122,9 @@ pub struct LayoutStyle {
     pub offset_x: f32,
     pub offset_y: f32,
     pub visible: bool,
+    /// Right-to-left horizontal flow for `flex_row` / `flex_wrap` (`M10a`).
+    #[serde(default)]
+    pub rtl: bool,
     /// Optional explicit directed constraint dependencies (checked for cycles in `LAY-01`).
     pub constraint_deps: Vec<String>,
 }
@@ -147,6 +150,7 @@ impl Default for LayoutStyle {
             offset_x: 0.0,
             offset_y: 0.0,
             visible: true,
+            rtl: false,
             constraint_deps: Vec::new(),
         }
     }
@@ -234,10 +238,16 @@ impl TextMeasurer for HeuristicTextMeasurer {
                 lines += 1;
                 continue;
             }
-            let adv = if ch as u32 > 0x2E7F {
-                font_size * 1.0
+            let adv = if ch.is_ascii_whitespace()
+                || matches!(
+                    ch,
+                    '.' | ',' | ':' | ';' | '/' | '-' | '|' | '·' | '!' | 'i' | 'l'
+                ) {
+                font_size * 0.30
+            } else if ch as u32 > 0x2E7F {
+                font_size * 0.96
             } else {
-                font_size * 0.56
+                font_size * 0.52
             };
             if let Some(mw) = max_width {
                 if line_w + adv > mw && line_w > 0.0 {
@@ -538,6 +548,7 @@ fn measure_node(
                 let max_h: f32 = child_sizes.iter().map(|(_, h)| *h).fold(0.0, f32::max);
                 (sum_w, max_h)
             }
+            "flex_wrap" => measure_flex_wrap(node, inner_max_w, &child_sizes),
             "flex_column" | "scroll" | "dock" => {
                 let vis_cnt = node.children.iter().filter(|c| c.style.visible).count();
                 let gaps = if vis_cnt > 1 {
@@ -650,6 +661,9 @@ fn arrange_node(
         "flex_row" => {
             arrange_flex(node, inner, true, &child_sizes, registry, measured, rects)?;
         }
+        "flex_wrap" => {
+            arrange_flex_wrap(node, inner, &child_sizes, registry, measured, rects)?;
+        }
         "flex_column" | "scroll" | "dock" => {
             arrange_flex(node, inner, false, &child_sizes, registry, measured, rects)?;
         }
@@ -687,6 +701,160 @@ fn arrange_node(
                 arrange_node(c, cr, registry, measured, rects)?;
             }
         }
+    }
+    Ok(())
+}
+
+fn measure_flex_wrap(node: &LayoutNode, max_w: f32, child_sizes: &[(f32, f32)]) -> (f32, f32) {
+    let gap = node.style.gap;
+    let limit = if max_w.is_finite() && max_w > 0.0 {
+        max_w
+    } else {
+        f32::INFINITY
+    };
+    let mut line_w = 0.0f32;
+    let mut line_h = 0.0f32;
+    let mut max_line_w = 0.0f32;
+    let mut total_h = 0.0f32;
+    let mut lines = 0usize;
+
+    for (c, &(cw, ch)) in node.children.iter().zip(child_sizes) {
+        if !c.style.visible {
+            continue;
+        }
+        let need_w = if line_w > 0.0 { line_w + gap + cw } else { cw };
+        if line_w > 0.0 && need_w > limit + 0.5 {
+            max_line_w = max_line_w.max(line_w);
+            total_h += line_h;
+            lines += 1;
+            line_w = cw;
+            line_h = ch;
+        } else {
+            line_w = need_w;
+            line_h = line_h.max(ch);
+        }
+    }
+    if line_w > 0.0 || line_h > 0.0 {
+        max_line_w = max_line_w.max(line_w);
+        total_h += line_h;
+        lines += 1;
+    }
+    if lines > 1 {
+        total_h += gap * (lines - 1) as f32;
+    }
+    (max_line_w, total_h)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn arrange_flex_wrap(
+    node: &LayoutNode,
+    inner: Rect,
+    child_sizes: &[(f32, f32)],
+    registry: &LayoutRegistry,
+    measured: &IndexMap<String, (f32, f32)>,
+    rects: &mut IndexMap<String, Rect>,
+) -> Result<(), UiError> {
+    let s = &node.style;
+    let gap = s.gap;
+    let limit = inner.w.max(0.0);
+
+    // Group visible children into wrapped rows
+    type WrapRowLine = (Vec<(usize, f32, f32)>, f32, f32);
+    let mut rows: Vec<WrapRowLine> = Vec::new();
+    let mut cur_row: Vec<(usize, f32, f32)> = Vec::new();
+    let mut row_w = 0.0f32;
+    let mut row_h = 0.0f32;
+
+    for (i, c) in node.children.iter().enumerate() {
+        if !c.style.visible {
+            continue;
+        }
+        let cw = resolve_dim(c.style.width, inner.w, c.style.min_width, c.style.max_width)
+            .unwrap_or(child_sizes[i].0)
+            .min(limit.max(child_sizes[i].0));
+        let ch = resolve_dim(
+            c.style.height,
+            inner.h,
+            c.style.min_height,
+            c.style.max_height,
+        )
+        .unwrap_or(child_sizes[i].1);
+        let need_w = if cur_row.is_empty() {
+            cw
+        } else {
+            row_w + gap + cw
+        };
+        if !cur_row.is_empty() && need_w > limit + 0.5 {
+            rows.push((std::mem::take(&mut cur_row), row_w, row_h));
+            row_w = cw;
+            row_h = ch;
+            cur_row.push((i, cw, ch));
+        } else {
+            row_w = need_w;
+            row_h = row_h.max(ch);
+            cur_row.push((i, cw, ch));
+        }
+    }
+    if !cur_row.is_empty() {
+        rows.push((cur_row, row_w, row_h));
+    }
+
+    let mut y = inner.y;
+    for (row_items, rw, rh) in rows {
+        let leftover = (inner.w - rw).max(0.0);
+        let (start_x, step_gap) = match s.justify {
+            JustifyContent::Start => (0.0, gap),
+            JustifyContent::Center => (leftover * 0.5, gap),
+            JustifyContent::End => (leftover, gap),
+            JustifyContent::SpaceBetween => {
+                if row_items.len() > 1 {
+                    (0.0, gap + leftover / (row_items.len() - 1) as f32)
+                } else {
+                    (0.0, gap)
+                }
+            }
+            JustifyContent::SpaceAround => {
+                let pad = leftover / (row_items.len() as f32 * 2.0);
+                (pad, gap + pad * 2.0)
+            }
+        };
+        if s.rtl {
+            let mut right_cursor = inner.right() - start_x;
+            for (idx, cw, ch) in row_items {
+                let c = &node.children[idx];
+                let x = right_cursor - cw;
+                let cy = match s.align {
+                    AlignItems::Start | AlignItems::Stretch => y,
+                    AlignItems::Center => y + (rh - ch) * 0.5,
+                    AlignItems::End => y + (rh - ch),
+                };
+                let eff_h = if s.align == AlignItems::Stretch {
+                    rh
+                } else {
+                    ch
+                };
+                arrange_node(c, Rect::new(x, cy, cw, eff_h), registry, measured, rects)?;
+                right_cursor = x - step_gap;
+            }
+        } else {
+            let mut x = inner.x + start_x;
+            for (idx, cw, ch) in row_items {
+                let c = &node.children[idx];
+                let cy = match s.align {
+                    AlignItems::Start | AlignItems::Stretch => y,
+                    AlignItems::Center => y + (rh - ch) * 0.5,
+                    AlignItems::End => y + (rh - ch),
+                };
+                let eff_h = if s.align == AlignItems::Stretch {
+                    rh
+                } else {
+                    ch
+                };
+                arrange_node(c, Rect::new(x, cy, cw, eff_h), registry, measured, rects)?;
+                x += cw + step_gap;
+            }
+        }
+        y += rh + gap;
     }
     Ok(())
 }

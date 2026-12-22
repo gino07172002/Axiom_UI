@@ -480,6 +480,7 @@ impl WidgetPaintProvider for ButtonWidget {
             hovered: false,
             pressed: false,
             focused: false,
+            focus_visible: false,
             disabled: false,
             theme: "Studio",
             elapsed_time_s: 0.0,
@@ -502,7 +503,7 @@ impl WidgetPaintProvider for ButtonWidget {
         } else {
             base_bg
         };
-        let border_col = if ctx.focused {
+        let border_col = if ctx.focus_visible {
             pal.accent_hover
         } else {
             prop_color(ctx.props, "border")
@@ -539,7 +540,7 @@ impl WidgetPaintProvider for ButtonWidget {
             fill: Some(fill),
             stroke: Some(StrokeStyle {
                 color: border_col,
-                width: if ctx.focused { 1.5 } else { 1.0 },
+                width: if ctx.focus_visible { 1.5 } else { 1.0 },
             }),
             shadow: None,
             antialias: true,
@@ -682,6 +683,7 @@ impl WidgetPaintProvider for CheckboxWidget {
             hovered: false,
             pressed: false,
             focused: false,
+            focus_visible: false,
             disabled: false,
             theme: "Studio",
             elapsed_time_s: 0.0,
@@ -720,7 +722,7 @@ impl WidgetPaintProvider for CheckboxWidget {
                 th * 0.5,
                 Some(PaintFill::Solid(track_col)),
                 Some(StrokeStyle {
-                    color: if ctx.focused {
+                    color: if ctx.focus_visible {
                         pal.accent_hover
                     } else {
                         pal.border
@@ -773,12 +775,12 @@ impl WidgetPaintProvider for CheckboxWidget {
                     pal.input_bg
                 })),
                 Some(StrokeStyle {
-                    color: if ctx.focused || checked {
+                    color: if ctx.focus_visible || checked {
                         pal.accent_hover
                     } else {
                         pal.border_strong
                     },
-                    width: if ctx.focused { 1.5 } else { 1.0 },
+                    width: if ctx.focus_visible { 1.5 } else { 1.0 },
                 }),
                 None,
             );
@@ -908,6 +910,7 @@ impl WidgetPaintProvider for RadioButtonWidget {
             hovered: false,
             pressed: false,
             focused: false,
+            focus_visible: false,
             disabled: false,
             theme: "Studio",
             elapsed_time_s: 0.0,
@@ -926,7 +929,7 @@ impl WidgetPaintProvider for RadioButtonWidget {
             shape: Shape::circle(cx, cy, 8.0),
             fill: Some(PaintFill::Solid(pal.input_bg)),
             stroke: Some(StrokeStyle {
-                color: if selected || ctx.focused {
+                color: if selected || ctx.focus_visible {
                     pal.accent_hover
                 } else {
                     pal.border_strong
@@ -1066,6 +1069,7 @@ impl WidgetPaintProvider for SliderWidget {
             hovered: false,
             pressed: false,
             focused: false,
+            focus_visible: false,
             disabled: false,
             theme: "Studio",
             elapsed_time_s: 0.0,
@@ -1114,7 +1118,7 @@ impl WidgetPaintProvider for SliderWidget {
             shape: Shape::circle(thumb_x, cy, if ctx.pressed { 8.0 } else { 7.0 }),
             fill: Some(PaintFill::Solid(Color::WHITE)),
             stroke: Some(StrokeStyle {
-                color: if ctx.focused || ctx.pressed {
+                color: if ctx.focus_visible || ctx.pressed {
                     pal.accent_hover
                 } else {
                     pal.accent
@@ -1405,6 +1409,7 @@ impl WidgetPaintProvider for InputWidget {
             hovered: false,
             pressed: false,
             focused: false,
+            focus_visible: false,
             disabled: false,
             theme: "Studio",
             elapsed_time_s: 0.0,
@@ -2102,6 +2107,7 @@ impl WidgetPaintProvider for TextAreaWidget {
             hovered: false,
             pressed: false,
             focused: false,
+            focus_visible: false,
             disabled: false,
             theme: "Studio",
             elapsed_time_s: 0.0,
@@ -2821,6 +2827,7 @@ impl WidgetPaintProvider for ComboBoxWidget {
             hovered: false,
             pressed: false,
             focused: false,
+            focus_visible: false,
             disabled: false,
             theme: "Studio",
             elapsed_time_s: 0.0,
@@ -2994,6 +3001,7 @@ impl WidgetPaintProvider for ListBoxWidget {
             hovered: false,
             pressed: false,
             focused: false,
+            focus_visible: false,
             disabled: false,
             theme: "Studio",
             elapsed_time_s: 0.0,
@@ -3156,6 +3164,7 @@ impl WidgetPaintProvider for ScrollViewWidget {
             hovered: false,
             pressed: false,
             focused: false,
+            focus_visible: false,
             disabled: false,
             theme: "Studio",
             elapsed_time_s: 0.0,
@@ -3296,6 +3305,7 @@ impl WidgetPaintProvider for TreeViewWidget {
             hovered: false,
             pressed: false,
             focused: false,
+            focus_visible: false,
             disabled: false,
             theme: "Studio",
             elapsed_time_s: 0.0,
@@ -3817,6 +3827,7 @@ impl WidgetPaintProvider for TableViewWidget {
             hovered: false,
             pressed: false,
             focused: false,
+            focus_visible: false,
             disabled: false,
             theme: "Studio",
             elapsed_time_s: 0.0,
@@ -4294,6 +4305,7 @@ impl WidgetPaintProvider for PropertyGridWidget {
             hovered: false,
             pressed: false,
             focused: false,
+            focus_visible: false,
             disabled: false,
             theme: "Studio",
             elapsed_time_s: 0.0,
@@ -4731,6 +4743,7 @@ impl WidgetPaintProvider for MenuBarWidget {
             hovered: false,
             pressed: false,
             focused: false,
+            focus_visible: false,
             disabled: false,
             theme: "Studio",
             elapsed_time_s: 0.0,
@@ -4875,6 +4888,7 @@ impl WidgetPaintProvider for ContextMenuWidget {
             hovered: false,
             pressed: false,
             focused: false,
+            focus_visible: false,
             disabled: false,
             theme: "Studio",
             elapsed_time_s: 0.0,
@@ -5022,6 +5036,7 @@ impl WidgetPaintProvider for TabGroupWidget {
             hovered: false,
             pressed: false,
             focused: false,
+            focus_visible: false,
             disabled: false,
             theme: "Studio",
             elapsed_time_s: 0.0,
@@ -5184,6 +5199,7 @@ impl WidgetPaintProvider for SplitterWidget {
             hovered: false,
             pressed: false,
             focused: false,
+            focus_visible: false,
             disabled: false,
             theme: "Studio",
             elapsed_time_s: 0.0,
@@ -5268,6 +5284,7 @@ impl WidgetPaintProvider for DialogWidget {
             hovered: false,
             pressed: false,
             focused: false,
+            focus_visible: false,
             disabled: false,
             theme: "Studio",
             elapsed_time_s: 0.0,
@@ -5423,6 +5440,7 @@ impl WidgetPaintProvider for ChromeBarWidget {
             hovered: false,
             pressed: false,
             focused: false,
+            focus_visible: false,
             disabled: false,
             theme: "Studio",
             elapsed_time_s: 0.0,
@@ -5508,6 +5526,7 @@ impl WidgetPaintProvider for ProgressWidget {
             hovered: false,
             pressed: false,
             focused: false,
+            focus_visible: false,
             disabled: false,
             theme: "Studio",
             elapsed_time_s: 0.0,
@@ -5593,6 +5612,7 @@ impl WidgetPaintProvider for BadgeWidget {
             hovered: false,
             pressed: false,
             focused: false,
+            focus_visible: false,
             disabled: false,
             theme: "Studio",
             elapsed_time_s: 0.0,
@@ -5659,6 +5679,7 @@ impl WidgetPaintProvider for DividerWidget {
             hovered: false,
             pressed: false,
             focused: false,
+            focus_visible: false,
             disabled: false,
             theme: "Studio",
             elapsed_time_s: 0.0,
@@ -5748,6 +5769,7 @@ impl WidgetPaintProvider for ColorPickerWidget {
             hovered: false,
             pressed: false,
             focused: false,
+            focus_visible: false,
             disabled: false,
             theme: "Studio",
             elapsed_time_s: 0.0,
@@ -5902,6 +5924,7 @@ impl WidgetPaintProvider for FilePickerWidget {
             hovered: false,
             pressed: false,
             focused: false,
+            focus_visible: false,
             disabled: false,
             theme: "Studio",
             elapsed_time_s: 0.0,
@@ -6087,6 +6110,7 @@ impl WidgetPaintProvider for ChartWidget {
             hovered: false,
             pressed: false,
             focused: false,
+            focus_visible: false,
             disabled: false,
             theme: "Studio",
             elapsed_time_s: 0.0,
@@ -6341,6 +6365,7 @@ impl WidgetPaintProvider for DonutWidget {
             hovered: false,
             pressed: false,
             focused: false,
+            focus_visible: false,
             disabled: false,
             theme: "Studio",
             elapsed_time_s: 0.0,

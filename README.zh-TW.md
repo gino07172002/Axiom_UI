@@ -22,8 +22,14 @@ Axiom UI 將三大類產品目標統一在**同一套強型別 UI IR、單一保
 
 ```toml
 [dependencies]
-axiom-ui = { git = "https://github.com/gino07172002/Axiom_UI" }
+# 完整桌面 SDK（Standalone winit + Embedded wgpu + Headless）
+axiom-ui = { git = "https://github.com/gino07172002/Axiom_UI", tag = "v0.10.0-m10a" }
+
+# 輕量嵌入 / 無頭模式（不含 winit / rfd / arboard 依賴！）
+# axiom-ui = { git = "https://github.com/gino07172002/Axiom_UI", tag = "v0.10.0-m10a", default-features = false }
 ```
+
+> **嵌入 `wgpu 24` 與遊戲引擎整合（`v0.10.0-m10a`）**：`UiSession` 支援 `prepare(...)`（預熱管線與字形圖集，實測 release 第 0 幀 `2.04 ms`）、`encode_to_view(...)`（直接錄進宿主 `&mut wgpu::CommandEncoder`、`&wgpu::TextureView` 與選配 GPU timestamp writes，內建持久化 GPU Buffer 與 `DisplayList` 繪製快取，實測 release 快取重播平均 `0.11 ms`）、無派送 `hit_test(surface_id, x, y)`、HDR `Rgba16Float` 目標、跨裝置自動重建（`release_gpu_resources`）、共用 `App::fonts(Arc<FontSystem>)`、無外框 `Overlay` 根節點、`WrapRow`、`pointer_events=none` 與 `:focus-visible`。
 
 ```rust
 use axiom_ui::App;

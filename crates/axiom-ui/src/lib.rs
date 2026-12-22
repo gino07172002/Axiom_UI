@@ -45,6 +45,7 @@ use anyhow::{anyhow, Context, Result};
 use indexmap::IndexMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(feature = "desktop")]
 use std::time::Duration;
 
 // ============================================================================
@@ -60,19 +61,98 @@ pub use axiom_ui_core::{
     FileDialogRequest, FillRule, FilterOp, FrameInputOutcome, GradientStop, HeuristicTextMeasurer,
     Insets, KeyModifiers, LayoutNode, LayoutRegistry, LayoutStyle, Length, LinearGradient,
     NodeKindSpec, PaintFill, PointerButton, PropValue, Rect, ResourceHandle, Shape, SkinDef,
-    SkinSlotDef, SourceSpan, StrokeStyle, TextAlign, TextMeasurer, TypedValue, UiError, UiKeyEvent,
-    UnifiedFrameCounters, UnifiedUiEngine, ValueType, WidgetEventCtx, WidgetPaintCtx,
-    WidgetPaintProvider, WidgetPaintRegistry, SCHEMA_VERSION,
+    SkinSlotDef, SourceSpan, StrokeStyle, TextAlign, TextMeasurer, TypedValue, UiError,
+    UiHitResult, UiKeyEvent, UnifiedFrameCounters, UnifiedUiEngine, ValueType, WidgetEventCtx,
+    WidgetPaintCtx, WidgetPaintProvider, WidgetPaintRegistry, SCHEMA_VERSION,
 };
+#[cfg(feature = "desktop")]
 pub use axiom_ui_platform::{
     accesskit, build_accesskit_update_from_core, run_standalone_window, ClipboardService,
     FileDialogService, FrameMetrics, StandaloneUiApp, UiNavEvent,
 };
 pub use axiom_ui_render::{
     validate_wgsl_material, AxiomWgpuRenderer, CpuImage, FontSystem, GpuFrameStats,
-    HeadlessGpuContext, UiViewport, DEFAULT_HOLO_MATERIAL_WGSL,
+    HeadlessGpuContext, TextureFilter, UiViewport, DEFAULT_HOLO_MATERIAL_WGSL,
 };
+
+#[cfg(not(feature = "desktop"))]
+mod embedded_platform_stubs {
+    use std::path::PathBuf;
+
+    /// Lightweight in-memory clipboard service used when compiled with `--no-default-features` (`G-14`, `B7`).
+    #[derive(Debug, Default, Clone)]
+    pub struct ClipboardService {
+        text: String,
+    }
+
+    impl ClipboardService {
+        pub fn new() -> Self {
+            Self::default()
+        }
+
+        pub fn new_memory_only() -> Self {
+            Self::default()
+        }
+
+        pub fn get_text(&mut self) -> String {
+            self.text.clone()
+        }
+
+        pub fn set_text(&mut self, text: String) -> Result<(), String> {
+            self.text = text;
+            Ok(())
+        }
+    }
+
+    /// Lightweight mockable file dialog service used when compiled without `desktop` (`rfd`, `G-14`, `B7`).
+    #[derive(Debug, Default, Clone)]
+    pub struct FileDialogService {
+        mock_queue: Vec<Option<PathBuf>>,
+    }
+
+    impl FileDialogService {
+        pub fn native() -> Self {
+            Self::default()
+        }
+
+        pub fn mock(paths: Vec<Option<PathBuf>>) -> Self {
+            Self { mock_queue: paths }
+        }
+
+        pub fn push_mock_response(&mut self, path: Option<PathBuf>) {
+            self.mock_queue.push(path);
+        }
+
+        pub fn pick_file(&mut self, _title: &str) -> Option<PathBuf> {
+            if self.mock_queue.is_empty() {
+                None
+            } else {
+                self.mock_queue.remove(0)
+            }
+        }
+
+        pub fn pick_folder(&mut self, _title: &str) -> Option<PathBuf> {
+            self.pick_file("")
+        }
+
+        pub fn save_file(&mut self, _title: &str, _default_name: Option<&str>) -> Option<PathBuf> {
+            self.pick_file("")
+        }
+    }
+
+    /// Live frame timing & DPI metrics (`G-14`, `B7`).
+    #[derive(Debug, Clone, Copy)]
+    pub struct FrameMetrics {
+        pub fps: f32,
+        pub frame_time_ms: f32,
+        pub dpi_scale: f32,
+        pub frame_index: u64,
+    }
+}
+
 pub use axiom_ui_widgets::{register_standard_widgets, PathLayout, RadialLayout};
+#[cfg(not(feature = "desktop"))]
+pub use embedded_platform_stubs::{ClipboardService, FileDialogService, FrameMetrics};
 pub use indexmap;
 pub use serde_json;
 pub use wgpu;
@@ -356,8 +436,10 @@ pub struct App {
     on_state_change: Option<StateChangeHandler>,
     on_tick: Option<TickHandler>,
     tick_interval_ms: Option<f64>,
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     on_file_drop: Option<FileDropHandler>,
     strict_contracts: bool,
+    shared_fonts: Option<Arc<FontSystem>>,
 }
 
 impl Default for App {
@@ -388,7 +470,15 @@ impl App {
             tick_interval_ms: None,
             on_file_drop: None,
             strict_contracts: false,
+            shared_fonts: None,
         }
+    }
+
+    /// Share a pre-loaded or host-built `Arc<FontSystem>` across sessions to avoid redundant disk
+    /// font loading (`B6`, `G-20`).
+    pub fn fonts(mut self, fonts: Arc<FontSystem>) -> Self {
+        self.shared_fonts = Some(fonts);
+        self
     }
 
     pub fn title(mut self, title: impl Into<String>) -> Self {
@@ -622,7 +712,9 @@ impl App {
         let mut bind_paths = Vec::new();
         collect_bind_paths(&compiled.root, &mut bind_paths);
 
-        let fonts = Arc::new(FontSystem::with_system_defaults());
+        let fonts = self
+            .shared_fonts
+            .unwrap_or_else(|| Arc::new(FontSystem::with_system_defaults()));
         let mut engine = UnifiedUiEngine::new(compiled, catalog, layout_registry, widget_registry)
             .map_err(|e| anyhow!("UnifiedUiEngine init error: {e}"))?;
         engine.set_text_measurer(Arc::clone(&fonts) as Arc<dyn TextMeasurer>);
@@ -716,6 +808,7 @@ impl App {
             external_rgba: self.external_rgba,
             embedded_renderer: None,
             embedded_format: None,
+            embedded_device: None,
             cursor_pos: [0.0, 0.0],
             now_ms: 0,
             pending_windows: Vec::new(),
@@ -738,12 +831,14 @@ impl App {
     }
 
     /// Run as a native `winit 0.30` + `wgpu 24` standalone desktop application (`M8.2`).
+    #[cfg(feature = "desktop")]
     pub fn run(self) -> Result<()> {
         let session = self.into_session()?;
         run_standalone_window(session, None)
     }
 
     /// Run a bounded standalone window smoke test rendering `frames` GPU frames and exiting cleanly.
+    #[cfg(feature = "desktop")]
     pub fn run_smoke(self, frames: u32) -> Result<()> {
         let session = self.into_session()?;
         run_standalone_window(session, Some(frames))
@@ -845,9 +940,12 @@ fn collect_contract_diagnostics_rec(
 /// Retained UI runtime session usable either standalone (via `App::run`) or embedded inside any
 /// external `wgpu 24` host (`render_to_texture` with `LoadOp::Load` support).
 pub struct UiSession {
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     title: String,
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     initial_size: (u32, u32),
     color_profile: ColorProfile,
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     secondary_windows: Vec<(String, u32, u32)>,
     pub engine: UnifiedUiEngine,
     secondary_engines: IndexMap<u64, UnifiedUiEngine>,
@@ -862,6 +960,7 @@ pub struct UiSession {
     tick_interval_ms: Option<f64>,
     tick_accum_ms: f64,
     tick_paused: bool,
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     on_file_drop: Option<FileDropHandler>,
     pub clipboard: ClipboardService,
     pub file_dialogs: FileDialogService,
@@ -870,6 +969,7 @@ pub struct UiSession {
     external_rgba: Vec<PendingExternalRgba>,
     embedded_renderer: Option<AxiomWgpuRenderer>,
     embedded_format: Option<wgpu::TextureFormat>,
+    embedded_device: Option<wgpu::Device>,
     cursor_pos: [f32; 2],
     now_ms: u64,
     pending_windows: Vec<(String, u32, u32)>,
@@ -1038,6 +1138,70 @@ impl UiSession {
         self.resolve_surface_display_list(1, logical_w, logical_h, dt_ms)
     }
 
+    /// Pre-warm the embedded `wgpu 24` renderer, shader pipelines, persistent GPU buffers, and
+    /// common glyph atlas entries before frame 0 so the first draw stays within the 16 ms frame
+    /// budget (`B4`, `G-4`, `G-13`).
+    pub fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        dpi_scale: f32,
+        preload_chars: Option<&str>,
+    ) {
+        self.ensure_embedded_renderer(device, queue, format);
+        if let Some(renderer) = self.embedded_renderer.as_mut() {
+            renderer.warm_up(device, queue, self.fonts.as_ref(), preload_chars, dpi_scale);
+        }
+    }
+
+    /// Explicitly release all cached embedded GPU resources (pipelines, buffers, textures, atlas)
+    /// so the session can safely transition across GPU device recreation (`B5`, `G-18`).
+    pub fn release_gpu_resources(&mut self) {
+        self.embedded_renderer = None;
+        self.embedded_format = None;
+        self.embedded_device = None;
+    }
+
+    /// Record this session's UI directly into the host's `&mut wgpu::CommandEncoder` and
+    /// `&wgpu::TextureView` with ZERO internal `queue.submit` calls (`B3`, `G-1`, `N11`).
+    ///
+    /// Supports optional `RenderPassTimestampWrites` so the host can include Axiom UI in its GPU
+    /// profiler section, and sub-viewport clipping/scaling via `UiViewport` for Play-in-Tab (`N11`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_to_view<'a>(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        backdrop_texture: Option<&wgpu::Texture>,
+        format: wgpu::TextureFormat,
+        viewport: UiViewport,
+        dt_ms: f64,
+        clear_color: Option<Color>,
+        timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'a>>,
+    ) -> Result<GpuFrameStats> {
+        let [logical_w, logical_h] = viewport.logical_size;
+        let dl = self.resolve_display_list(logical_w, logical_h, dt_ms)?;
+        self.ensure_embedded_renderer(device, queue, format);
+        let renderer = self.embedded_renderer.as_mut().unwrap();
+        renderer
+            .encode_to_view(
+                device,
+                queue,
+                encoder,
+                target_view,
+                backdrop_texture,
+                viewport,
+                &dl,
+                self.fonts.as_ref(),
+                clear_color,
+                timestamp_writes,
+            )
+            .map_err(|e| anyhow!("wgpu encode_to_view failed: {e}"))
+    }
+
     /// Embedded wgpu host rendering: renders UI directly onto an external `wgpu::Texture`!
     /// Pass `clear_color: None` to composite transparently (`LoadOp::Load`) over your 3D scene!
     #[allow(clippy::too_many_arguments)]
@@ -1068,6 +1232,77 @@ impl UiSession {
             .map_err(|e| anyhow!("wgpu render_to_texture failed: {e}"))
     }
 
+    /// Upload a host RGBA8 texture (with `Linear` or `Nearest` filtering) directly to the embedded
+    /// renderer for custom icons, sprites, or asset thumbnails (`N10`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_texture_rgba(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target_format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        premultiplied_input: bool,
+        filter: TextureFilter,
+    ) -> ResourceHandle {
+        self.ensure_embedded_renderer(device, queue, target_format);
+        self.embedded_renderer.as_mut().unwrap().upload_rgba_auto(
+            device,
+            queue,
+            width,
+            height,
+            rgba,
+            premultiplied_input,
+            filter,
+        )
+    }
+
+    /// Release a previously uploaded texture handle from the embedded renderer (`N10`).
+    pub fn release_texture(&mut self, handle: ResourceHandle) {
+        if let Some(renderer) = self.embedded_renderer.as_mut() {
+            renderer.release_texture(handle);
+        }
+    }
+
+    /// Non-dispatching hit-test query at logical coordinates `(x, y)` (`B2`, `G-15`).
+    /// Never mutates state or emits commands.
+    pub fn hit_test(&self, surface_id: u64, x: f32, y: f32) -> Option<UiHitResult> {
+        self.engine_for_surface(surface_id).hit_test_query(x, y)
+    }
+
+    /// Query the OS cursor icon name at the latest pointer position on `surface_id` (`N3`).
+    pub fn current_cursor_icon(&self, surface_id: u64) -> &'static str {
+        let [x, y] = self
+            .surface_cursors
+            .get(&surface_id)
+            .copied()
+            .unwrap_or(self.cursor_pos);
+        self.engine_for_surface(surface_id).cursor_at(x, y)
+    }
+
+    /// Query whether a text-editing control (`Input` / `TextArea` / `NumberInput`) currently holds
+    /// focus on `surface_id`, so host single-key shortcuts can stand down (`N8`).
+    pub fn is_text_input_focused(&self, surface_id: u64) -> bool {
+        self.engine_for_surface(surface_id).is_text_input_focused()
+    }
+
+    /// Return the author ID of the currently focused node on `surface_id` (`N8`).
+    pub fn focused_id(&self, surface_id: u64) -> Option<&str> {
+        self.engine_for_surface(surface_id).focused_author_id()
+    }
+
+    /// Programmatically move or clear focus by author ID (`N8`).
+    pub fn set_focus(
+        &mut self,
+        surface_id: u64,
+        author_id: Option<&str>,
+        focus_visible: bool,
+    ) -> bool {
+        self.ensure_surface_engine(surface_id)
+            .set_focus_by_author(author_id, focus_visible)
+    }
+
     /// Bind an external `wgpu::TextureView` (e.g. a 3D camera render target) for `external_surface=<id>` in AUL.
     #[allow(clippy::too_many_arguments)]
     pub fn bind_external_texture_view(
@@ -1090,6 +1325,18 @@ impl UiSession {
                 height,
             );
         }
+    }
+
+    /// Cancel active presses, captures, gestures, and IME preedit on `surface_id` (e.g. window blur or mouse capture).
+    pub fn cancel_pointer_on_surface(&mut self, surface_id: u64) {
+        self.ensure_surface_engine(surface_id)
+            .cancel_surface_interactions(surface_id);
+        let [x, y] = self
+            .surface_cursors
+            .get(&surface_id)
+            .copied()
+            .unwrap_or(self.cursor_pos);
+        let _ = self.pointer_event(surface_id, "pointercancel", PointerButton::None, x, y);
     }
 
     pub fn pointer_event(
@@ -1209,11 +1456,16 @@ impl UiSession {
         queue: &wgpu::Queue,
         format: wgpu::TextureFormat,
     ) {
-        if self.embedded_renderer.is_none() || self.embedded_format != Some(format) {
+        let device_changed = self.embedded_device.as_ref() != Some(device);
+        if self.embedded_renderer.is_none()
+            || self.embedded_format != Some(format)
+            || device_changed
+        {
             let mut r = AxiomWgpuRenderer::new(device, queue, format);
             self.upload_resources_to_renderer(device, queue, &mut r);
             self.embedded_renderer = Some(r);
             self.embedded_format = Some(format);
+            self.embedded_device = Some(device.clone());
         }
     }
 
@@ -1372,6 +1624,7 @@ impl UiSession {
     }
 }
 
+#[cfg(feature = "desktop")]
 impl StandaloneUiApp for UiSession {
     fn title(&self) -> &str {
         &self.title
@@ -1435,15 +1688,7 @@ impl StandaloneUiApp for UiSession {
     }
 
     fn on_pointer_cancel(&mut self, surface_id: u64) {
-        // Cancel presses, captures, gestures, AND clear SDK IME preedit on focus loss (`M8.5`)!
-        self.ensure_surface_engine(surface_id)
-            .cancel_surface_interactions(surface_id);
-        let [x, y] = self
-            .surface_cursors
-            .get(&surface_id)
-            .copied()
-            .unwrap_or(self.cursor_pos);
-        let _ = self.pointer_event(surface_id, "pointercancel", PointerButton::None, x, y);
+        self.cancel_pointer_on_surface(surface_id);
     }
 
     fn on_window_wheel(&mut self, surface_id: u64, dx: f32, dy: f32, x: f32, y: f32) {
@@ -1842,7 +2087,7 @@ impl HeadlessApp {
 
     /// Simulate OS window focus loss on surface `surface_id` (cancels active press, captures, and IME preedit, `M8.5`).
     pub fn focus_lost(&mut self, surface_id: u64) -> Result<()> {
-        self.session.on_pointer_cancel(surface_id);
+        self.session.cancel_pointer_on_surface(surface_id);
         self.refresh_if_sized()?;
         Ok(())
     }
