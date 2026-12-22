@@ -113,6 +113,15 @@ pub struct GlyphItem {
     pub y: f32,
 }
 
+/// Vertex for arbitrary indexed 2D triangle meshes (`DisplayCmd::DrawMesh`, `N13`, `M10c`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MeshVertex {
+    pub pos: [f32; 2],
+    #[serde(default)]
+    pub uv: [f32; 2],
+    pub color: Color,
+}
+
 /// Tree-structured backend-neutral Display Command (`SPECIFICATION.md` §9.1).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -207,6 +216,13 @@ pub enum DisplayCmd {
         #[serde(default)]
         color_profile: ColorProfile,
         sync_fence: u64,
+    },
+    /// Arbitrary indexed 2D colored or textured triangle mesh (HSV color pickers, gauges, charts, custom vector art — `N13`, `M10c`).
+    DrawMesh {
+        vertices: Vec<MeshVertex>,
+        indices: Vec<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        texture: Option<ResourceHandle>,
     },
     /// Transparent hole reserved for swapchain 3D views (Editor Scene/Game/CameraPreview, ADR-0014).
     ViewportHole { id: String, rect: Rect },
@@ -519,6 +535,47 @@ fn validate_cmds(cmds: &[DisplayCmd], depth: usize) -> Result<(), UiError> {
                         "invalid_rect",
                         "external surface src/dst rects must be positive",
                     ));
+                }
+            }
+            DisplayCmd::DrawMesh {
+                vertices,
+                indices,
+                texture,
+            } => {
+                if indices.len() % 3 != 0 {
+                    return Err(UiError::code(
+                        "invalid_mesh",
+                        format!("mesh index count {} is not a multiple of 3", indices.len()),
+                    ));
+                }
+                for (vi, v) in vertices.iter().enumerate() {
+                    if !v.pos[0].is_finite()
+                        || !v.pos[1].is_finite()
+                        || !v.uv[0].is_finite()
+                        || !v.uv[1].is_finite()
+                    {
+                        return Err(UiError::code(
+                            "nonfinite",
+                            format!("mesh vertex {vi} has nonfinite pos/uv"),
+                        ));
+                    }
+                }
+                let vlen = vertices.len() as u32;
+                for &idx in indices {
+                    if idx >= vlen {
+                        return Err(UiError::code(
+                            "invalid_mesh",
+                            format!("mesh index {idx} out of bounds for {vlen} vertices"),
+                        ));
+                    }
+                }
+                if let Some(tex) = texture {
+                    if !tex.is_valid() {
+                        return Err(UiError::code(
+                            "invalid_resource",
+                            "invalid mesh texture handle",
+                        ));
+                    }
                 }
             }
             DisplayCmd::ViewportHole { id, rect } => {

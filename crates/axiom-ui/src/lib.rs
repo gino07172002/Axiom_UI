@@ -60,10 +60,11 @@ pub use axiom_ui_core::{
     Constraints, CoreAccessibleNode, CustomLayoutAlgorithm, DisplayCmd, DisplayList, DragDropEvent,
     DragPayload, DropShadow, FileDialogRequest, FillRule, FilterOp, FrameInputOutcome,
     GradientStop, HeuristicTextMeasurer, Insets, KeyModifiers, LayoutNode, LayoutRegistry,
-    LayoutStyle, Length, LinearGradient, NodeKindSpec, PaintFill, PointerButton, PropValue, Rect,
-    ResourceHandle, Shape, SkinDef, SkinSlotDef, SourceSpan, StrokeStyle, TextAlign, TextMeasurer,
-    TypedValue, UiError, UiHitResult, UiKeyEvent, UnifiedFrameCounters, UnifiedUiEngine, ValueType,
-    WidgetEventCtx, WidgetPaintCtx, WidgetPaintProvider, WidgetPaintRegistry, SCHEMA_VERSION,
+    LayoutStyle, Length, LinearGradient, MeshVertex, NodeKindSpec, PaintFill, PointerButton,
+    PropValue, Rect, ResourceHandle, Shape, SkinDef, SkinSlotDef, SourceSpan, StrokeStyle,
+    TextAlign, TextMeasurer, TypedValue, UiError, UiHitResult, UiKeyEvent, UnifiedFrameCounters,
+    UnifiedUiEngine, ValueType, WidgetEventCtx, WidgetPaintCtx, WidgetPaintProvider,
+    WidgetPaintRegistry, SCHEMA_VERSION,
 };
 #[cfg(feature = "desktop")]
 pub use axiom_ui_platform::{
@@ -1201,11 +1202,30 @@ impl UiSession {
     }
 
     pub fn needs_redraw(&self) -> bool {
-        let any_dirty =
-            self.engine.needs_redraw() || self.secondary_engines.values().any(|e| e.needs_redraw());
+        let any_dirty = self.engine.needs_repaint()
+            || self.secondary_engines.values().any(|e| e.needs_repaint());
         let unthrottled_tick =
             self.on_tick.is_some() && !self.tick_paused && self.tick_interval_ms.is_none();
         any_dirty || unthrottled_tick
+    }
+
+    /// Return `true` when any surface needs a repaint (dirty state, animations, spinners, active drag,
+    /// or pending hover tooltip timer — `N14`).
+    pub fn needs_repaint(&self) -> bool {
+        self.needs_redraw()
+    }
+
+    /// Advance the session's hover/tooltip clock to `now_ms` (`C3`, `N14`).
+    pub fn tick_time(&mut self, surface_id: u64, now_ms: u64) -> bool {
+        if now_ms > self.now_ms {
+            self.now_ms = now_ms;
+        }
+        self.ensure_surface_engine(surface_id).tick_time(now_ms)
+    }
+
+    /// Inspect the currently visible tooltip text on `surface_id`, if any (`C3`, `G-43`).
+    pub fn active_tooltip(&self, surface_id: u64) -> Option<String> {
+        self.engine_for_surface(surface_id).active_tooltip()
     }
 
     /// Resolve a validated `DisplayList` for a specific window surface `(surface_id, logical_w, logical_h)` (`M8.5`).
@@ -1979,6 +1999,10 @@ impl StandaloneUiApp for UiSession {
         }
     }
 
+    fn on_window_modifiers(&mut self, surface_id: u64, modifiers: KeyModifiers) {
+        self.set_modifiers(surface_id, modifiers);
+    }
+
     fn on_ime_preedit(&mut self, surface_id: u64, text: &str, cursor: Option<(usize, usize)>) {
         self.active_surface_id = surface_id;
         self.ensure_surface_engine(surface_id)
@@ -2043,6 +2067,7 @@ impl StandaloneUiApp for UiSession {
                     if focused_ok {
                         let select_all = UiKeyEvent {
                             key: "a".into(),
+                            physical_key: Some("KeyA".into()),
                             text: None,
                             pressed: true,
                             repeat: false,
@@ -2383,6 +2408,18 @@ impl HeadlessApp {
         self.session.needs_redraw()
     }
 
+    pub fn needs_repaint(&self) -> bool {
+        self.session.needs_repaint()
+    }
+
+    pub fn tick_time(&mut self, now_ms: u64) -> bool {
+        self.session.tick_time(1, now_ms)
+    }
+
+    pub fn active_tooltip(&self) -> Option<String> {
+        self.session.active_tooltip(1)
+    }
+
     pub fn accessibility_tree(&self) -> (u64, u64, Vec<CoreAccessibleNode>) {
         self.session.accessibility_tree()
     }
@@ -2590,6 +2627,7 @@ fn is_optional_builtin_action(name: &str) -> bool {
             | "dock_close"
             | "dock_change"
             | "window_close"
+            | "number_commit"
             | "drop"
             | "context_menu"
     ) || name.starts_with("sort:")

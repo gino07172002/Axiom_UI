@@ -20,7 +20,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{Key, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
 
 /// Real measured frame timing & DPI metrics emitted per rendered frame (`M8.1`).
@@ -363,13 +363,29 @@ fn map_winit_key(event: &KeyEvent, modifiers: KeyModifiers) -> UiKeyEvent {
         Key::Named(NamedKey::PageUp) => "PageUp".to_string(),
         Key::Named(NamedKey::PageDown) => "PageDown".to_string(),
         Key::Named(NamedKey::Space) => "Space".to_string(),
+        Key::Named(NamedKey::Shift) => "Shift".to_string(),
+        Key::Named(NamedKey::Control) => "Control".to_string(),
+        Key::Named(NamedKey::Alt) => "Alt".to_string(),
+        Key::Named(NamedKey::Super) => "Super".to_string(),
+        Key::Named(NamedKey::Meta) => "Meta".to_string(),
         Key::Named(NamedKey::F1) => "F1".to_string(),
         Key::Named(NamedKey::F2) => "F2".to_string(),
+        Key::Named(NamedKey::F3) => "F3".to_string(),
+        Key::Named(NamedKey::F4) => "F4".to_string(),
         Key::Named(NamedKey::F5) => "F5".to_string(),
+        Key::Named(NamedKey::F6) => "F6".to_string(),
+        Key::Named(NamedKey::F7) => "F7".to_string(),
+        Key::Named(NamedKey::F8) => "F8".to_string(),
+        Key::Named(NamedKey::F9) => "F9".to_string(),
+        Key::Named(NamedKey::F10) => "F10".to_string(),
         Key::Named(NamedKey::F11) => "F11".to_string(),
         Key::Named(NamedKey::F12) => "F12".to_string(),
         Key::Character(s) => s.to_string(),
         other => format!("{other:?}"),
+    };
+    let physical_key = match event.physical_key {
+        PhysicalKey::Code(code) => Some(format!("{code:?}")),
+        PhysicalKey::Unidentified(_) => None,
     };
     let text = if event.state == ElementState::Pressed
         && !modifiers.ctrl
@@ -386,6 +402,7 @@ fn map_winit_key(event: &KeyEvent, modifiers: KeyModifiers) -> UiKeyEvent {
     };
     UiKeyEvent {
         key: key_str,
+        physical_key,
         pressed: event.state == ElementState::Pressed,
         repeat: event.repeat,
         modifiers,
@@ -636,6 +653,8 @@ pub trait StandaloneUiApp {
     fn on_window_wheel(&mut self, _surface_id: u64, _dx: f32, _dy: f32, _x: f32, _y: f32) {}
     /// Full keyboard event callback with modifiers & printable text (`M8.1`).
     fn on_window_key(&mut self, _surface_id: u64, _key: &UiKeyEvent) {}
+    /// Modifier key state change notification (`N14`).
+    fn on_window_modifiers(&mut self, _surface_id: u64, _modifiers: KeyModifiers) {}
     /// OS drag-and-drop file hover callback (`M8.1`).
     fn on_file_hovered(&mut self, _surface_id: u64, _path: Option<&Path>) {}
     /// OS drag-and-drop file dropped callback (`M8.1`).
@@ -940,6 +959,9 @@ impl<A: StandaloneUiApp> ApplicationHandler<accesskit_winit::Event> for WinitRun
                         alt: s.alt_key(),
                         meta: s.super_key(),
                     };
+                    let sid = win.surface_id;
+                    let m = win.modifiers;
+                    self.app.on_window_modifiers(sid, m);
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {

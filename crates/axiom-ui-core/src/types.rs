@@ -1333,13 +1333,17 @@ pub struct KeyModifiers {
     pub meta: bool,
 }
 
-/// Backend-neutral keyboard event consumed by `UnifiedUiEngine` and interactive widgets (`M8.1`).
+/// Backend-neutral keyboard event consumed by `UnifiedUiEngine` and interactive widgets (`M8.1`, `N14`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiKeyEvent {
-    /// Canonical key name (`"Enter"`, `"Escape"`, `"Tab"`, `"Backspace"`, `"Delete"`,
+    /// Canonical logical key name (`"Enter"`, `"Escape"`, `"Tab"`, `"Backspace"`, `"Delete"`,
     /// `"ArrowUp"`, `"ArrowDown"`, `"ArrowLeft"`, `"ArrowRight"`, `"Home"`, `"End"`,
-    /// `"PageUp"`, `"PageDown"`, `"Space"`, or single character `"a"`, `"c"`, `"v"`, `"z"`, `"s"`...).
+    /// `"PageUp"`, `"PageDown"`, `"Space"`, `"Shift"`, `"Control"`, `"Alt"`, `"Super"`,
+    /// or single character `"a"`, `"c"`, `"v"`, `"z"`, `"s"`...).
     pub key: String,
+    /// Optional physical scancode / USB HID key name (e.g. `"KeyW"`, `"ShiftLeft"`, `"Digit1"`, `"Space"` — `N14`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_key: Option<String>,
     pub pressed: bool,
     pub repeat: bool,
     pub modifiers: KeyModifiers,
@@ -1351,11 +1355,28 @@ impl UiKeyEvent {
     pub fn press(key: impl Into<String>) -> Self {
         Self {
             key: key.into(),
+            physical_key: None,
             pressed: true,
             repeat: false,
             modifiers: KeyModifiers::default(),
             text: None,
         }
+    }
+
+    pub fn release(key: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: KeyModifiers::default(),
+            text: None,
+        }
+    }
+
+    pub fn with_physical_key(mut self, physical_key: impl Into<String>) -> Self {
+        self.physical_key = Some(physical_key.into());
+        self
     }
 
     pub fn with_modifiers(mut self, modifiers: KeyModifiers) -> Self {
@@ -1366,6 +1387,28 @@ impl UiKeyEvent {
     pub fn with_text(mut self, text: impl Into<String>) -> Self {
         self.text = Some(text.into());
         self
+    }
+
+    /// True when this key event represents a standalone modifier key press/release (`N14`).
+    pub fn is_modifier_key(&self) -> bool {
+        matches!(
+            self.key.as_str(),
+            "Shift"
+                | "Control"
+                | "Alt"
+                | "Meta"
+                | "Super"
+                | "ShiftLeft"
+                | "ShiftRight"
+                | "ControlLeft"
+                | "ControlRight"
+                | "AltLeft"
+                | "AltRight"
+                | "MetaLeft"
+                | "MetaRight"
+                | "SuperLeft"
+                | "SuperRight"
+        )
     }
 
     pub fn shortcut_string(&self) -> String {

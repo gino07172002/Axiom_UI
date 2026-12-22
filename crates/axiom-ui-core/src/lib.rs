@@ -24,8 +24,8 @@ pub use behavior::{
 pub use catalog::{AnimationSupport, Catalog, NodeKindSpec, PropertySpec, PropertyValidator};
 pub use display_list::{
     parse_and_validate_display_json, validate_display_list, BlendMode, DisplayCmd, DisplayList,
-    DropShadow, FilterOp, GlyphItem, NineSlice, NineSliceCenter, PaintFill, ResourceHandle,
-    StrokeStyle, TextAlign, DISPLAY_LIST_VERSION,
+    DropShadow, FilterOp, GlyphItem, MeshVertex, NineSlice, NineSliceCenter, PaintFill,
+    ResourceHandle, StrokeStyle, TextAlign, DISPLAY_LIST_VERSION,
 };
 pub use expr::{eval_expr, eval_expr_budgeted, parse_expr, ExprAst, ExprEnv, ExprVal};
 pub use hit::{hit_test, HitNode};

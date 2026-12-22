@@ -462,6 +462,12 @@ pub struct UnifiedUiEngine {
     dirty_layout: bool,
     dirty_paint: bool,
     has_time_materials: bool,
+    has_spinners: bool,
+    last_pointer_pos: [f32; 2],
+    hover_target_for_tooltip: Option<InstanceId>,
+    hover_started_ms: Option<u64>,
+    last_time_ms: u64,
+    tooltip_visible: bool,
     last_viewport: Option<Rect>,
     last_color_profile: Option<ColorProfile>,
     last_reactive_rev: u64,
@@ -530,6 +536,12 @@ impl UnifiedUiEngine {
             dirty_layout: true,
             dirty_paint: true,
             has_time_materials: false,
+            has_spinners: false,
+            last_pointer_pos: [0.0, 0.0],
+            hover_target_for_tooltip: None,
+            hover_started_ms: None,
+            last_time_ms: 0,
+            tooltip_visible: false,
             last_viewport: None,
             last_color_profile: None,
             last_reactive_rev: u64::MAX,
@@ -620,7 +632,10 @@ impl UnifiedUiEngine {
                 continue;
             };
             let kind = node.kind.as_str();
-            if matches!(kind, "ContextMenu" | "Menu" | "Popup" | "ComboBox") {
+            if matches!(
+                kind,
+                "ContextMenu" | "Menu" | "Popup" | "ComboBox" | "ColorPicker"
+            ) {
                 let prop_open = matches!(
                     self.resolved_props
                         .get(&inst_id)
@@ -636,8 +651,10 @@ impl UnifiedUiEngine {
                     }
                 }
                 if was_open {
-                    if let Some(bp) = &node.bind {
-                        let _ = self.reactive.request_write(bp, TypedValue::Bool(false));
+                    if matches!(kind, "Popup" | "ContextMenu" | "Menu") {
+                        if let Some(bp) = &node.bind {
+                            let _ = self.reactive.request_write(bp, TypedValue::Bool(false));
+                        }
                     }
                     closed_any = true;
                 }
@@ -658,6 +675,119 @@ impl UnifiedUiEngine {
             self.dirty_paint = true;
         }
         closed_any
+    }
+
+    /// Return `true` when the UI has pending layout/paint/animation/spinner/tooltip work (`N14`).
+    pub fn needs_repaint(&self) -> bool {
+        self.dirty_layout
+            || self.dirty_paint
+            || self.has_time_materials
+            || self.has_spinners
+            || self.animations.active_count() > 0
+            || self.active_drag.is_some()
+            || self.cached_display_list.is_none()
+            || self.reactive.revision() != self.last_reactive_rev
+            || self.hovered != self.last_hovered
+            || self.pressed != self.last_pressed
+            || self.instances.focus != self.last_focus
+            || self.focus_visible != self.last_focus_visible
+            || self.instance_overrides != self.last_overrides
+            || (self.hover_started_ms.is_some()
+                && !self.tooltip_visible
+                && self
+                    .hover_target_for_tooltip
+                    .as_ref()
+                    .and_then(|id| self.resolve_tooltip_for(id))
+                    .is_some())
+    }
+
+    /// Advance the hover/tooltip wall clock (ms) without triggering a full frame (`C3`, `N14`).
+    pub fn tick_time(&mut self, now_ms: u64) -> bool {
+        if now_ms > self.last_time_ms {
+            self.last_time_ms = now_ms;
+        }
+        let mut changed = false;
+        if let (Some(target), Some(started)) =
+            (self.hover_target_for_tooltip.clone(), self.hover_started_ms)
+        {
+            if let Some((_, delay_ms)) = self.resolve_tooltip_for(&target) {
+                let should_show = self.last_time_ms.saturating_sub(started) >= delay_ms;
+                if should_show && !self.tooltip_visible {
+                    self.tooltip_visible = true;
+                    self.dirty_paint = true;
+                    changed = true;
+                }
+            } else if self.tooltip_visible {
+                self.tooltip_visible = false;
+                self.dirty_paint = true;
+                changed = true;
+            }
+        } else if self.tooltip_visible {
+            self.tooltip_visible = false;
+            self.dirty_paint = true;
+            changed = true;
+        }
+        changed
+    }
+
+    /// Return the currently visible tooltip text, if any (`C3`, `G-43`).
+    pub fn active_tooltip(&self) -> Option<String> {
+        if !self.tooltip_visible {
+            return None;
+        }
+        let target = self.hover_target_for_tooltip.as_ref()?;
+        self.resolve_tooltip_for(target).map(|(text, _)| text)
+    }
+
+    /// Resolve tooltip text + delay (ms) for `inst_id`, honoring widget-dynamic `__hover_tooltip`
+    /// (e.g. `TextArea` diagnostics), `disabled_tooltip` when disabled, and ancestor fallback (`C3`, `G-43`).
+    fn resolve_tooltip_for(&self, inst_id: &InstanceId) -> Option<(String, u64)> {
+        if let Some(st) = self.instances.state(inst_id) {
+            if let Some(TypedValue::String(dyn_tt)) = st.get("__hover_tooltip") {
+                if !dyn_tt.is_empty() {
+                    let delay = self
+                        .resolved_props
+                        .get(inst_id)
+                        .and_then(|p| p.get("tooltip_delay_ms"))
+                        .and_then(TypedValue::as_f64)
+                        .unwrap_or(200.0)
+                        .max(0.0) as u64;
+                    return Some((dyn_tt.clone(), delay));
+                }
+            }
+        }
+        for candidate in self.ancestor_chain(inst_id) {
+            let Some(path) = self.id_to_node_index.get(&candidate) else {
+                continue;
+            };
+            let Some(ir_node) = node_at_path(&self.active_root, path) else {
+                continue;
+            };
+            let props = self.resolved_props.get(&candidate);
+            let disabled = is_node_disabled(ir_node, props);
+            let delay = props
+                .and_then(|p| p.get("tooltip_delay_ms"))
+                .and_then(TypedValue::as_f64)
+                .unwrap_or(400.0)
+                .max(0.0) as u64;
+            if disabled {
+                if let Some(dt) = props
+                    .and_then(|p| p.get("disabled_tooltip"))
+                    .and_then(TypedValue::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some((dt.to_string(), delay));
+                }
+            }
+            if let Some(tt) = props
+                .and_then(|p| p.get("tooltip"))
+                .and_then(TypedValue::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                return Some((tt.to_string(), delay));
+            }
+        }
+        None
     }
 
     /// Programmatically set the 2D scroll offset of a `ScrollView` / `TableView` / `TreeView` (`N6`).
@@ -720,13 +850,10 @@ impl UnifiedUiEngine {
     }
 
     /// Returns `true` when the engine needs another frame rendered (dirty state, active animations,
-    /// or animated WGSL materials), allowing desktop hosts to sleep in `ControlFlow::Wait` when idle!
+    /// spinners, pending hover tooltips, or animated WGSL materials), allowing desktop hosts to sleep
+    /// in `ControlFlow::Wait` when idle!
     pub fn needs_redraw(&self) -> bool {
-        self.dirty_layout
-            || self.dirty_paint
-            || self.animations.active_count() > 0
-            || self.has_time_materials
-            || self.cached_display_list.is_none()
+        self.needs_repaint()
     }
 
     /// Replace the compiled template (e.g. after transactional patch or hot reload) and reconcile
@@ -815,6 +942,10 @@ impl UnifiedUiEngine {
         }
         if ui_unscaled_dt_ms.is_finite() && ui_unscaled_dt_ms > 0.0 {
             self.elapsed_time_s += (ui_unscaled_dt_ms / 1000.0) as f32;
+            let next_ms = self
+                .last_time_ms
+                .saturating_add(ui_unscaled_dt_ms.round() as u64);
+            let _ = self.tick_time(next_ms);
         }
         let anim_now_active = self.animations.active_count() > 0;
         let anim_changed = anim_was_active || anim_now_active;
@@ -838,6 +969,7 @@ impl UnifiedUiEngine {
             && !overrides_changed
             && !pseudo_changed
             && !self.has_time_materials
+            && !self.has_spinners
         {
             if let Some(ref cached) = self.cached_display_list {
                 self.counters.cache_hit_frames += 1;
@@ -933,6 +1065,7 @@ impl UnifiedUiEngine {
         let mut overlay_hits = Vec::new();
         let mut overlay_query_hits = Vec::new();
         let mut uses_time_materials = false;
+        let mut has_spinners = false;
         let mut borrowed_pool = std::mem::take(self.reactive.inputs_mut());
         self.emit_node_paint_and_hit(
             &self.active_root,
@@ -951,11 +1084,25 @@ impl UnifiedUiEngine {
             &mut overlay_hits,
             &mut overlay_query_hits,
             &mut uses_time_materials,
+            &mut has_spinners,
         );
         *self.reactive.inputs_mut() = borrowed_pool;
         // Append framework Drag & Drop ghost pill and drop-target highlight overlay (`C5`, `G-45`)
         if let Some(ref drag) = self.active_drag {
             emit_active_drag_overlay(drag, &mut overlay_cmds);
+        }
+        // Append universal / rich / disabled Tooltip overlay (`C3`, `G-43`)
+        if self.active_drag.is_none() {
+            if let Some(tooltip_text) = self.active_tooltip() {
+                emit_tooltip_overlay(
+                    &tooltip_text,
+                    self.last_pointer_pos,
+                    viewport,
+                    &self.template.theme,
+                    measurer,
+                    &mut overlay_cmds,
+                );
+            }
         }
         dl.commands.extend(bg_cmds);
         dl.commands.extend(normal_cmds);
@@ -969,6 +1116,7 @@ impl UnifiedUiEngine {
         self.hit_tree = all_hits;
         self.query_hit_tree = all_query_hits;
         self.has_time_materials = uses_time_materials;
+        self.has_spinners = has_spinners;
         dl.validate()?;
 
         self.counters.paint_passes += 1;
@@ -1015,6 +1163,10 @@ impl UnifiedUiEngine {
         now_ms: u64,
     ) -> Result<FrameInputOutcome, UiError> {
         let mut outcome = FrameInputOutcome::default();
+        self.last_pointer_pos = [x, y];
+        if now_ms > self.last_time_ms {
+            self.last_time_ms = now_ms;
+        }
 
         // 1. Determine target via surface capture or coordinate-only hit_test!
         let hit_at_point = self.hit_instance_at(x, y);
@@ -1051,7 +1203,12 @@ impl UnifiedUiEngine {
                     .is_some_and(|n| {
                         matches!(
                             n.kind.as_str(),
-                            "ContextMenu" | "Menu" | "Popup" | "ComboBox" | "MenuBar"
+                            "ContextMenu"
+                                | "Menu"
+                                | "Popup"
+                                | "ComboBox"
+                                | "MenuBar"
+                                | "ColorPicker"
                         )
                     })
                     || self.ancestor_chain(h).iter().any(|anc| {
@@ -1215,11 +1372,22 @@ impl UnifiedUiEngine {
 
         let Some(target) = target_opt else {
             if kind == "pointermove" {
-                if !self.hovered.is_empty() {
+                if !self.hovered.is_empty()
+                    || self.hover_target_for_tooltip.is_some()
+                    || self.tooltip_visible
+                {
                     self.hovered.clear();
+                    self.hover_target_for_tooltip = None;
+                    self.hover_started_ms = None;
+                    self.tooltip_visible = false;
                     self.dirty_paint = true;
                 }
             } else if kind == "pointerdown" {
+                if self.tooltip_visible || self.hover_started_ms.is_some() {
+                    self.tooltip_visible = false;
+                    self.hover_started_ms = None;
+                    self.dirty_paint = true;
+                }
                 if self.instances.focus.is_some() || self.focus_visible {
                     let _ = self.instances.set_focus(None);
                     self.focus_visible = false;
@@ -1253,13 +1421,30 @@ impl UnifiedUiEngine {
                 if !prev_same {
                     self.hovered.clear();
                     self.hovered.insert(target.clone());
+                    self.hover_target_for_tooltip = Some(target.clone());
+                    self.hover_started_ms = Some(self.last_time_ms);
+                    let immediate = self
+                        .resolve_tooltip_for(&target)
+                        .is_some_and(|(_, d)| d == 0);
+                    self.tooltip_visible = immediate;
                     self.dirty_paint = true;
+                } else {
+                    if self.hover_target_for_tooltip.as_ref() != Some(&target) {
+                        self.hover_target_for_tooltip = Some(target.clone());
+                        self.hover_started_ms = Some(self.last_time_ms);
+                        self.tooltip_visible = false;
+                    }
+                    let _ = self.tick_time(self.last_time_ms);
                 }
                 outcome
                     .gestures
                     .extend(self.gestures.pointer_move(pointer_id, x, y));
             }
             "pointerdown" => {
+                if self.tooltip_visible || self.hover_started_ms.is_some() {
+                    self.tooltip_visible = false;
+                    self.hover_started_ms = None;
+                }
                 self.pressed.insert(target.clone());
                 let chain = self.ancestor_chain(&target);
                 self.active_press_chains
@@ -1737,8 +1922,9 @@ impl UnifiedUiEngine {
         Ok(outcome)
     }
 
-    /// Advance injected gesture clock (e.g. for `LongPress` recognition, `EVENT-03`).
+    /// Advance injected gesture clock (e.g. for `LongPress` recognition, `EVENT-03`) and tooltip hover timer (`C3`).
     pub fn tick_gestures(&mut self, now_ms: u64) -> Vec<GestureAction> {
+        let _ = self.tick_time(now_ms);
         self.gestures.tick(now_ms)
     }
 
@@ -1899,11 +2085,19 @@ impl UnifiedUiEngine {
         Ok(outcome)
     }
 
-    /// Keyboard event routing to focused widget + `Tab` / `Shift+Tab` focus traversal + fallback actions (`M8.1`).
+    /// Keyboard event routing to focused widget + `Tab` / `Shift+Tab` focus traversal + fallback actions (`M8.1`, `N14`).
     pub fn key_event(&mut self, key: &UiKeyEvent) -> Result<FrameInputOutcome, UiError> {
         let mut outcome = FrameInputOutcome::default();
         self.current_modifiers = key.modifiers;
-        if !key.pressed {
+        let focused_captures_modifiers = self
+            .instances
+            .focus
+            .as_ref()
+            .and_then(|fid| self.resolved_props.get(fid))
+            .and_then(|p| p.get("capture_modifiers"))
+            .and_then(TypedValue::as_bool)
+            .unwrap_or(false);
+        if !key.pressed && !focused_captures_modifiers {
             return Ok(outcome);
         }
 
@@ -2825,6 +3019,26 @@ impl UnifiedUiEngine {
             }
         }
 
+        // Honor Collapsible collapsed/expanded layout (`C8`, `G-48`)
+        let collapsible_collapsed = node.kind == "Collapsible"
+            && state
+                .and_then(|st| st.get("collapsed"))
+                .and_then(TypedValue::as_bool)
+                .or_else(|| {
+                    props
+                        .and_then(|p| p.get("collapsed"))
+                        .and_then(TypedValue::as_bool)
+                })
+                .unwrap_or(false);
+        if collapsible_collapsed {
+            style.height = Length::Px(28.0);
+        } else if node.kind == "Collapsible" {
+            style.padding.top = style.padding.top.max(32.0);
+            style.padding.left = style.padding.left.max(8.0);
+            style.padding.right = style.padding.right.max(8.0);
+            style.padding.bottom = style.padding.bottom.max(6.0);
+        }
+
         let empty = IndexMap::new();
         let intrinsic_size = self
             .widget_registry
@@ -2832,7 +3046,7 @@ impl UnifiedUiEngine {
             .and_then(|prov| prov.preferred_size(props.unwrap_or(&empty), state.unwrap_or(&empty)));
 
         let mut children = Vec::with_capacity(node.children.len());
-        if style.visible {
+        if style.visible && !collapsible_collapsed {
             for (i, c) in node.children.iter().enumerate() {
                 path.push(i);
                 children.push(self.build_layout_node(c, path));
@@ -2867,6 +3081,7 @@ impl UnifiedUiEngine {
         overlay_hits: &mut Vec<HitNode>,
         overlay_query_hits: &mut Vec<HitNode>,
         uses_time_materials: &mut bool,
+        has_spinners: &mut bool,
     ) {
         let inst_id = instance_id_for(&self.template.document_id, node, path);
         if self.instances.is_node_effectively_hidden(&inst_id)
@@ -3119,6 +3334,9 @@ impl UnifiedUiEngine {
         }
 
         // 5. Registered `WidgetPaintProvider` OR generic primitive rendering
+        if node.kind == "Spinner" {
+            *has_spinners = true;
+        }
         if !rendered_by_skin {
             if let Some(provider) = self.widget_registry.get(&node.kind) {
                 let mut temp_props_owned: Option<IndexMap<String, TypedValue>> = None;
@@ -3241,6 +3459,52 @@ impl UnifiedUiEngine {
                     });
                 }
 
+                // Grid striped=true alternating row bands (`C8`, `G-48`)
+                if node.kind == "Grid"
+                    && matches!(props.get("striped"), Some(TypedValue::Bool(true)))
+                {
+                    let mut row_bands: Vec<(f32, f32)> = Vec::new();
+                    for (ci, child) in node.children.iter().enumerate() {
+                        path.push(ci);
+                        let cid = instance_id_for(&self.template.document_id, child, path);
+                        path.pop();
+                        if let Some(cr) = self.layout.rects.get(&cid.author_id) {
+                            if let Some(existing) = row_bands
+                                .iter_mut()
+                                .find(|(ry, _)| (*ry - cr.y).abs() < 2.0)
+                            {
+                                existing.1 = existing.1.max(cr.h);
+                            } else {
+                                row_bands.push((cr.y, cr.h));
+                            }
+                        }
+                    }
+                    row_bands.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    let stripe_col = if matches!(self.template.theme.as_str(), "Classic" | "Modern")
+                    {
+                        Color::rgba(0, 0, 0, 10)
+                    } else {
+                        Color::rgba(255, 255, 255, 11)
+                    };
+                    for (ri, (ry, rh)) in row_bands.into_iter().enumerate() {
+                        if ri % 2 == 1 && rh > 0.5 {
+                            self_cmds.push(DisplayCmd::DrawGeometry {
+                                shape: Shape::Rect {
+                                    x: rect.x + 1.0,
+                                    y: ry,
+                                    w: (rect.w - 2.0).max(1.0),
+                                    h: rh,
+                                    radius: 3.0,
+                                },
+                                fill: Some(PaintFill::Solid(stripe_col)),
+                                stroke: None,
+                                shadow: None,
+                                antialias: false,
+                            });
+                        }
+                    }
+                }
+
                 if let Some(TypedValue::String(label)) = props.get("text") {
                     if !label.is_empty() {
                         let size = prop_f32(props, "font")
@@ -3278,33 +3542,49 @@ impl UnifiedUiEngine {
                             TextAlign::Right => rect.x + rect.w - 8.0,
                             TextAlign::Left => rect.x + 8.0,
                         };
-                        let text_y = if rect.h > size * 2.2 {
+                        let max_w = (rect.w - 16.0).max(8.0);
+                        let truncate =
+                            matches!(props.get("truncate"), Some(TypedValue::Bool(true)));
+                        let rendered_text = if truncate {
+                            truncate_text_ellipsis(label, max_w, &font_family, size, measurer)
+                        } else {
+                            label.clone()
+                        };
+                        let text_y = if !truncate && rect.h > size * 2.2 {
                             rect.y + size * 0.68
                         } else {
                             rect.y + rect.h * 0.5
                         };
                         self_cmds.push(DisplayCmd::DrawGlyphRun {
                             font_family,
-                            text: label.clone(),
+                            text: rendered_text,
                             x: text_x,
                             y: text_y,
                             size,
                             weight,
                             color,
                             align,
-                            max_width: Some((rect.w - 16.0).max(8.0)),
+                            max_width: if truncate { None } else { Some(max_w) },
                             glyphs: Vec::new(),
                         });
                     }
                 }
 
+                let has_tooltip = props
+                    .get("tooltip")
+                    .and_then(TypedValue::as_str)
+                    .is_some_and(|s| !s.is_empty())
+                    || props
+                        .get("disabled_tooltip")
+                        .and_then(TypedValue::as_str)
+                        .is_some_and(|s| !s.is_empty());
                 let interactive = node.action.is_some()
                     || !node.handlers.is_empty()
                     || !node.behaviors.is_empty()
                     || node.bind.is_some()
                     || parsed_polygon.is_some()
                     || node.flags.iter().any(|f| f == "hit" || f == "focus");
-                if eff_pointer_events && interactive {
+                if eff_pointer_events && (interactive || has_tooltip) {
                     self_hit_shape = Some(geom_shape.clone());
                     self_query_shape = Some(geom_shape);
                 } else if eff_pointer_events && has_opaque_chrome && self_query_shape.is_none() {
@@ -3346,6 +3626,7 @@ impl UnifiedUiEngine {
                 overlay_hits,
                 overlay_query_hits,
                 uses_time_materials,
+                has_spinners,
             );
             path.pop();
         }
@@ -4034,6 +4315,132 @@ fn emit_active_drag_overlay(drag: &ActiveDrag, out: &mut Vec<DisplayCmd>) {
         max_width: Some(pill_w - 18.0),
         glyphs: Vec::new(),
     });
+}
+
+/// Emit a viewport-clamped plain or rich multi-line Tooltip overlay (`C3`, `G-43`).
+fn emit_tooltip_overlay(
+    text: &str,
+    pointer_pos: [f32; 2],
+    viewport: Rect,
+    theme: &str,
+    measurer: &dyn TextMeasurer,
+    out: &mut Vec<DisplayCmd>,
+) {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() {
+        return;
+    }
+    let is_rich = lines.len() > 1;
+    let pad_x = 10.0f32;
+    let pad_y = 7.0f32;
+    let line_h = 16.0f32;
+    let mut max_line_w = 0.0f32;
+    for (idx, line) in lines.iter().enumerate() {
+        let sz = if is_rich && idx == 0 { 12.0 } else { 11.5 };
+        let w = measurer.measure_text(line, "sans", sz, None).0;
+        max_line_w = max_line_w.max(w);
+    }
+    let box_w = (max_line_w + pad_x * 2.0 + 4.0).clamp(64.0, (viewport.w - 16.0).max(64.0));
+    let box_h = (lines.len() as f32 * line_h + pad_y * 2.0).max(26.0);
+    let mut x = pointer_pos[0] + 14.0;
+    let mut y = pointer_pos[1] + 18.0;
+    if x + box_w > viewport.right() - 6.0 {
+        x = (viewport.right() - box_w - 6.0).max(viewport.x + 6.0);
+    }
+    if y + box_h > viewport.bottom() - 6.0 {
+        y = (pointer_pos[1] - box_h - 10.0).max(viewport.y + 6.0);
+    }
+    let light = matches!(theme, "Classic" | "Modern");
+    let bg = if light {
+        Color::rgba(250, 252, 255, 248)
+    } else {
+        Color::rgba(22, 27, 38, 248)
+    };
+    let border = if light {
+        Color::rgb(176, 186, 202)
+    } else {
+        Color::rgb(72, 86, 114)
+    };
+    let fg_title = if light {
+        Color::rgb(20, 24, 34)
+    } else {
+        Color::rgb(242, 246, 252)
+    };
+    let fg_body = if light {
+        Color::rgb(68, 78, 96)
+    } else {
+        Color::rgb(186, 198, 220)
+    };
+    out.push(DisplayCmd::DrawGeometry {
+        shape: Shape::Rect {
+            x,
+            y,
+            w: box_w,
+            h: box_h,
+            radius: 5.0,
+        },
+        fill: Some(PaintFill::Solid(bg)),
+        stroke: Some(StrokeStyle {
+            color: border,
+            width: 1.0,
+        }),
+        shadow: Some(DropShadow {
+            blur: 10.0,
+            color: Color::rgba(0, 0, 0, 140),
+            offset_x: 0.0,
+            offset_y: 3.0,
+        }),
+        antialias: true,
+    });
+    for (idx, line) in lines.iter().enumerate() {
+        let is_title = is_rich && idx == 0;
+        let is_shortcut = line.starts_with("Shortcut:") || line.starts_with("Key:");
+        let ly = y + pad_y + idx as f32 * line_h + line_h * 0.5;
+        let color = if is_shortcut {
+            Color::rgb(112, 186, 255)
+        } else if is_title || !is_rich {
+            fg_title
+        } else {
+            fg_body
+        };
+        out.push(DisplayCmd::DrawGlyphRun {
+            font_family: if is_shortcut { "mono" } else { "sans" }.into(),
+            text: (*line).to_string(),
+            x: x + pad_x,
+            y: ly,
+            size: if is_title { 12.0 } else { 11.5 },
+            weight: if is_title { 700 } else { 400 },
+            color,
+            align: TextAlign::Left,
+            max_width: Some((box_w - pad_x * 2.0).max(16.0)),
+            glyphs: Vec::new(),
+        });
+    }
+}
+
+/// Truncate single-line text to `max_w` with a trailing `"…"` using real `TextMeasurer` widths (`N12`).
+fn truncate_text_ellipsis(
+    text: &str,
+    max_w: f32,
+    family: &str,
+    size: f32,
+    measurer: &dyn TextMeasurer,
+) -> String {
+    if text.is_empty() || measurer.measure_text(text, family, size, None).0 <= max_w {
+        return text.to_string();
+    }
+    let ell = "…";
+    let ell_w = measurer.measure_text(ell, family, size, None).0;
+    let budget = (max_w - ell_w).max(0.0);
+    let mut end = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let next = idx + ch.len_utf8();
+        if measurer.measure_text(&text[..next], family, size, None).0 > budget {
+            break;
+        }
+        end = next;
+    }
+    format!("{}{}", &text[..end], ell)
 }
 
 /// Shared layout property application used by BOTH `UnifiedUiEngine` and `IncrementalScene` (`P1.8`).

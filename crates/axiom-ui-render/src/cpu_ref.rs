@@ -569,6 +569,94 @@ impl<'a> CpuReferenceRenderer<'a> {
                         true,
                     );
                 }
+                DisplayCmd::DrawMesh {
+                    vertices,
+                    indices,
+                    texture,
+                } => {
+                    let tex = texture.and_then(|h| self.images.get(&h));
+                    for tri in indices.as_chunks::<3>().0 {
+                        let (v0, v1, v2) = (
+                            vertices[tri[0] as usize],
+                            vertices[tri[1] as usize],
+                            vertices[tri[2] as usize],
+                        );
+                        let p0 = world.transform_point(v0.pos);
+                        let p1 = world.transform_point(v1.pos);
+                        let p2 = world.transform_point(v2.pos);
+                        let min_x = (p0[0].min(p1[0]).min(p2[0]).floor() as i32).max(0) as u32;
+                        let max_x = (p0[0].max(p1[0]).max(p2[0]).ceil() as i32)
+                            .min(canvas.width as i32)
+                            .max(0) as u32;
+                        let min_y = (p0[1].min(p1[1]).min(p2[1]).floor() as i32).max(0) as u32;
+                        let max_y = (p0[1].max(p1[1]).max(p2[1]).ceil() as i32)
+                            .min(canvas.height as i32)
+                            .max(0) as u32;
+                        let denom =
+                            (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
+                        if denom.abs() < 1e-6 {
+                            continue;
+                        }
+                        let inv_denom = 1.0 / denom;
+                        for py in min_y..max_y {
+                            for px in min_x..max_x {
+                                let x = px as f32 + 0.5;
+                                let y = py as f32 + 0.5;
+                                let w0 = ((p1[1] - p2[1]) * (x - p2[0])
+                                    + (p2[0] - p1[0]) * (y - p2[1]))
+                                    * inv_denom;
+                                let w1 = ((p2[1] - p0[1]) * (x - p2[0])
+                                    + (p0[0] - p2[0]) * (y - p2[1]))
+                                    * inv_denom;
+                                let w2 = 1.0 - w0 - w1;
+                                if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
+                                    continue;
+                                }
+                                if !in_clips(clips, x, y) {
+                                    continue;
+                                }
+                                let r = (v0.color.r as f32 * w0
+                                    + v1.color.r as f32 * w1
+                                    + v2.color.r as f32 * w2)
+                                    .clamp(0.0, 255.0);
+                                let g = (v0.color.g as f32 * w0
+                                    + v1.color.g as f32 * w1
+                                    + v2.color.g as f32 * w2)
+                                    .clamp(0.0, 255.0);
+                                let b = (v0.color.b as f32 * w0
+                                    + v1.color.b as f32 * w1
+                                    + v2.color.b as f32 * w2)
+                                    .clamp(0.0, 255.0);
+                                let a = (v0.color.a as f32 * w0
+                                    + v1.color.a as f32 * w1
+                                    + v2.color.a as f32 * w2)
+                                    .clamp(0.0, 255.0);
+                                let mut col = Color::rgba(r as u8, g as u8, b as u8, a as u8);
+                                if let Some(img) = tex {
+                                    let u = (v0.uv[0] * w0 + v1.uv[0] * w1 + v2.uv[0] * w2)
+                                        .clamp(0.0, 1.0);
+                                    let v = (v0.uv[1] * w0 + v1.uv[1] * w1 + v2.uv[1] * w2)
+                                        .clamp(0.0, 1.0);
+                                    let tx = ((u * (img.width.saturating_sub(1) as f32)).round()
+                                        as u32)
+                                        .min(img.width.saturating_sub(1));
+                                    let ty = ((v * (img.height.saturating_sub(1) as f32)).round()
+                                        as u32)
+                                        .min(img.height.saturating_sub(1));
+                                    let tp = img.pixel(tx, ty);
+                                    col = Color::rgba(
+                                        ((col.r as u16 * tp[0] as u16) / 255) as u8,
+                                        ((col.g as u16 * tp[1] as u16) / 255) as u8,
+                                        ((col.b as u16 * tp[2] as u16) / 255) as u8,
+                                        ((col.a as u16 * tp[3] as u16) / 255) as u8,
+                                    );
+                                }
+                                let src = canvas.to_working(col, 1.0);
+                                canvas.blend_pixel(px, py, src, BlendMode::SourceOver);
+                            }
+                        }
+                    }
+                }
                 DisplayCmd::ViewportHole { .. } => {
                     // Transparent hole intentionally leaves swapchain pixels untouched.
                 }

@@ -1643,6 +1643,29 @@ impl AxiomWgpuRenderer {
                     // rather than rejecting the entire DisplayList.
                     let _ = nine_slice;
                 }
+                DisplayCmd::DrawMesh {
+                    texture: Some(tex_handle),
+                    ..
+                } => {
+                    let tex = self.textures.get(tex_handle).ok_or_else(|| {
+                        UiError::code(
+                            "unregistered_texture",
+                            format!(
+                                "mesh texture handle ({}, gen {}) is not registered",
+                                tex_handle.id, tex_handle.generation
+                            ),
+                        )
+                    })?;
+                    if tex.device_generation != self.device_generation {
+                        return Err(UiError::code(
+                            "stale_device_resource",
+                            format!(
+                                "mesh texture ({}, gen {}) belongs to stale device generation {} (current {})",
+                                tex_handle.id, tex_handle.generation, tex.device_generation, self.device_generation
+                            ),
+                        ));
+                    }
+                }
                 DisplayCmd::DrawExternalSurface {
                     surface,
                     src_rect,
@@ -2376,6 +2399,48 @@ impl AxiomWgpuRenderer {
                             idx_start,
                             idx_end,
                         );
+                    }
+                }
+                DisplayCmd::DrawMesh {
+                    vertices,
+                    indices,
+                    texture,
+                } => {
+                    if !indices.is_empty() && !vertices.is_empty() {
+                        let base = self.scratch_verts.len() as u32;
+                        let idx_start = self.scratch_indices.len() as u32;
+                        for v in vertices {
+                            let p = world.transform_point(v.pos);
+                            self.scratch_verts.push(UiVertex {
+                                pos: p,
+                                uv: v.uv,
+                                color: color_to_profile_rgba(v.color, profile),
+                            });
+                        }
+                        for &i in indices {
+                            self.scratch_indices.push(base + i);
+                        }
+                        let idx_end = self.scratch_indices.len() as u32;
+                        if let Some(tex_handle) = texture {
+                            if self.textures.contains_key(tex_handle) {
+                                record_range(
+                                    &mut self.cached_ops,
+                                    CachedDrawKind::Image {
+                                        handle: *tex_handle,
+                                        premul: profile == ColorProfile::LinearPremultiplied,
+                                    },
+                                    idx_start,
+                                    idx_end,
+                                );
+                            }
+                        } else {
+                            record_range(
+                                &mut self.cached_ops,
+                                CachedDrawKind::Solid { premul: use_premul },
+                                idx_start,
+                                idx_end,
+                            );
+                        }
                     }
                 }
                 DisplayCmd::Layer { .. }
@@ -3210,6 +3275,113 @@ impl AxiomWgpuRenderer {
                             rp.draw_indexed(0..mi.len() as u32, 0, 0..1);
                             stats.draw_calls += 1;
                             stats.triangles += (mi.len() / 3) as u32;
+                        }
+                    }
+                }
+                DisplayCmd::DrawMesh {
+                    vertices,
+                    indices,
+                    texture,
+                } => {
+                    if !indices.is_empty() && !vertices.is_empty() {
+                        if let Some(tex_handle) = texture {
+                            flush_batches(
+                                &mut solid_verts,
+                                &mut solid_indices,
+                                &mut glyph_verts,
+                                &mut glyph_indices,
+                                encoder,
+                                stats,
+                                active_solid_pipe,
+                                &self.glyph_pipeline,
+                                &self.globals_bg,
+                                self.glyph_atlas.page_bind_group(current_glyph_page),
+                            );
+                            if let Some(tex) = self.textures.get(tex_handle) {
+                                if scissor[2] > 0 && scissor[3] > 0 {
+                                    let mv: Vec<UiVertex> = vertices
+                                        .iter()
+                                        .map(|v| UiVertex {
+                                            pos: world.transform_point(v.pos),
+                                            uv: v.uv,
+                                            color: color_to_profile_rgba(v.color, profile),
+                                        })
+                                        .collect();
+                                    let vb = device.create_buffer_init(
+                                        &wgpu::util::BufferInitDescriptor {
+                                            label: Some("axiom_ui_mesh_vb"),
+                                            contents: bytemuck::cast_slice(&mv),
+                                            usage: wgpu::BufferUsages::VERTEX,
+                                        },
+                                    );
+                                    let ib = device.create_buffer_init(
+                                        &wgpu::util::BufferInitDescriptor {
+                                            label: Some("axiom_ui_mesh_ib"),
+                                            contents: bytemuck::cast_slice(indices),
+                                            usage: wgpu::BufferUsages::INDEX,
+                                        },
+                                    );
+                                    let pipe = if profile == ColorProfile::LinearPremultiplied {
+                                        &self.image_pipeline_premul
+                                    } else {
+                                        &self.image_pipeline
+                                    };
+                                    let mut rp =
+                                        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                            label: Some("axiom_ui_mesh_tex_pass"),
+                                            color_attachments: &[Some(
+                                                wgpu::RenderPassColorAttachment {
+                                                    view: target_view,
+                                                    resolve_target: None,
+                                                    ops: wgpu::Operations {
+                                                        load: wgpu::LoadOp::Load,
+                                                        store: wgpu::StoreOp::Store,
+                                                    },
+                                                },
+                                            )],
+                                            depth_stencil_attachment: None,
+                                            timestamp_writes: None,
+                                            occlusion_query_set: None,
+                                        });
+                                    rp.set_scissor_rect(
+                                        scissor[0], scissor[1], scissor[2], scissor[3],
+                                    );
+                                    rp.set_pipeline(pipe);
+                                    rp.set_bind_group(0, &self.globals_bg, &[]);
+                                    rp.set_bind_group(1, &tex.bind_group, &[]);
+                                    rp.set_vertex_buffer(0, vb.slice(..));
+                                    rp.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                                    rp.draw_indexed(0..indices.len() as u32, 0, 0..1);
+                                    stats.draw_calls += 1;
+                                    stats.triangles += (indices.len() / 3) as u32;
+                                }
+                            }
+                        } else {
+                            if !glyph_indices.is_empty() {
+                                flush_batches(
+                                    &mut solid_verts,
+                                    &mut solid_indices,
+                                    &mut glyph_verts,
+                                    &mut glyph_indices,
+                                    encoder,
+                                    stats,
+                                    active_solid_pipe,
+                                    &self.glyph_pipeline,
+                                    &self.globals_bg,
+                                    self.glyph_atlas.page_bind_group(current_glyph_page),
+                                );
+                            }
+                            let base = solid_verts.len() as u32;
+                            for v in vertices {
+                                solid_verts.push(UiVertex {
+                                    pos: world.transform_point(v.pos),
+                                    uv: v.uv,
+                                    color: color_to_profile_rgba(v.color, profile),
+                                });
+                            }
+                            for &i in indices {
+                                solid_indices.push(base + i);
+                            }
                         }
                     }
                 }

@@ -13,7 +13,7 @@
 
 use axiom_ui_core::{
     fixed_visible_range, ActionRef, Color, DisplayCmd, DragPayload, DropShadow, FileDialogRequest,
-    FillRule, GradientStop, HeuristicTextMeasurer, Length, LinearGradient, PaintFill,
+    FillRule, GradientStop, HeuristicTextMeasurer, Length, LinearGradient, MeshVertex, PaintFill,
     PointerButton, Rect, ResourceHandle, Shape, StrokeStyle, TextAlign, TextMeasurer, TypedValue,
     UiKeyEvent, WidgetEventCtx, WidgetPaintCtx, WidgetPaintProvider, WidgetPaintRegistry,
 };
@@ -31,6 +31,7 @@ pub fn register_standard_widgets(reg: &mut WidgetPaintRegistry) {
     reg.register("Toggle", Arc::new(CheckboxWidget { as_switch: true }));
     reg.register("RadioButton", Arc::new(RadioButtonWidget));
     reg.register("Slider", Arc::new(SliderWidget));
+    reg.register("NumberInput", Arc::new(NumberInputWidget));
     reg.register("Input", Arc::new(InputWidget));
     reg.register("TextArea", Arc::new(TextAreaWidget));
     reg.register("ComboBox", Arc::new(ComboBoxWidget));
@@ -63,6 +64,9 @@ pub fn register_standard_widgets(reg: &mut WidgetPaintRegistry) {
     reg.register("FilePicker", Arc::new(FilePickerWidget));
     reg.register("Chart", Arc::new(ChartWidget));
     reg.register("Donut", Arc::new(DonutWidget));
+    reg.register("Collapsible", Arc::new(CollapsibleWidget));
+    reg.register("Spinner", Arc::new(SpinnerWidget));
+    reg.register("Link", Arc::new(LinkWidget));
 }
 
 // ============================================================================
@@ -929,17 +933,19 @@ impl WidgetPaintProvider for CheckboxWidget {
         } else {
             let bs = 18.0;
             let bx = Rect::new(ctx.rect.x, cy - bs * 0.5, bs, bs);
+            let indeterminate = prop_bool(ctx.props, "indeterminate").unwrap_or(false);
+            let active_fill = checked || indeterminate;
             push_rect(
                 out,
                 bx,
                 4.0,
-                Some(PaintFill::Solid(if checked {
+                Some(PaintFill::Solid(if active_fill {
                     pal.accent
                 } else {
                     pal.input_bg
                 })),
                 Some(StrokeStyle {
-                    color: if ctx.focus_visible || checked {
+                    color: if ctx.focus_visible || active_fill {
                         pal.accent_hover
                     } else {
                         pal.border_strong
@@ -948,7 +954,18 @@ impl WidgetPaintProvider for CheckboxWidget {
                 }),
                 None,
             );
-            if checked {
+            if indeterminate {
+                out.push(DisplayCmd::DrawLine {
+                    x1: bx.x + 4.0,
+                    y1: bx.y + bs * 0.5,
+                    x2: bx.right() - 4.0,
+                    y2: bx.y + bs * 0.5,
+                    stroke: StrokeStyle {
+                        color: Color::WHITE,
+                        width: 2.2,
+                    },
+                });
+            } else if checked {
                 out.push(DisplayCmd::DrawLine {
                     x1: bx.x + 4.0,
                     y1: bx.y + 9.5,
@@ -2134,6 +2151,340 @@ impl TextAreaWidget {
         out
     }
 
+    fn scroll_x_key(props: &IndexMap<String, TypedValue>) -> String {
+        Self::doc_key(props)
+            .map(|k| format!("scroll_x::{k}"))
+            .unwrap_or_else(|| "scroll_x".into())
+    }
+
+    /// Per-span syntax color & optional underline segment (`C9`, `G-49`).
+    fn collect_line_spans(
+        props: &IndexMap<String, TypedValue>,
+        line_idx: usize,
+        line: &str,
+        syntax: &str,
+        default_col: Color,
+    ) -> Vec<(usize, usize, Color, Option<Color>, bool, u16)> {
+        let mut out: Vec<(usize, usize, Color, Option<Color>, bool, u16)> = Vec::new();
+        if let Some(TypedValue::List(items)) = props.get("spans") {
+            for item in items {
+                let TypedValue::Record(rec) = item else {
+                    continue;
+                };
+                let ln = rec
+                    .get("line")
+                    .and_then(TypedValue::as_f64)
+                    .map(|n| n.max(0.0) as usize);
+                if ln != Some(line_idx) {
+                    continue;
+                }
+                let start = rec
+                    .get("start")
+                    .or_else(|| rec.get("col"))
+                    .and_then(TypedValue::as_f64)
+                    .unwrap_or(0.0)
+                    .max(0.0) as usize;
+                let end = rec
+                    .get("end")
+                    .or_else(|| rec.get("end_col"))
+                    .and_then(TypedValue::as_f64)
+                    .map(|n| n.max(0.0) as usize)
+                    .unwrap_or(line.len());
+                let s = clamp_boundary(line, start.min(line.len()));
+                let e = clamp_boundary(line, end.min(line.len()));
+                if e <= s {
+                    continue;
+                }
+                let col = rec
+                    .get("color")
+                    .and_then(|v| match v {
+                        TypedValue::Color(c) => Some(*c),
+                        TypedValue::String(s) => Color::parse(s).ok(),
+                        _ => None,
+                    })
+                    .unwrap_or(default_col);
+                let ul = rec.get("underline_color").and_then(|v| match v {
+                    TypedValue::Color(c) => Some(*c),
+                    TypedValue::String(s) => Color::parse(s).ok(),
+                    _ => None,
+                });
+                let wavy = rec
+                    .get("wavy")
+                    .and_then(TypedValue::as_bool)
+                    .unwrap_or(false);
+                let weight = if rec
+                    .get("bold")
+                    .and_then(TypedValue::as_bool)
+                    .unwrap_or(false)
+                {
+                    700
+                } else {
+                    400
+                };
+                out.push((s, e, col, ul, wavy, weight));
+            }
+            if !out.is_empty() {
+                out.sort_by_key(|t| t.0);
+                return out;
+            }
+        }
+
+        // Built-in per-token syntax highlighting fallback (WGSL / Rust / AUL / JSON / Markdown)
+        if syntax.is_empty() || syntax == "plain" {
+            return out;
+        }
+        let kw_col = Color::rgb(138, 186, 255);
+        let ty_col = Color::rgb(112, 220, 206);
+        let str_col = Color::rgb(232, 184, 120);
+        let num_col = Color::rgb(208, 166, 255);
+        let cmt_col = Color::rgb(112, 168, 128);
+        let attr_col = Color::rgb(235, 164, 198);
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            // Line comments
+            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                out.push((i, bytes.len(), cmt_col, None, false, 400));
+                break;
+            }
+            // Strings
+            if bytes[i] == b'"' {
+                let start = i;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                out.push((start, i, str_col, None, false, 400));
+                continue;
+            }
+            // WGSL / AUL `@attribute` / `@binding`
+            if bytes[i] == b'@' {
+                let start = i;
+                i += 1;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
+                {
+                    i += 1;
+                }
+                out.push((start, i, attr_col, None, false, 400));
+                continue;
+            }
+            // Numbers
+            if bytes[i].is_ascii_digit() {
+                let start = i;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.' || bytes[i] == b'_')
+                {
+                    i += 1;
+                }
+                out.push((start, i, num_col, None, false, 400));
+                continue;
+            }
+            // Identifiers / keywords / types
+            if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let tok = &line[start..i];
+                let is_kw = match syntax {
+                    "wgsl" => matches!(
+                        tok,
+                        "fn" | "let"
+                            | "var"
+                            | "const"
+                            | "struct"
+                            | "return"
+                            | "if"
+                            | "else"
+                            | "for"
+                            | "while"
+                            | "loop"
+                            | "break"
+                            | "continue"
+                            | "uniform"
+                            | "storage"
+                            | "workgroup"
+                            | "true"
+                            | "false"
+                    ),
+                    "rust" => matches!(
+                        tok,
+                        "fn" | "pub"
+                            | "struct"
+                            | "enum"
+                            | "impl"
+                            | "trait"
+                            | "use"
+                            | "mod"
+                            | "let"
+                            | "mut"
+                            | "const"
+                            | "return"
+                            | "if"
+                            | "else"
+                            | "match"
+                            | "for"
+                            | "while"
+                            | "loop"
+                            | "true"
+                            | "false"
+                            | "self"
+                            | "Self"
+                    ),
+                    "aul" => matches!(
+                        tok,
+                        "use"
+                            | "style"
+                            | "component"
+                            | "behavior"
+                            | "for"
+                            | "if"
+                            | "with"
+                            | "scope"
+                            | "true"
+                            | "false"
+                    ),
+                    "json" => matches!(tok, "true" | "false" | "null"),
+                    _ => false,
+                };
+                let is_ty = matches!(
+                    tok,
+                    "f32"
+                        | "f64"
+                        | "u32"
+                        | "i32"
+                        | "usize"
+                        | "bool"
+                        | "vec2"
+                        | "vec3"
+                        | "vec4"
+                        | "mat3x3"
+                        | "mat4x4"
+                        | "texture_2d"
+                        | "sampler"
+                        | "String"
+                        | "Option"
+                        | "Result"
+                        | "Vec"
+                );
+                if is_kw {
+                    out.push((start, i, kw_col, None, false, 600));
+                } else if is_ty {
+                    out.push((start, i, ty_col, None, false, 400));
+                }
+                continue;
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// Collect inline error/warning diagnostics for a line (`C9`, `G-49`).
+    fn collect_line_diagnostics(
+        props: &IndexMap<String, TypedValue>,
+        line_idx: usize,
+        line: &str,
+    ) -> Vec<(usize, usize, Color, String)> {
+        let mut out = Vec::new();
+        let Some(TypedValue::List(items)) = props.get("diagnostics") else {
+            return out;
+        };
+        for item in items {
+            let TypedValue::Record(rec) = item else {
+                continue;
+            };
+            let ln = rec
+                .get("line")
+                .and_then(TypedValue::as_f64)
+                .map(|n| n.max(0.0) as usize);
+            if ln != Some(line_idx) {
+                continue;
+            }
+            let start = rec
+                .get("col")
+                .or_else(|| rec.get("start"))
+                .and_then(TypedValue::as_f64)
+                .unwrap_or(0.0)
+                .max(0.0) as usize;
+            let end = rec
+                .get("end_col")
+                .or_else(|| rec.get("end"))
+                .and_then(TypedValue::as_f64)
+                .map(|n| n.max(0.0) as usize)
+                .unwrap_or_else(|| (start + 4).min(line.len()).max(start));
+            let s = clamp_boundary(line, start.min(line.len()));
+            let mut e = clamp_boundary(line, end.min(line.len()));
+            if e <= s && !line.is_empty() {
+                e = next_grapheme(line, s.min(line.len().saturating_sub(1)));
+            }
+            let sev = rec
+                .get("severity")
+                .and_then(TypedValue::as_str)
+                .unwrap_or("error");
+            let col = match sev {
+                "warn" | "warning" => Color::rgb(245, 190, 74),
+                "info" | "hint" => Color::rgb(96, 178, 255),
+                _ => Color::rgb(244, 92, 92),
+            };
+            let msg = rec
+                .get("message")
+                .and_then(TypedValue::as_str)
+                .unwrap_or("")
+                .to_string();
+            out.push((s, e, col, msg));
+        }
+        out
+    }
+
+    fn emit_wavy_underline(
+        out: &mut Vec<DisplayCmd>,
+        x0: f32,
+        x1: f32,
+        base_y: f32,
+        color: Color,
+        wavy: bool,
+    ) {
+        let end_x = x1.max(x0 + 6.0);
+        if !wavy {
+            out.push(DisplayCmd::DrawLine {
+                x1: x0,
+                y1: base_y,
+                x2: end_x,
+                y2: base_y,
+                stroke: StrokeStyle { color, width: 1.4 },
+            });
+            return;
+        }
+        let step = 4.0f32;
+        let amp = 1.6f32;
+        let mut x = x0;
+        let mut up = true;
+        while x < end_x {
+            let nx = (x + step).min(end_x);
+            let y1 = if up { base_y - amp } else { base_y + amp };
+            let y2 = if up { base_y + amp } else { base_y - amp };
+            out.push(DisplayCmd::DrawLine {
+                x1: x,
+                y1,
+                x2: nx,
+                y2,
+                stroke: StrokeStyle { color, width: 1.3 },
+            });
+            x = nx;
+            up = !up;
+        }
+    }
+
+    #[allow(dead_code)]
     fn syntax_line_color(line: &str, syntax: &str, default_col: Color) -> Color {
         let trimmed = line.trim_start();
         if syntax.is_empty() || syntax == "plain" {
@@ -2308,9 +2659,12 @@ impl WidgetPaintProvider for TextAreaWidget {
         let syntax = prop_str(ctx.props, "syntax").unwrap_or("");
         let find_q = prop_str(ctx.props, "find_query").unwrap_or("");
         let find_q_lower = find_q.to_ascii_lowercase();
-        let wrap = prop_bool(ctx.props, "wrap").unwrap_or(false);
+        let wrap = prop_bool(ctx.props, "word_wrap")
+            .or_else(|| prop_bool(ctx.props, "wrap"))
+            .unwrap_or(false);
         let gutter_w = 44.0;
         let sk = Self::scroll_key(ctx.props);
+        let skx = Self::scroll_x_key(ctx.props);
         let ck = Self::caret_key(ctx.props);
         let ak = Self::anchor_key(ctx.props);
         let scroll_y = ctx
@@ -2319,6 +2673,15 @@ impl WidgetPaintProvider for TextAreaWidget {
             .or_else(|| ctx.state.get("scroll_y"))
             .and_then(TypedValue::as_f64)
             .unwrap_or(0.0) as f32;
+        let scroll_x = if wrap {
+            0.0
+        } else {
+            ctx.state
+                .get(&skx)
+                .or_else(|| ctx.state.get("scroll_x"))
+                .and_then(TypedValue::as_f64)
+                .unwrap_or(0.0) as f32
+        };
         let caret = clamp_boundary(
             &text,
             ctx.state
@@ -2368,18 +2731,24 @@ impl WidgetPaintProvider for TextAreaWidget {
             },
         });
 
-        let text_x = ctx.rect.x + gutter_w + 10.0;
+        let text_x = ctx.rect.x + gutter_w + 10.0 - scroll_x;
         let base_text_col = prop_color(ctx.props, "color").unwrap_or(pal.text);
+        let mut max_line_w = 0.0f32;
+        let mut code_cmds = Vec::new();
         for (vi, &(li, line_start, line_end, is_first_wrap)) in visual_lines.iter().enumerate() {
+            let line = &text[line_start..line_end];
+            if !wrap {
+                max_line_w =
+                    max_line_w.max(ctx.text_measurer.measure_text(line, fam, size, None).0);
+            }
             let ly = ctx.rect.y + 8.0 + vi as f32 * line_h - scroll_y;
             if ly + line_h < ctx.rect.y || ly > ctx.rect.bottom() {
                 continue;
             }
-            let line = &text[line_start..line_end];
             let is_caret_row = ctx.focused && vi == caret_vis_idx;
             if is_caret_row {
                 push_rect(
-                    &mut inner,
+                    &mut code_cmds,
                     Rect::new(
                         ctx.rect.x + gutter_w + 1.0,
                         ly,
@@ -2409,7 +2778,7 @@ impl WidgetPaintProvider for TextAreaWidget {
                                 .text_measurer
                                 .cursor_x_for_byte(line, m1, fam, size, 400);
                         push_rect(
-                            &mut inner,
+                            &mut code_cmds,
                             Rect::new(hx0, ly + 2.0, (hx1 - hx0).max(4.0), line_h - 4.0),
                             2.0,
                             Some(PaintFill::Solid(with_alpha(pal.warning, 95))),
@@ -2439,7 +2808,7 @@ impl WidgetPaintProvider for TextAreaWidget {
                         .text_measurer
                         .cursor_x_for_byte(line, s1, fam, size, 400);
                 push_rect(
-                    &mut inner,
+                    &mut code_cmds,
                     Rect::new(x0, ly + 1.0, (x1 - x0).max(4.0), line_h - 2.0),
                     2.0,
                     Some(PaintFill::Solid(with_alpha(pal.accent, 110))),
@@ -2476,19 +2845,112 @@ impl WidgetPaintProvider for TextAreaWidget {
             } else {
                 Cow::Borrowed(line)
             };
-            let line_col = Self::syntax_line_color(line, syntax, base_text_col);
-            push_text(
-                &mut inner,
-                display_line.as_ref(),
-                text_x,
-                ly + line_h * 0.5,
-                size,
-                400,
-                line_col,
-                TextAlign::Left,
-                None,
-                fam,
-            );
+            let spans = if is_caret_row && !ctx.ime_preedit.is_empty() {
+                Vec::new()
+            } else {
+                Self::collect_line_spans(ctx.props, li, line, syntax, base_text_col)
+            };
+            if spans.is_empty() {
+                push_text(
+                    &mut code_cmds,
+                    display_line.as_ref(),
+                    text_x,
+                    ly + line_h * 0.5,
+                    size,
+                    400,
+                    base_text_col,
+                    TextAlign::Left,
+                    None,
+                    fam,
+                );
+            } else {
+                let mut cursor = 0usize;
+                for (s, e, col, ul, wavy, weight) in spans {
+                    if s > cursor {
+                        let seg = &line[cursor..s];
+                        let sx = text_x
+                            + ctx
+                                .text_measurer
+                                .cursor_x_for_byte(line, cursor, fam, size, 400);
+                        push_text(
+                            &mut code_cmds,
+                            seg,
+                            sx,
+                            ly + line_h * 0.5,
+                            size,
+                            400,
+                            base_text_col,
+                            TextAlign::Left,
+                            None,
+                            fam,
+                        );
+                    }
+                    let seg_s = s.max(cursor);
+                    if e > seg_s {
+                        let seg = &line[seg_s..e];
+                        let sx0 = text_x
+                            + ctx
+                                .text_measurer
+                                .cursor_x_for_byte(line, seg_s, fam, size, 400);
+                        push_text(
+                            &mut code_cmds,
+                            seg,
+                            sx0,
+                            ly + line_h * 0.5,
+                            size,
+                            weight,
+                            col,
+                            TextAlign::Left,
+                            None,
+                            fam,
+                        );
+                        if let Some(ul_col) = ul {
+                            let sx1 = text_x
+                                + ctx.text_measurer.cursor_x_for_byte(line, e, fam, size, 400);
+                            Self::emit_wavy_underline(
+                                &mut code_cmds,
+                                sx0,
+                                sx1,
+                                ly + line_h - 2.5,
+                                ul_col,
+                                wavy,
+                            );
+                        }
+                        cursor = e;
+                    }
+                }
+                if cursor < line.len() {
+                    let seg = &line[cursor..];
+                    let sx = text_x
+                        + ctx
+                            .text_measurer
+                            .cursor_x_for_byte(line, cursor, fam, size, 400);
+                    push_text(
+                        &mut code_cmds,
+                        seg,
+                        sx,
+                        ly + line_h * 0.5,
+                        size,
+                        400,
+                        base_text_col,
+                        TextAlign::Left,
+                        None,
+                        fam,
+                    );
+                }
+            }
+            // Inline diagnostics wavy underlines (`C9`, `G-49`)
+            for (ds, de, dcol, _msg) in Self::collect_line_diagnostics(ctx.props, li, line) {
+                let dx0 = text_x
+                    + ctx
+                        .text_measurer
+                        .cursor_x_for_byte(line, ds, fam, size, 400);
+                let dx1 = text_x
+                    + ctx
+                        .text_measurer
+                        .cursor_x_for_byte(line, de, fam, size, 400);
+                Self::emit_wavy_underline(&mut code_cmds, dx0, dx1, ly + line_h - 2.5, dcol, true);
+            }
             if is_caret_row {
                 let rel = clamp_boundary(line, caret.saturating_sub(line_start));
                 let caret_byte = rel + ctx.ime_preedit.len();
@@ -2509,7 +2971,7 @@ impl WidgetPaintProvider for TextAreaWidget {
                             size,
                             400,
                         );
-                    inner.push(DisplayCmd::DrawLine {
+                    code_cmds.push(DisplayCmd::DrawLine {
                         x1: px0,
                         y1: ly + line_h - 3.0,
                         x2: cx,
@@ -2520,7 +2982,7 @@ impl WidgetPaintProvider for TextAreaWidget {
                         },
                     });
                 }
-                inner.push(DisplayCmd::DrawLine {
+                code_cmds.push(DisplayCmd::DrawLine {
                     x1: cx,
                     y1: ly + 2.0,
                     x2: cx,
@@ -2532,8 +2994,19 @@ impl WidgetPaintProvider for TextAreaWidget {
                 });
             }
         }
+        // Clip code area strictly to the right of the gutter so horizontal scrolling never bleeds over line numbers
+        inner.push(DisplayCmd::Clip {
+            shape: Shape::rect(
+                ctx.rect.x + gutter_w + 1.0,
+                ctx.rect.y + 1.0,
+                (ctx.rect.w - gutter_w - 2.0).max(1.0),
+                (ctx.rect.h - 2.0).max(1.0),
+            ),
+            rule: FillRule::EvenOdd,
+            children: code_cmds,
+        });
 
-        // Scrollbar thumb when content overflows
+        // Vertical scrollbar thumb when content overflows
         let content_h = visual_lines.len() as f32 * line_h + 16.0;
         if content_h > ctx.rect.h {
             let thumb_h = (ctx.rect.h * (ctx.rect.h / content_h)).clamp(24.0, ctx.rect.h - 8.0);
@@ -2544,6 +3017,23 @@ impl WidgetPaintProvider for TextAreaWidget {
             push_rect(
                 &mut inner,
                 Rect::new(ctx.rect.right() - 8.0, ty, 6.0, thumb_h),
+                3.0,
+                Some(PaintFill::Solid(with_alpha(pal.border_strong, 200))),
+                None,
+                None,
+            );
+        }
+        // Horizontal scrollbar thumb when !wrap and lines exceed content width (`C9`)
+        let code_view_w = (ctx.rect.w - gutter_w - 20.0).max(32.0);
+        if !wrap && max_line_w > code_view_w {
+            let track_x = ctx.rect.x + gutter_w + 4.0;
+            let track_w = (ctx.rect.w - gutter_w - 16.0).max(24.0);
+            let thumb_w = (track_w * (code_view_w / max_line_w)).clamp(24.0, track_w);
+            let max_sx = (max_line_w - code_view_w + 24.0).max(1.0);
+            let tx = track_x + (scroll_x / max_sx).clamp(0.0, 1.0) * (track_w - thumb_w);
+            push_rect(
+                &mut inner,
+                Rect::new(tx, ctx.rect.bottom() - 8.0, thumb_w, 5.5),
                 3.0,
                 Some(PaintFill::Solid(with_alpha(pal.border_strong, 200))),
                 None,
@@ -2571,25 +3061,78 @@ impl WidgetPaintProvider for TextAreaWidget {
         x: f32,
         y: f32,
     ) -> bool {
-        if button == PointerButton::Left && kind == "pointerdown" {
-            let (text, _, _) = Self::sync_from_props(ctx);
-            let size = prop_f32(ctx.props, "font").unwrap_or(13.0).clamp(9.0, 32.0);
-            let line_h = (size * 1.54).ceil();
-            let fam = prop_str(ctx.props, "font_family").unwrap_or("monospace");
-            let wrap = prop_bool(ctx.props, "wrap").unwrap_or(false);
-            let gutter_w = 44.0;
+        let size = prop_f32(ctx.props, "font").unwrap_or(13.0).clamp(9.0, 32.0);
+        let line_h = (size * 1.54).ceil();
+        let fam = prop_str(ctx.props, "font_family").unwrap_or("monospace");
+        let wrap = prop_bool(ctx.props, "word_wrap")
+            .or_else(|| prop_bool(ctx.props, "wrap"))
+            .unwrap_or(false);
+        let gutter_w = 44.0;
+        let sk = Self::scroll_key(ctx.props);
+        let skx = Self::scroll_x_key(ctx.props);
+        let scroll_y = ctx
+            .state
+            .get(&sk)
+            .or_else(|| ctx.state.get("scroll_y"))
+            .and_then(TypedValue::as_f64)
+            .unwrap_or(0.0) as f32;
+        let scroll_x = if wrap {
+            0.0
+        } else {
+            ctx.state
+                .get(&skx)
+                .or_else(|| ctx.state.get("scroll_x"))
+                .and_then(TypedValue::as_f64)
+                .unwrap_or(0.0) as f32
+        };
+
+        // Hover over diagnostic underline populates `__hover_tooltip` for C3 Tooltip system (`C9`)
+        if kind == "pointermove" {
+            let text = Self::current_text(ctx.props, ctx.state);
             let wrap_w = if wrap {
                 Some((ctx.rect.w - gutter_w - 24.0).max(80.0))
             } else {
                 None
             };
-            let sk = Self::scroll_key(ctx.props);
-            let scroll_y = ctx
-                .state
-                .get(&sk)
-                .or_else(|| ctx.state.get("scroll_y"))
-                .and_then(TypedValue::as_f64)
-                .unwrap_or(0.0) as f32;
+            let visual_lines =
+                Self::build_visual_lines(&text, wrap_w, fam, size, ctx.text_measurer);
+            let mut found_msg: Option<String> = None;
+            if y >= ctx.rect.y + 8.0 && x >= ctx.rect.x + gutter_w {
+                let vis_idx =
+                    (((y - (ctx.rect.y + 8.0) + scroll_y).max(0.0)) / line_h).floor() as usize;
+                if let Some(&(li, seg_start, seg_end, _)) = visual_lines.get(vis_idx) {
+                    let seg = &text[seg_start..seg_end];
+                    let rel_x = (x - (ctx.rect.x + gutter_w + 10.0) + scroll_x).max(0.0);
+                    let rel_byte = ctx
+                        .text_measurer
+                        .byte_offset_for_x(seg, rel_x, fam, size, 400);
+                    for (ds, de, _, msg) in Self::collect_line_diagnostics(ctx.props, li, seg) {
+                        if !msg.is_empty() && rel_byte >= ds && rel_byte <= de.max(ds + 1) {
+                            found_msg = Some(msg);
+                            break;
+                        }
+                    }
+                }
+            }
+            match found_msg {
+                Some(m) => {
+                    ctx.state
+                        .insert("__hover_tooltip".into(), TypedValue::String(m));
+                }
+                None => {
+                    ctx.state.shift_remove("__hover_tooltip");
+                }
+            }
+            return false;
+        }
+
+        if button == PointerButton::Left && kind == "pointerdown" {
+            let (text, _, _) = Self::sync_from_props(ctx);
+            let wrap_w = if wrap {
+                Some((ctx.rect.w - gutter_w - 24.0).max(80.0))
+            } else {
+                None
+            };
             let visual_lines =
                 Self::build_visual_lines(&text, wrap_w, fam, size, ctx.text_measurer);
             let vis_idx =
@@ -2597,7 +3140,7 @@ impl WidgetPaintProvider for TextAreaWidget {
             let vis_idx = vis_idx.min(visual_lines.len().saturating_sub(1));
             let (_, seg_start, seg_end, _) = visual_lines[vis_idx];
             let seg = &text[seg_start..seg_end];
-            let rel_x = (x - (ctx.rect.x + gutter_w + 10.0)).max(0.0);
+            let rel_x = (x - (ctx.rect.x + gutter_w + 10.0) + scroll_x).max(0.0);
             let rel_byte = ctx
                 .text_measurer
                 .byte_offset_for_x(seg, rel_x, fam, size, 400);
@@ -2621,17 +3164,40 @@ impl WidgetPaintProvider for TextAreaWidget {
         button == PointerButton::Left && kind == "pointerup"
     }
 
-    fn on_wheel(&self, ctx: &mut WidgetEventCtx<'_>, _dx: f32, dy: f32) -> bool {
+    fn on_wheel(&self, ctx: &mut WidgetEventCtx<'_>, dx: f32, dy: f32) -> bool {
+        let wrap = prop_bool(ctx.props, "word_wrap")
+            .or_else(|| prop_bool(ctx.props, "wrap"))
+            .unwrap_or(false);
         let sk = Self::scroll_key(ctx.props);
-        let cur = ctx
-            .state
-            .get(&sk)
-            .or_else(|| ctx.state.get("scroll_y"))
-            .and_then(TypedValue::as_f64)
-            .unwrap_or(0.0);
-        let next = (cur - dy as f64).max(0.0);
-        ctx.state.insert(sk, TypedValue::Float(next));
-        ctx.state.insert("scroll_y".into(), TypedValue::Float(next));
+        let skx = Self::scroll_x_key(ctx.props);
+        let (eff_dx, eff_dy) = if !wrap && ctx.modifiers.shift && dx.abs() < 1e-4 {
+            (dy, 0.0)
+        } else {
+            (dx, dy)
+        };
+        if eff_dy.abs() > 1e-4 {
+            let cur = ctx
+                .state
+                .get(&sk)
+                .or_else(|| ctx.state.get("scroll_y"))
+                .and_then(TypedValue::as_f64)
+                .unwrap_or(0.0);
+            let next = (cur - eff_dy as f64).max(0.0);
+            ctx.state.insert(sk, TypedValue::Float(next));
+            ctx.state.insert("scroll_y".into(), TypedValue::Float(next));
+        }
+        if !wrap && eff_dx.abs() > 1e-4 {
+            let cur_x = ctx
+                .state
+                .get(&skx)
+                .or_else(|| ctx.state.get("scroll_x"))
+                .and_then(TypedValue::as_f64)
+                .unwrap_or(0.0);
+            let next_x = (cur_x - eff_dx as f64).max(0.0);
+            ctx.state.insert(skx, TypedValue::Float(next_x));
+            ctx.state
+                .insert("scroll_x".into(), TypedValue::Float(next_x));
+        }
         ctx.dirty_paint = true;
         true
     }
@@ -9188,6 +9754,153 @@ const COLOR_SWATCHES: [&str; 8] = [
 
 struct ColorPickerWidget;
 
+impl ColorPickerWidget {
+    fn rgb_to_hsv(c: Color) -> (f32, f32, f32) {
+        let r = c.r as f32 / 255.0;
+        let g = c.g as f32 / 255.0;
+        let b = c.b as f32 / 255.0;
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let d = max - min;
+        let h = if d < 1e-5 {
+            0.0
+        } else if (max - r).abs() < 1e-5 {
+            60.0 * (((g - b) / d).rem_euclid(6.0))
+        } else if (max - g).abs() < 1e-5 {
+            60.0 * (((b - r) / d) + 2.0)
+        } else {
+            60.0 * (((r - g) / d) + 4.0)
+        };
+        let s = if max < 1e-5 { 0.0 } else { d / max };
+        (h, s, max)
+    }
+
+    fn hsv_to_rgb(h: f32, s: f32, v: f32, a: f32) -> Color {
+        let h = h.rem_euclid(360.0);
+        let s = s.clamp(0.0, 1.0);
+        let v = v.clamp(0.0, 1.0);
+        let c = v * s;
+        let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+        let m = v - c;
+        let (r1, g1, b1) = if h < 60.0 {
+            (c, x, 0.0)
+        } else if h < 120.0 {
+            (x, c, 0.0)
+        } else if h < 180.0 {
+            (0.0, c, x)
+        } else if h < 240.0 {
+            (0.0, x, c)
+        } else if h < 300.0 {
+            (x, 0.0, c)
+        } else {
+            (c, 0.0, x)
+        };
+        Color::rgba(
+            ((r1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+            ((g1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+            ((b1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+            (a.clamp(0.0, 1.0) * 255.0).round().clamp(0.0, 255.0) as u8,
+        )
+    }
+
+    fn current_color(
+        props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+        fallback: Color,
+    ) -> (Color, String) {
+        let cur_hex = state
+            .get("value")
+            .or_else(|| props.get("value"))
+            .and_then(|v| match v {
+                TypedValue::String(s) => Some(s.clone()),
+                TypedValue::Color(c) => Some(c.to_hex()),
+                _ => None,
+            })
+            .unwrap_or_else(|| COLOR_SWATCHES[0].to_string());
+        let col = Color::parse(&cur_hex).unwrap_or(fallback);
+        (col, cur_hex)
+    }
+
+    fn popup_rect(
+        rect: Rect,
+        props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+    ) -> Rect {
+        let show_alpha = prop_bool(props, "show_alpha").unwrap_or(true);
+        let pw = 224.0f32;
+        let ph = if show_alpha { 216.0 } else { 190.0 };
+        let vp_w = state
+            .get("__viewport_w")
+            .and_then(TypedValue::as_f64)
+            .unwrap_or(1280.0) as f32;
+        let vp_h = state
+            .get("__viewport_h")
+            .and_then(TypedValue::as_f64)
+            .unwrap_or(720.0) as f32;
+        let mut x = (rect.right() - pw).max(rect.x);
+        if x + pw > vp_w - 6.0 {
+            x = (vp_w - pw - 6.0).max(6.0);
+        }
+        let mut y = rect.bottom() + 4.0;
+        if y + ph > vp_h - 6.0 {
+            y = (rect.y - ph - 4.0).max(6.0);
+        }
+        Rect::new(x, y, pw, ph)
+    }
+
+    fn is_open(state: &IndexMap<String, TypedValue>) -> bool {
+        matches!(state.get("open"), Some(TypedValue::Bool(true)))
+    }
+
+    fn hsva_from_state(
+        props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+        fallback: Color,
+    ) -> (f32, f32, f32, f32) {
+        let (col, _) = Self::current_color(props, state, fallback);
+        let (dh, ds, dv) = Self::rgb_to_hsv(col);
+        let h = state
+            .get("__h")
+            .and_then(TypedValue::as_f64)
+            .map(|v| v as f32)
+            .unwrap_or(dh);
+        let s = state
+            .get("__s")
+            .and_then(TypedValue::as_f64)
+            .map(|v| v as f32)
+            .unwrap_or(ds);
+        let v = state
+            .get("__v")
+            .and_then(TypedValue::as_f64)
+            .map(|v| v as f32)
+            .unwrap_or(dv);
+        let a = state
+            .get("__a")
+            .and_then(TypedValue::as_f64)
+            .map(|v| v as f32)
+            .unwrap_or(col.a as f32 / 255.0);
+        (h, s, v, a)
+    }
+
+    fn apply_hsva(ctx: &mut WidgetEventCtx<'_>, h: f32, s: f32, v: f32, a: f32) {
+        let h = h.clamp(0.0, 360.0);
+        let s = s.clamp(0.0, 1.0);
+        let v = v.clamp(0.0, 1.0);
+        let a = a.clamp(0.0, 1.0);
+        let col = Self::hsv_to_rgb(h, s, v, a);
+        let hex = col.to_hex();
+        ctx.state.insert("__h".into(), TypedValue::Float(h as f64));
+        ctx.state.insert("__s".into(), TypedValue::Float(s as f64));
+        ctx.state.insert("__v".into(), TypedValue::Float(v as f64));
+        ctx.state.insert("__a".into(), TypedValue::Float(a as f64));
+        ctx.state
+            .insert("value".into(), TypedValue::String(hex.clone()));
+        ctx.propose_bind_write(TypedValue::String(hex));
+        ctx.emit_node_action();
+        ctx.dirty_paint = true;
+    }
+}
+
 impl WidgetPaintProvider for ColorPickerWidget {
     fn preferred_size(
         &self,
@@ -9207,6 +9920,20 @@ impl WidgetPaintProvider for ColorPickerWidget {
         _state: &IndexMap<String, TypedValue>,
     ) -> Option<&'static str> {
         Some("pointer")
+    }
+
+    fn overlay_hit_shape(
+        &self,
+        rect: Rect,
+        props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+    ) -> Option<Shape> {
+        if Self::is_open(state) {
+            let p = Self::popup_rect(rect, props, state);
+            Some(Shape::rect(p.x, p.y, p.w, p.h))
+        } else {
+            None
+        }
     }
 
     fn emit_display_cmds(
@@ -9237,31 +9964,29 @@ impl WidgetPaintProvider for ColorPickerWidget {
 
     fn emit_display_cmds_ctx(&self, ctx: &WidgetPaintCtx<'_>, out: &mut Vec<DisplayCmd>) {
         let pal = WidgetPalette::for_theme(ctx.theme);
-        let cur_hex = ctx
-            .props
-            .get("value")
-            .or_else(|| ctx.state.get("value"))
-            .and_then(|v| match v {
-                TypedValue::String(s) => Some(s.clone()),
-                TypedValue::Color(c) => Some(c.to_hex()),
-                _ => None,
-            })
-            .unwrap_or_else(|| COLOR_SWATCHES[0].to_string());
-        let cur_col = Color::parse(&cur_hex).unwrap_or(pal.accent);
+        let (cur_col, cur_hex) = Self::current_color(ctx.props, ctx.state, pal.accent);
         push_rect(
             out,
             ctx.rect,
             4.0,
             Some(PaintFill::Solid(pal.input_bg)),
             Some(StrokeStyle {
-                color: pal.border,
+                color: if Self::is_open(ctx.state) {
+                    pal.accent
+                } else {
+                    pal.border
+                },
                 width: 1.0,
             }),
             None,
         );
         let sw_size = (ctx.rect.h - 10.0).clamp(14.0, 22.0);
         let mut x = ctx.rect.x + 6.0;
+        let max_sw_x = ctx.rect.right() - 88.0;
         for hex in COLOR_SWATCHES {
+            if x + sw_size > max_sw_x {
+                break;
+            }
             let c = Color::parse(hex).unwrap_or(pal.accent);
             let active = hex.eq_ignore_ascii_case(&cur_hex);
             push_rect(
@@ -9286,17 +10011,21 @@ impl WidgetPaintProvider for ColorPickerWidget {
             );
             x += sw_size + 4.0;
         }
+        // Right-side current color preview swatch + hex label (clicking opens RGBA/HSV popup — `N12`)
         push_rect(
             out,
             Rect::new(
-                ctx.rect.right() - 78.0,
+                ctx.rect.right() - 82.0,
                 ctx.rect.y + 5.0,
-                14.0,
+                16.0,
                 ctx.rect.h - 10.0,
             ),
             3.0,
             Some(PaintFill::Solid(cur_col)),
-            None,
+            Some(StrokeStyle {
+                color: pal.border_strong,
+                width: 1.0,
+            }),
             None,
         );
         push_text(
@@ -9304,11 +10033,206 @@ impl WidgetPaintProvider for ColorPickerWidget {
             cur_hex,
             ctx.rect.right() - 6.0,
             ctx.rect.y + ctx.rect.h * 0.5,
-            11.0,
+            10.5,
             500,
             pal.text_muted,
             TextAlign::Right,
-            Some(60.0),
+            Some(62.0),
+            "monospace",
+        );
+    }
+
+    fn emit_overlay_cmds_ctx(&self, ctx: &WidgetPaintCtx<'_>, out: &mut Vec<DisplayCmd>) {
+        if !Self::is_open(ctx.state) {
+            return;
+        }
+        let pal = WidgetPalette::for_theme(ctx.theme);
+        let show_alpha = prop_bool(ctx.props, "show_alpha").unwrap_or(true);
+        let p = Self::popup_rect(ctx.rect, ctx.props, ctx.state);
+        let (h, s, v, a) = Self::hsva_from_state(ctx.props, ctx.state, pal.accent);
+        let cur = Self::hsv_to_rgb(h, s, v, a);
+
+        push_rect(
+            out,
+            p,
+            6.0,
+            Some(PaintFill::Solid(pal.surface)),
+            Some(StrokeStyle {
+                color: pal.border_strong,
+                width: 1.0,
+            }),
+            Some(DropShadow {
+                blur: 14.0,
+                color: Color::rgba(0, 0, 0, 150),
+                offset_x: 0.0,
+                offset_y: 4.0,
+            }),
+        );
+
+        // 1. 2D Saturation-Value square rendered via `DisplayCmd::DrawMesh` (`N12` + `N13`)
+        let sv = Rect::new(p.x + 10.0, p.y + 10.0, p.w - 20.0, 120.0);
+        let hue_col = Self::hsv_to_rgb(h, 1.0, 1.0, 1.0);
+        out.push(DisplayCmd::DrawMesh {
+            vertices: vec![
+                MeshVertex {
+                    pos: [sv.x, sv.y],
+                    uv: [0.0, 0.0],
+                    color: Color::WHITE,
+                },
+                MeshVertex {
+                    pos: [sv.right(), sv.y],
+                    uv: [1.0, 0.0],
+                    color: hue_col,
+                },
+                MeshVertex {
+                    pos: [sv.right(), sv.bottom()],
+                    uv: [1.0, 1.0],
+                    color: Color::BLACK,
+                },
+                MeshVertex {
+                    pos: [sv.x, sv.bottom()],
+                    uv: [0.0, 1.0],
+                    color: Color::BLACK,
+                },
+            ],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            texture: None,
+        });
+        let sx = sv.x + s * sv.w;
+        let sy = sv.y + (1.0 - v) * sv.h;
+        out.push(DisplayCmd::DrawGeometry {
+            shape: Shape::circle(sx, sy, 5.5),
+            fill: Some(PaintFill::Solid(cur)),
+            stroke: Some(StrokeStyle {
+                color: Color::WHITE,
+                width: 2.0,
+            }),
+            shadow: None,
+            antialias: true,
+        });
+
+        // 2. Hue spectrum bar via `DisplayCmd::DrawMesh` (`N13`)
+        let hue_bar = Rect::new(p.x + 10.0, sv.bottom() + 10.0, p.w - 20.0, 16.0);
+        let stops = [
+            Color::rgb(255, 0, 0),
+            Color::rgb(255, 255, 0),
+            Color::rgb(0, 255, 0),
+            Color::rgb(0, 255, 255),
+            Color::rgb(0, 0, 255),
+            Color::rgb(255, 0, 255),
+            Color::rgb(255, 0, 0),
+        ];
+        let mut h_verts = Vec::with_capacity(stops.len() * 2);
+        let mut h_idx = Vec::with_capacity((stops.len() - 1) * 6);
+        for (i, &c) in stops.iter().enumerate() {
+            let x = hue_bar.x + (i as f32 / (stops.len() - 1) as f32) * hue_bar.w;
+            h_verts.push(MeshVertex {
+                pos: [x, hue_bar.y],
+                uv: [0.0, 0.0],
+                color: c,
+            });
+            h_verts.push(MeshVertex {
+                pos: [x, hue_bar.bottom()],
+                uv: [0.0, 1.0],
+                color: c,
+            });
+            if i + 1 < stops.len() {
+                let b = (i * 2) as u32;
+                h_idx.extend_from_slice(&[b, b + 2, b + 3, b, b + 3, b + 1]);
+            }
+        }
+        out.push(DisplayCmd::DrawMesh {
+            vertices: h_verts,
+            indices: h_idx,
+            texture: None,
+        });
+        let hx = hue_bar.x + (h / 360.0).clamp(0.0, 1.0) * hue_bar.w;
+        push_rect(
+            out,
+            Rect::new(hx - 3.0, hue_bar.y - 1.5, 6.0, hue_bar.h + 3.0),
+            2.0,
+            Some(PaintFill::Solid(Color::WHITE)),
+            Some(StrokeStyle {
+                color: Color::BLACK,
+                width: 1.0,
+            }),
+            None,
+        );
+
+        // 3. Alpha bar (`show_alpha=true`)
+        let mut readout_y = hue_bar.bottom() + 10.0;
+        if show_alpha {
+            let alpha_bar = Rect::new(p.x + 10.0, hue_bar.bottom() + 10.0, p.w - 20.0, 16.0);
+            push_rect(
+                out,
+                alpha_bar,
+                2.0,
+                Some(PaintFill::Solid(Color::rgb(68, 72, 82))),
+                None,
+                None,
+            );
+            let opaque = Color::rgba(cur.r, cur.g, cur.b, 255);
+            let transp = Color::rgba(cur.r, cur.g, cur.b, 0);
+            out.push(DisplayCmd::DrawMesh {
+                vertices: vec![
+                    MeshVertex {
+                        pos: [alpha_bar.x, alpha_bar.y],
+                        uv: [0.0, 0.0],
+                        color: transp,
+                    },
+                    MeshVertex {
+                        pos: [alpha_bar.right(), alpha_bar.y],
+                        uv: [1.0, 0.0],
+                        color: opaque,
+                    },
+                    MeshVertex {
+                        pos: [alpha_bar.right(), alpha_bar.bottom()],
+                        uv: [1.0, 1.0],
+                        color: opaque,
+                    },
+                    MeshVertex {
+                        pos: [alpha_bar.x, alpha_bar.bottom()],
+                        uv: [0.0, 1.0],
+                        color: transp,
+                    },
+                ],
+                indices: vec![0, 1, 2, 0, 2, 3],
+                texture: None,
+            });
+            let ax = alpha_bar.x + a.clamp(0.0, 1.0) * alpha_bar.w;
+            push_rect(
+                out,
+                Rect::new(ax - 3.0, alpha_bar.y - 1.5, 6.0, alpha_bar.h + 3.0),
+                2.0,
+                Some(PaintFill::Solid(Color::WHITE)),
+                Some(StrokeStyle {
+                    color: Color::BLACK,
+                    width: 1.0,
+                }),
+                None,
+            );
+            readout_y = alpha_bar.bottom() + 10.0;
+        }
+
+        // 4. Live RGBA & Hex readout
+        let rgba_txt = format!(
+            "RGBA({},{},{},{})  {}",
+            cur.r,
+            cur.g,
+            cur.b,
+            cur.a,
+            cur.to_hex()
+        );
+        push_text(
+            out,
+            rgba_txt,
+            p.x + 10.0,
+            readout_y + 10.0,
+            10.5,
+            500,
+            pal.text,
+            TextAlign::Left,
+            Some(p.w - 20.0),
             "monospace",
         );
     }
@@ -9319,12 +10243,112 @@ impl WidgetPaintProvider for ColorPickerWidget {
         kind: &str,
         button: PointerButton,
         x: f32,
-        _y: f32,
+        y: f32,
     ) -> bool {
-        if button == PointerButton::Left && kind == "pointerup" && ctx.press_matched {
+        if button != PointerButton::Left {
+            return false;
+        }
+        let pal = WidgetPalette::for_theme("Studio");
+        let open = Self::is_open(ctx.state);
+        if open {
+            let p = Self::popup_rect(ctx.rect, ctx.props, ctx.state);
+            let show_alpha = prop_bool(ctx.props, "show_alpha").unwrap_or(true);
+            let sv = Rect::new(p.x + 10.0, p.y + 10.0, p.w - 20.0, 120.0);
+            let hue_bar = Rect::new(p.x + 10.0, sv.bottom() + 10.0, p.w - 20.0, 16.0);
+            let alpha_bar = Rect::new(p.x + 10.0, hue_bar.bottom() + 10.0, p.w - 20.0, 16.0);
+            let drag_mode = ctx
+                .state
+                .get("__cp_drag")
+                .and_then(TypedValue::as_str)
+                .map(str::to_string);
+
+            if kind == "pointerdown" && p.contains(x, y) {
+                let mode = if sv.contains(x, y) {
+                    "sv"
+                } else if hue_bar.contains(x, y) {
+                    "hue"
+                } else if show_alpha && alpha_bar.contains(x, y) {
+                    "alpha"
+                } else {
+                    ""
+                };
+                if !mode.is_empty() {
+                    ctx.state
+                        .insert("__cp_drag".into(), TypedValue::String(mode.into()));
+                    ctx.request_capture = Some(true);
+                    let (mut h, mut s, mut v, mut a) =
+                        Self::hsva_from_state(ctx.props, ctx.state, pal.accent);
+                    match mode {
+                        "sv" => {
+                            s = ((x - sv.x) / sv.w.max(1.0)).clamp(0.0, 1.0);
+                            v = (1.0 - (y - sv.y) / sv.h.max(1.0)).clamp(0.0, 1.0);
+                        }
+                        "hue" => {
+                            h = (((x - hue_bar.x) / hue_bar.w.max(1.0)).clamp(0.0, 1.0)) * 360.0;
+                        }
+                        "alpha" => {
+                            a = ((x - alpha_bar.x) / alpha_bar.w.max(1.0)).clamp(0.0, 1.0);
+                        }
+                        _ => {}
+                    }
+                    Self::apply_hsva(ctx, h, s, v, a);
+                }
+                return true;
+            }
+            if kind == "pointermove" {
+                if let Some(mode) = drag_mode {
+                    let (mut h, mut s, mut v, mut a) =
+                        Self::hsva_from_state(ctx.props, ctx.state, pal.accent);
+                    match mode.as_str() {
+                        "sv" => {
+                            s = ((x - sv.x) / sv.w.max(1.0)).clamp(0.0, 1.0);
+                            v = (1.0 - (y - sv.y) / sv.h.max(1.0)).clamp(0.0, 1.0);
+                        }
+                        "hue" => {
+                            h = (((x - hue_bar.x) / hue_bar.w.max(1.0)).clamp(0.0, 1.0)) * 360.0;
+                        }
+                        "alpha" => {
+                            a = ((x - alpha_bar.x) / alpha_bar.w.max(1.0)).clamp(0.0, 1.0);
+                        }
+                        _ => {}
+                    }
+                    Self::apply_hsva(ctx, h, s, v, a);
+                    return true;
+                }
+            }
+            if kind == "pointerup" && drag_mode.is_some() {
+                ctx.state.shift_remove("__cp_drag");
+                ctx.request_capture = Some(false);
+                return true;
+            }
+        }
+
+        if kind == "pointerup" && ctx.press_matched && ctx.rect.contains(x, y) {
+            // Clicking right-hand preview/hex toggles RGBA/HSV popup (`N12`)
+            if x >= ctx.rect.right() - 86.0 {
+                let next_open = !open;
+                ctx.state.insert("open".into(), TypedValue::Bool(next_open));
+                if next_open {
+                    let (col, _) = Self::current_color(ctx.props, ctx.state, pal.accent);
+                    let (h, s, v) = Self::rgb_to_hsv(col);
+                    ctx.state.insert("__h".into(), TypedValue::Float(h as f64));
+                    ctx.state.insert("__s".into(), TypedValue::Float(s as f64));
+                    ctx.state.insert("__v".into(), TypedValue::Float(v as f64));
+                    ctx.state
+                        .insert("__a".into(), TypedValue::Float(col.a as f64 / 255.0));
+                }
+                ctx.dirty_paint = true;
+                return true;
+            }
             let sw_size = (ctx.rect.h - 10.0).clamp(14.0, 22.0);
             let idx = (((x - ctx.rect.x - 6.0).max(0.0)) / (sw_size + 4.0)).floor() as usize;
             if let Some(&hex) = COLOR_SWATCHES.get(idx) {
+                let c = Color::parse(hex).unwrap_or(pal.accent);
+                let (h, s, v) = Self::rgb_to_hsv(c);
+                ctx.state.insert("__h".into(), TypedValue::Float(h as f64));
+                ctx.state.insert("__s".into(), TypedValue::Float(s as f64));
+                ctx.state.insert("__v".into(), TypedValue::Float(v as f64));
+                ctx.state.insert("__a".into(), TypedValue::Float(1.0));
                 ctx.state
                     .insert("value".into(), TypedValue::String(hex.to_string()));
                 ctx.propose_bind_write(TypedValue::String(hex.to_string()));
@@ -9914,5 +10938,856 @@ impl WidgetPaintProvider for DonutWidget {
                 "sans",
             );
         }
+    }
+}
+
+// ============================================================================
+// 23. NumberInput (Drag-to-Scrub + Inline Text Edit + Mixed "—" + Single Commit, `C4`, `G-44`)
+// ============================================================================
+
+struct NumberInputWidget;
+
+impl NumberInputWidget {
+    fn value_of(props: &IndexMap<String, TypedValue>, state: &IndexMap<String, TypedValue>) -> f64 {
+        state
+            .get("value")
+            .and_then(TypedValue::as_f64)
+            .or_else(|| props.get("value").and_then(TypedValue::as_f64))
+            .unwrap_or(0.0)
+    }
+
+    fn clamp_and_snap(props: &IndexMap<String, TypedValue>, raw: f64) -> f64 {
+        let mut v = raw;
+        if let Some(step) = props.get("step").and_then(TypedValue::as_f64) {
+            if step > 0.0 {
+                v = (v / step).round() * step;
+            }
+        }
+        if let Some(min) = props.get("min").and_then(TypedValue::as_f64) {
+            if v < min {
+                v = min;
+            }
+        }
+        if let Some(max) = props.get("max").and_then(TypedValue::as_f64) {
+            if v > max {
+                v = max;
+            }
+        }
+        if !v.is_finite() {
+            0.0
+        } else {
+            v
+        }
+    }
+
+    fn format_value(props: &IndexMap<String, TypedValue>, val: f64) -> String {
+        let prec = props
+            .get("precision")
+            .and_then(TypedValue::as_f64)
+            .map(|p| (p.max(0.0) as usize).min(6))
+            .unwrap_or(2);
+        format!("{val:.prec$}")
+    }
+
+    fn is_editing(state: &IndexMap<String, TypedValue>) -> bool {
+        matches!(state.get("editing"), Some(TypedValue::Bool(true)))
+    }
+
+    fn emit_commit(ctx: &mut WidgetEventCtx<'_>, final_val: f64) {
+        let commit_name = prop_str(ctx.props, "commit_action")
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(name) = commit_name {
+            ctx.emitted_actions.push(ActionRef {
+                name,
+                args: vec![format!("{final_val}")],
+            });
+        } else if let Some(act) = ctx.action {
+            let mut a = act.clone();
+            if a.args.is_empty() {
+                a.args.push(format!("{final_val}"));
+            }
+            ctx.emitted_actions.push(a);
+        } else {
+            ctx.emitted_actions.push(ActionRef {
+                name: "number_commit".into(),
+                args: vec![ctx.author_id.to_string(), format!("{final_val}")],
+            });
+        }
+    }
+}
+
+impl WidgetPaintProvider for NumberInputWidget {
+    fn preferred_size(
+        &self,
+        _props: &IndexMap<String, TypedValue>,
+        _state: &IndexMap<String, TypedValue>,
+    ) -> Option<(f32, f32)> {
+        Some((104.0, 26.0))
+    }
+
+    fn is_focusable(&self) -> bool {
+        true
+    }
+
+    fn accessible_role(&self) -> Option<&'static str> {
+        Some("spin_button")
+    }
+
+    fn cursor_icon(
+        &self,
+        _props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+    ) -> Option<&'static str> {
+        if Self::is_editing(state) {
+            Some("text")
+        } else {
+            Some("ew-resize")
+        }
+    }
+
+    fn emit_display_cmds(
+        &self,
+        rect: Rect,
+        props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+        out: &mut Vec<DisplayCmd>,
+    ) {
+        let ctx = WidgetPaintCtx {
+            author_id: "",
+            kind: "NumberInput",
+            rect,
+            props,
+            state,
+            hovered: false,
+            pressed: false,
+            focused: false,
+            focus_visible: false,
+            disabled: false,
+            theme: "Studio",
+            elapsed_time_s: 0.0,
+            ime_preedit: "",
+            text_measurer: &FALLBACK_MEASURER,
+        };
+        self.emit_display_cmds_ctx(&ctx, out);
+    }
+
+    fn emit_display_cmds_ctx(&self, ctx: &WidgetPaintCtx<'_>, out: &mut Vec<DisplayCmd>) {
+        let pal = WidgetPalette::for_theme(ctx.theme);
+        let editing = Self::is_editing(ctx.state);
+        let dragging = matches!(ctx.state.get("__dragging"), Some(TypedValue::Bool(true)));
+        let mixed = prop_bool(ctx.props, "mixed").unwrap_or(false) && !editing && !dragging;
+        let prefix = prop_str(ctx.props, "prefix").unwrap_or("");
+        let unit = prop_str(ctx.props, "unit").unwrap_or("");
+        let radius = prop_f32(ctx.props, "radius").unwrap_or(4.0);
+        let size = prop_f32(ctx.props, "font").unwrap_or(12.5);
+
+        push_rect(
+            out,
+            ctx.rect,
+            radius,
+            Some(PaintFill::Solid(if ctx.disabled {
+                brighten(pal.input_bg, -6)
+            } else if ctx.hovered || dragging {
+                brighten(pal.input_bg, 8)
+            } else {
+                pal.input_bg
+            })),
+            Some(StrokeStyle {
+                color: if editing || dragging || ctx.focus_visible {
+                    pal.accent_hover
+                } else if ctx.hovered {
+                    pal.border_strong
+                } else {
+                    pal.border
+                },
+                width: if editing || dragging { 1.5 } else { 1.0 },
+            }),
+            None,
+        );
+
+        let mut text_left = ctx.rect.x + 8.0;
+        if !prefix.is_empty() {
+            let pw = (prefix.chars().count() as f32 * 8.0 + 10.0).clamp(18.0, 36.0);
+            let p_col = match prefix {
+                "X" | "R" => Color::rgb(218, 78, 78),
+                "Y" | "G" => Color::rgb(78, 186, 98),
+                "Z" | "B" => Color::rgb(74, 146, 232),
+                _ => pal.surface_alt,
+            };
+            push_rect(
+                out,
+                Rect::new(ctx.rect.x + 1.0, ctx.rect.y + 1.0, pw, ctx.rect.h - 2.0),
+                radius.min(3.0),
+                Some(PaintFill::Solid(p_col)),
+                None,
+                None,
+            );
+            push_text(
+                out,
+                prefix,
+                ctx.rect.x + 1.0 + pw * 0.5,
+                ctx.rect.y + ctx.rect.h * 0.5,
+                11.0,
+                700,
+                Color::WHITE,
+                TextAlign::Center,
+                Some(pw),
+                "sans",
+            );
+            text_left = ctx.rect.x + pw + 7.0;
+        }
+
+        let val = Self::value_of(ctx.props, ctx.state);
+        let display = if editing {
+            ctx.state
+                .get("edit_buf")
+                .and_then(TypedValue::as_str)
+                .unwrap_or("")
+                .to_string()
+        } else if mixed {
+            "—".to_string()
+        } else if unit.is_empty() {
+            Self::format_value(ctx.props, val)
+        } else {
+            format!("{} {unit}", Self::format_value(ctx.props, val))
+        };
+
+        let fg = if ctx.disabled {
+            pal.text_muted
+        } else {
+            prop_color(ctx.props, "color").unwrap_or(pal.text)
+        };
+        push_text(
+            out,
+            display.as_str(),
+            text_left,
+            ctx.rect.y + ctx.rect.h * 0.5,
+            size,
+            500,
+            fg,
+            TextAlign::Left,
+            Some((ctx.rect.right() - text_left - 6.0).max(12.0)),
+            "monospace",
+        );
+
+        if editing {
+            let cx = text_left
+                + ctx
+                    .text_measurer
+                    .measure_text(&display, "monospace", size, None)
+                    .0;
+            out.push(DisplayCmd::DrawLine {
+                x1: cx.min(ctx.rect.right() - 4.0),
+                y1: ctx.rect.y + 4.0,
+                x2: cx.min(ctx.rect.right() - 4.0),
+                y2: ctx.rect.bottom() - 4.0,
+                stroke: StrokeStyle {
+                    color: pal.accent_hover,
+                    width: 1.5,
+                },
+            });
+        }
+    }
+
+    fn on_pointer_event(
+        &self,
+        ctx: &mut WidgetEventCtx<'_>,
+        kind: &str,
+        button: PointerButton,
+        x: f32,
+        _y: f32,
+    ) -> bool {
+        if button != PointerButton::Left {
+            return false;
+        }
+        match kind {
+            "pointerdown" => {
+                let cur = Self::value_of(ctx.props, ctx.state);
+                ctx.state
+                    .insert("__drag_start_x".into(), TypedValue::Float(x as f64));
+                ctx.state
+                    .insert("__drag_start_val".into(), TypedValue::Float(cur));
+                ctx.state
+                    .insert("__drag_moved".into(), TypedValue::Bool(false));
+                ctx.state
+                    .insert("__dragging".into(), TypedValue::Bool(true));
+                ctx.request_capture = Some(true);
+                true
+            }
+            "pointermove" => {
+                if !matches!(ctx.state.get("__dragging"), Some(TypedValue::Bool(true))) {
+                    return false;
+                }
+                let start_x = ctx
+                    .state
+                    .get("__drag_start_x")
+                    .and_then(TypedValue::as_f64)
+                    .unwrap_or(x as f64);
+                let dx = x as f64 - start_x;
+                let moved = matches!(ctx.state.get("__drag_moved"), Some(TypedValue::Bool(true)))
+                    || dx.abs() > 3.0;
+                if moved {
+                    ctx.state
+                        .insert("__drag_moved".into(), TypedValue::Bool(true));
+                    ctx.state.insert("editing".into(), TypedValue::Bool(false));
+                    let start_val = ctx
+                        .state
+                        .get("__drag_start_val")
+                        .and_then(TypedValue::as_f64)
+                        .unwrap_or(0.0);
+                    let speed = ctx
+                        .props
+                        .get("speed")
+                        .and_then(TypedValue::as_f64)
+                        .unwrap_or(0.1);
+                    let mult = if ctx.modifiers.shift {
+                        0.1
+                    } else if ctx.modifiers.ctrl {
+                        10.0
+                    } else {
+                        1.0
+                    };
+                    let next = Self::clamp_and_snap(ctx.props, start_val + dx * speed * mult);
+                    ctx.state.insert("value".into(), TypedValue::Float(next));
+                    // Live preview write during drag; commit action fires ONLY ONCE on pointerup (`C4`, `G-44`)!
+                    ctx.propose_bind_write(TypedValue::Float(next));
+                    ctx.dirty_paint = true;
+                }
+                true
+            }
+            "pointerup" => {
+                let was_dragging =
+                    matches!(ctx.state.get("__dragging"), Some(TypedValue::Bool(true)));
+                let moved = matches!(ctx.state.get("__drag_moved"), Some(TypedValue::Bool(true)));
+                ctx.state
+                    .insert("__dragging".into(), TypedValue::Bool(false));
+                ctx.state
+                    .insert("__drag_moved".into(), TypedValue::Bool(false));
+                ctx.request_capture = Some(false);
+                if was_dragging {
+                    if moved {
+                        let final_val = Self::value_of(ctx.props, ctx.state);
+                        Self::emit_commit(ctx, final_val);
+                    } else if ctx.press_matched {
+                        // Plain click without drag enters inline numeric text edit mode
+                        let cur = Self::value_of(ctx.props, ctx.state);
+                        ctx.state.insert("editing".into(), TypedValue::Bool(true));
+                        ctx.state
+                            .insert("pre_edit_val".into(), TypedValue::Float(cur));
+                        ctx.state.insert(
+                            "edit_buf".into(),
+                            TypedValue::String(Self::format_value(ctx.props, cur)),
+                        );
+                    }
+                    ctx.dirty_paint = true;
+                    return true;
+                }
+                false
+            }
+            "doubleclick" => {
+                let cur = Self::value_of(ctx.props, ctx.state);
+                ctx.state.insert("editing".into(), TypedValue::Bool(true));
+                ctx.state
+                    .insert("pre_edit_val".into(), TypedValue::Float(cur));
+                ctx.state.insert(
+                    "edit_buf".into(),
+                    TypedValue::String(Self::format_value(ctx.props, cur)),
+                );
+                ctx.dirty_paint = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn on_text_input(&self, ctx: &mut WidgetEventCtx<'_>, text: &str) -> bool {
+        if !Self::is_editing(ctx.state) {
+            return false;
+        }
+        let mut buf = ctx
+            .state
+            .get("edit_buf")
+            .and_then(TypedValue::as_str)
+            .unwrap_or("")
+            .to_string();
+        for ch in text.chars() {
+            if ch.is_ascii_digit() || matches!(ch, '.' | '-' | '+' | 'e' | 'E') {
+                buf.push(ch);
+            }
+        }
+        ctx.state.insert("edit_buf".into(), TypedValue::String(buf));
+        ctx.dirty_paint = true;
+        true
+    }
+
+    fn on_key(&self, ctx: &mut WidgetEventCtx<'_>, key: &UiKeyEvent) -> bool {
+        if Self::is_editing(ctx.state) {
+            match key.key.as_str() {
+                "Backspace" => {
+                    let mut buf = ctx
+                        .state
+                        .get("edit_buf")
+                        .and_then(TypedValue::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    buf.pop();
+                    ctx.state.insert("edit_buf".into(), TypedValue::String(buf));
+                    ctx.dirty_paint = true;
+                    return true;
+                }
+                "Enter" => {
+                    let buf = ctx
+                        .state
+                        .get("edit_buf")
+                        .and_then(TypedValue::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    ctx.state.insert("editing".into(), TypedValue::Bool(false));
+                    if let Ok(parsed) = buf.parse::<f64>() {
+                        let clamped = Self::clamp_and_snap(ctx.props, parsed);
+                        ctx.state.insert("value".into(), TypedValue::Float(clamped));
+                        ctx.propose_bind_write(TypedValue::Float(clamped));
+                        Self::emit_commit(ctx, clamped);
+                    }
+                    ctx.dirty_paint = true;
+                    return true;
+                }
+                "Escape" => {
+                    ctx.state.insert("editing".into(), TypedValue::Bool(false));
+                    if let Some(prev) = ctx.state.get("pre_edit_val").and_then(TypedValue::as_f64) {
+                        ctx.state.insert("value".into(), TypedValue::Float(prev));
+                    }
+                    ctx.dirty_paint = true;
+                    return true;
+                }
+                _ => {
+                    if let Some(ref t) = key.text {
+                        return self.on_text_input(ctx, t);
+                    }
+                    return false;
+                }
+            }
+        }
+        match key.key.as_str() {
+            "Enter" => {
+                let cur = Self::value_of(ctx.props, ctx.state);
+                ctx.state.insert("editing".into(), TypedValue::Bool(true));
+                ctx.state
+                    .insert("pre_edit_val".into(), TypedValue::Float(cur));
+                ctx.state.insert(
+                    "edit_buf".into(),
+                    TypedValue::String(Self::format_value(ctx.props, cur)),
+                );
+                ctx.dirty_paint = true;
+                true
+            }
+            "ArrowUp" | "ArrowRight" | "ArrowDown" | "ArrowLeft" => {
+                let dir = if matches!(key.key.as_str(), "ArrowUp" | "ArrowRight") {
+                    1.0
+                } else {
+                    -1.0
+                };
+                let inc = ctx
+                    .props
+                    .get("step")
+                    .or_else(|| ctx.props.get("speed"))
+                    .and_then(TypedValue::as_f64)
+                    .unwrap_or(1.0);
+                let cur = Self::value_of(ctx.props, ctx.state);
+                let next = Self::clamp_and_snap(ctx.props, cur + dir * inc);
+                ctx.state.insert("value".into(), TypedValue::Float(next));
+                ctx.propose_bind_write(TypedValue::Float(next));
+                Self::emit_commit(ctx, next);
+                ctx.dirty_paint = true;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+// ============================================================================
+// 24. Collapsible Section (`C8`, `G-48`)
+// ============================================================================
+
+struct CollapsibleWidget;
+
+impl CollapsibleWidget {
+    const HEADER_H: f32 = 28.0;
+
+    fn is_collapsed(
+        props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+    ) -> bool {
+        state
+            .get("collapsed")
+            .and_then(TypedValue::as_bool)
+            .or_else(|| prop_bool(props, "collapsed"))
+            .unwrap_or(false)
+    }
+}
+
+impl WidgetPaintProvider for CollapsibleWidget {
+    fn is_focusable(&self) -> bool {
+        true
+    }
+
+    fn accessible_role(&self) -> Option<&'static str> {
+        Some("group")
+    }
+
+    fn cursor_icon(
+        &self,
+        _props: &IndexMap<String, TypedValue>,
+        _state: &IndexMap<String, TypedValue>,
+    ) -> Option<&'static str> {
+        Some("pointer")
+    }
+
+    fn layout_children_override(
+        &self,
+        _rect: Rect,
+        props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+        child_ids: &[String],
+    ) -> Option<IndexMap<String, Option<Rect>>> {
+        if Self::is_collapsed(props, state) {
+            let mut hidden = IndexMap::with_capacity(child_ids.len());
+            for cid in child_ids {
+                hidden.insert(cid.clone(), None);
+            }
+            Some(hidden)
+        } else {
+            None
+        }
+    }
+
+    fn emit_display_cmds(
+        &self,
+        rect: Rect,
+        props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+        out: &mut Vec<DisplayCmd>,
+    ) {
+        let ctx = WidgetPaintCtx {
+            author_id: "",
+            kind: "Collapsible",
+            rect,
+            props,
+            state,
+            hovered: false,
+            pressed: false,
+            focused: false,
+            focus_visible: false,
+            disabled: false,
+            theme: "Studio",
+            elapsed_time_s: 0.0,
+            ime_preedit: "",
+            text_measurer: &FALLBACK_MEASURER,
+        };
+        self.emit_display_cmds_ctx(&ctx, out);
+    }
+
+    fn emit_display_cmds_ctx(&self, ctx: &WidgetPaintCtx<'_>, out: &mut Vec<DisplayCmd>) {
+        let pal = WidgetPalette::for_theme(ctx.theme);
+        let collapsed = Self::is_collapsed(ctx.props, ctx.state);
+        let title = prop_label(ctx.props);
+        let radius = prop_f32(ctx.props, "radius").unwrap_or(5.0);
+        let bg = prop_color(ctx.props, "background").unwrap_or(pal.surface);
+        let hdr = Rect::new(ctx.rect.x, ctx.rect.y, ctx.rect.w, Self::HEADER_H);
+
+        push_rect(
+            out,
+            ctx.rect,
+            radius,
+            Some(PaintFill::Solid(bg)),
+            Some(StrokeStyle {
+                color: if ctx.focus_visible {
+                    pal.accent_hover
+                } else {
+                    pal.border
+                },
+                width: 1.0,
+            }),
+            None,
+        );
+        push_rect(
+            out,
+            hdr,
+            radius,
+            Some(PaintFill::Solid(if ctx.hovered {
+                pal.surface_hover
+            } else {
+                pal.surface_alt
+            })),
+            None,
+            None,
+        );
+        let glyph = if collapsed { "▸" } else { "▾" };
+        push_text(
+            out,
+            glyph,
+            hdr.x + 10.0,
+            hdr.y + hdr.h * 0.5,
+            12.0,
+            700,
+            pal.text_muted,
+            TextAlign::Left,
+            Some(16.0),
+            "sans",
+        );
+        push_text(
+            out,
+            title,
+            hdr.x + 26.0,
+            hdr.y + hdr.h * 0.5,
+            12.5,
+            600,
+            prop_color(ctx.props, "color").unwrap_or(pal.text),
+            TextAlign::Left,
+            Some((hdr.w - 34.0).max(16.0)),
+            "sans",
+        );
+    }
+
+    fn on_pointer_event(
+        &self,
+        ctx: &mut WidgetEventCtx<'_>,
+        kind: &str,
+        button: PointerButton,
+        _x: f32,
+        y: f32,
+    ) -> bool {
+        if button == PointerButton::Left
+            && kind == "pointerup"
+            && ctx.press_matched
+            && y <= ctx.rect.y + Self::HEADER_H + 2.0
+        {
+            let next = !Self::is_collapsed(ctx.props, ctx.state);
+            ctx.state.insert("collapsed".into(), TypedValue::Bool(next));
+            ctx.propose_bind_write(TypedValue::Bool(next));
+            ctx.emit_node_action();
+            ctx.dirty_layout = true;
+            ctx.dirty_paint = true;
+            return true;
+        }
+        button == PointerButton::Left
+            && kind == "pointerdown"
+            && y <= ctx.rect.y + Self::HEADER_H + 2.0
+    }
+
+    fn on_key(&self, ctx: &mut WidgetEventCtx<'_>, key: &UiKeyEvent) -> bool {
+        if matches!(key.key.as_str(), "Enter" | "Space") {
+            let next = !Self::is_collapsed(ctx.props, ctx.state);
+            ctx.state.insert("collapsed".into(), TypedValue::Bool(next));
+            ctx.propose_bind_write(TypedValue::Bool(next));
+            ctx.emit_node_action();
+            ctx.dirty_layout = true;
+            ctx.dirty_paint = true;
+            return true;
+        }
+        false
+    }
+}
+
+// ============================================================================
+// 25. Spinner (`N12`) & Link (`N12`)
+// ============================================================================
+
+struct SpinnerWidget;
+
+impl WidgetPaintProvider for SpinnerWidget {
+    fn preferred_size(
+        &self,
+        _props: &IndexMap<String, TypedValue>,
+        _state: &IndexMap<String, TypedValue>,
+    ) -> Option<(f32, f32)> {
+        Some((24.0, 24.0))
+    }
+
+    fn accessible_role(&self) -> Option<&'static str> {
+        Some("progress_indicator")
+    }
+
+    fn emit_display_cmds(
+        &self,
+        rect: Rect,
+        props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+        out: &mut Vec<DisplayCmd>,
+    ) {
+        let ctx = WidgetPaintCtx {
+            author_id: "",
+            kind: "Spinner",
+            rect,
+            props,
+            state,
+            hovered: false,
+            pressed: false,
+            focused: false,
+            focus_visible: false,
+            disabled: false,
+            theme: "Studio",
+            elapsed_time_s: 0.0,
+            ime_preedit: "",
+            text_measurer: &FALLBACK_MEASURER,
+        };
+        self.emit_display_cmds_ctx(&ctx, out);
+    }
+
+    fn emit_display_cmds_ctx(&self, ctx: &WidgetPaintCtx<'_>, out: &mut Vec<DisplayCmd>) {
+        let pal = WidgetPalette::for_theme(ctx.theme);
+        let cx = ctx.rect.x + ctx.rect.w * 0.5;
+        let cy = ctx.rect.y + ctx.rect.h * 0.5;
+        let r = (ctx.rect.w.min(ctx.rect.h) * 0.5 - 3.0).max(4.0);
+        let sw = prop_f32(ctx.props, "stroke_width").unwrap_or((r * 0.28).clamp(2.0, 4.0));
+        let col = prop_color(ctx.props, "color").unwrap_or(pal.accent);
+        out.push(DisplayCmd::DrawGeometry {
+            shape: Shape::circle(cx, cy, r),
+            fill: None,
+            stroke: Some(StrokeStyle {
+                color: with_alpha(pal.border_strong, 110),
+                width: sw,
+            }),
+            shadow: None,
+            antialias: true,
+        });
+        let start_deg = (ctx.elapsed_time_s * 300.0) % 360.0;
+        out.push(DisplayCmd::DrawArc {
+            cx,
+            cy,
+            r,
+            start_deg,
+            end_deg: start_deg + 110.0,
+            stroke: StrokeStyle {
+                color: col,
+                width: sw,
+            },
+        });
+    }
+}
+
+struct LinkWidget;
+
+impl WidgetPaintProvider for LinkWidget {
+    fn preferred_size(
+        &self,
+        props: &IndexMap<String, TypedValue>,
+        _state: &IndexMap<String, TypedValue>,
+    ) -> Option<(f32, f32)> {
+        let label = prop_label(props);
+        let size = prop_f32(props, "font").unwrap_or(13.0);
+        let w = (label.chars().count() as f32 * size * 0.58 + 8.0).max(24.0);
+        Some((w, (size * 1.5).max(20.0)))
+    }
+
+    fn is_focusable(&self) -> bool {
+        true
+    }
+
+    fn accessible_role(&self) -> Option<&'static str> {
+        Some("link")
+    }
+
+    fn cursor_icon(
+        &self,
+        _props: &IndexMap<String, TypedValue>,
+        _state: &IndexMap<String, TypedValue>,
+    ) -> Option<&'static str> {
+        Some("pointer")
+    }
+
+    fn emit_display_cmds(
+        &self,
+        rect: Rect,
+        props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+        out: &mut Vec<DisplayCmd>,
+    ) {
+        let ctx = WidgetPaintCtx {
+            author_id: "",
+            kind: "Link",
+            rect,
+            props,
+            state,
+            hovered: false,
+            pressed: false,
+            focused: false,
+            focus_visible: false,
+            disabled: false,
+            theme: "Studio",
+            elapsed_time_s: 0.0,
+            ime_preedit: "",
+            text_measurer: &FALLBACK_MEASURER,
+        };
+        self.emit_display_cmds_ctx(&ctx, out);
+    }
+
+    fn emit_display_cmds_ctx(&self, ctx: &WidgetPaintCtx<'_>, out: &mut Vec<DisplayCmd>) {
+        let pal = WidgetPalette::for_theme(ctx.theme);
+        let label = prop_label(ctx.props);
+        let size = prop_f32(ctx.props, "font").unwrap_or(13.0);
+        let col = if ctx.disabled {
+            pal.text_muted
+        } else if ctx.hovered || ctx.pressed {
+            pal.accent_hover
+        } else {
+            prop_color(ctx.props, "color").unwrap_or(pal.accent)
+        };
+        let cy = ctx.rect.y + ctx.rect.h * 0.5;
+        let tw = ctx
+            .text_measurer
+            .measure_text(label, "sans", size, None)
+            .0
+            .min(ctx.rect.w);
+        push_text(
+            out,
+            label,
+            ctx.rect.x,
+            cy,
+            size,
+            500,
+            col,
+            TextAlign::Left,
+            Some(ctx.rect.w),
+            "sans",
+        );
+        out.push(DisplayCmd::DrawLine {
+            x1: ctx.rect.x,
+            y1: cy + size * 0.56,
+            x2: ctx.rect.x + tw,
+            y2: cy + size * 0.56,
+            stroke: StrokeStyle {
+                color: col,
+                width: if ctx.hovered { 1.4 } else { 1.0 },
+            },
+        });
+    }
+
+    fn on_pointer_event(
+        &self,
+        ctx: &mut WidgetEventCtx<'_>,
+        kind: &str,
+        button: PointerButton,
+        _x: f32,
+        _y: f32,
+    ) -> bool {
+        if button == PointerButton::Left && kind == "pointerup" && ctx.press_matched {
+            ctx.emit_node_action();
+            ctx.dirty_paint = true;
+            return true;
+        }
+        button == PointerButton::Left && kind == "pointerdown"
+    }
+
+    fn on_key(&self, ctx: &mut WidgetEventCtx<'_>, key: &UiKeyEvent) -> bool {
+        if matches!(key.key.as_str(), "Enter" | "Space") {
+            ctx.emit_node_action();
+            ctx.dirty_paint = true;
+            return true;
+        }
+        false
     }
 }

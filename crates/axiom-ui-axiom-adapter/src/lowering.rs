@@ -1151,18 +1151,41 @@ fn lower_compiled(
         is_bottom_doc: false,
     };
 
-    // 1. Base HUD root panels (not owned by any page), sorted by z then authored order
-    let mut base_roots: Vec<(usize, &UiPanel)> = expanded
+    // 1. Base HUD root panels + non-modal open page panels sorted together by z (`A12`, `G-55`).
+    // Non-modal pages hidden beneath a topmost modal page are skipped; modal pages (and any pages
+    // stacked above the topmost modal) still render in section 5 on top of base panels & regions.
+    let mut base_roots: Vec<(i16, usize, usize, &UiPanel)> = expanded
         .panels
         .iter()
         .enumerate()
         .filter(|(_, p)| {
             !compiled.child_panels.contains(&p.id) && !compiled.page_owned_panels.contains(&p.id)
         })
+        .map(|(idx, p)| (p.z.unwrap_or(0), 0usize, idx, p))
         .collect();
-    base_roots.sort_by_key(|(idx, p)| (p.z.unwrap_or(0), *idx));
+    let mut drawn_non_modal_pages: BTreeSet<usize> = BTreeSet::new();
+    for (page_idx, page_id) in snapshot.open_pages.iter().enumerate() {
+        if let Some(modal_idx) = top_modal_idx {
+            if page_idx >= modal_idx {
+                continue;
+            }
+            // Pages below the top modal are hidden (`A3`, `bound_ui.rs:1443-1468`)
+            continue;
+        }
+        if let Some(page) = expanded.pages.get(page_id) {
+            if !page.modal {
+                drawn_non_modal_pages.insert(page_idx);
+                for (panel_idx, pid) in page.panels.iter().enumerate() {
+                    if let Some(panel) = panel_map.get(pid.as_str()) {
+                        base_roots.push((panel.z.unwrap_or(0), page_idx + 1, panel_idx, *panel));
+                    }
+                }
+            }
+        }
+    }
+    base_roots.sort_by_key(|(z, group, idx, _)| (*z, *group, *idx));
 
-    for (_, panel) in base_roots {
+    for (_, _, _, panel) in base_roots {
         render_root_panel(panel, &base_ctx, &mut dl, &mut obs);
     }
 
@@ -1306,8 +1329,11 @@ fn lower_compiled(
         }
     }
 
-    // 5. Open pages in stack order (hide pages below top modal — `A3`, `bound_ui.rs:1443-1468`)
+    // 5. Open modal pages (and any pages stacked above top modal) in stack order (`A3`, `A12`, `G-55`)
     for (page_idx, page_id) in snapshot.open_pages.iter().enumerate() {
+        if drawn_non_modal_pages.contains(&page_idx) {
+            continue;
+        }
         if let Some(modal_idx) = top_modal_idx {
             if page_idx < modal_idx {
                 continue;

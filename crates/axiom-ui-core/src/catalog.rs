@@ -1476,6 +1476,165 @@ impl Catalog {
             });
         }
 
+        // --- M10c Editor & Polish Properties (`C3`, `C4`, `C8`, `C9`, `N12`, `N14`) ---
+        for (id, vt, def, inherited, validator, dirty) in [
+            (
+                "tooltip",
+                ValueType::String,
+                TypedValue::String(String::new()),
+                false,
+                PropertyValidator::Any,
+                DirtyFlags::PAINT,
+            ),
+            (
+                "disabled_tooltip",
+                ValueType::String,
+                TypedValue::String(String::new()),
+                false,
+                PropertyValidator::Any,
+                DirtyFlags::PAINT,
+            ),
+            (
+                "tooltip_delay_ms",
+                ValueType::Float,
+                TypedValue::Float(400.0),
+                true,
+                PropertyValidator::NonNegative,
+                DirtyFlags::PAINT,
+            ),
+            (
+                "speed",
+                ValueType::Float,
+                TypedValue::Float(0.1),
+                false,
+                PropertyValidator::Positive,
+                DirtyFlags::NONE,
+            ),
+            (
+                "precision",
+                ValueType::Int,
+                TypedValue::Int(2),
+                false,
+                PropertyValidator::NonNegative,
+                DirtyFlags::PAINT,
+            ),
+            (
+                "unit",
+                ValueType::String,
+                TypedValue::String(String::new()),
+                false,
+                PropertyValidator::Any,
+                DirtyFlags::PAINT,
+            ),
+            (
+                "prefix",
+                ValueType::String,
+                TypedValue::String(String::new()),
+                false,
+                PropertyValidator::Any,
+                DirtyFlags::PAINT,
+            ),
+            (
+                "mixed",
+                ValueType::Bool,
+                TypedValue::Bool(false),
+                false,
+                PropertyValidator::Any,
+                DirtyFlags::PAINT,
+            ),
+            (
+                "commit_action",
+                ValueType::String,
+                TypedValue::String(String::new()),
+                false,
+                PropertyValidator::Any,
+                DirtyFlags::NONE,
+            ),
+            (
+                "collapsed",
+                ValueType::Bool,
+                TypedValue::Bool(false),
+                false,
+                PropertyValidator::Any,
+                DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::HIT,
+            ),
+            (
+                "striped",
+                ValueType::Bool,
+                TypedValue::Bool(false),
+                false,
+                PropertyValidator::Any,
+                DirtyFlags::PAINT,
+            ),
+            (
+                "spans",
+                ValueType::Any,
+                TypedValue::Null,
+                false,
+                PropertyValidator::Any,
+                DirtyFlags::PAINT,
+            ),
+            (
+                "diagnostics",
+                ValueType::Any,
+                TypedValue::Null,
+                false,
+                PropertyValidator::Any,
+                DirtyFlags::PAINT,
+            ),
+            (
+                "word_wrap",
+                ValueType::Bool,
+                TypedValue::Bool(false),
+                false,
+                PropertyValidator::Any,
+                DirtyFlags::LAYOUT | DirtyFlags::PAINT,
+            ),
+            (
+                "indeterminate",
+                ValueType::Bool,
+                TypedValue::Bool(false),
+                false,
+                PropertyValidator::Any,
+                DirtyFlags::PAINT,
+            ),
+            (
+                "truncate",
+                ValueType::Bool,
+                TypedValue::Bool(false),
+                false,
+                PropertyValidator::Any,
+                DirtyFlags::PAINT,
+            ),
+            (
+                "show_alpha",
+                ValueType::Bool,
+                TypedValue::Bool(true),
+                false,
+                PropertyValidator::Any,
+                DirtyFlags::PAINT,
+            ),
+            (
+                "capture_modifiers",
+                ValueType::Bool,
+                TypedValue::Bool(false),
+                false,
+                PropertyValidator::Any,
+                DirtyFlags::NONE,
+            ),
+        ] {
+            c.reg_prop(PropertySpec {
+                id: id.into(),
+                aliases: vec![],
+                value_type: vt,
+                default: def,
+                inherited,
+                validator,
+                animation: AnimationSupport::None,
+                dirty,
+            });
+        }
+
         // --- Standard Built-In Node Kinds (extensible via `register_node_kind`) ---
         type KindRow<'a> = (
             &'a str,
@@ -1825,6 +1984,24 @@ impl Catalog {
                 false,
                 Some("flex_column"),
             ),
+            // M10c Editor & Utility Widgets (`C8`, `N12`)
+            (
+                "Collapsible",
+                Some("text"),
+                Some("group"),
+                true,
+                true,
+                Some("flex_column"),
+            ),
+            (
+                "Spinner",
+                Some("text"),
+                Some("progress_indicator"),
+                false,
+                false,
+                None,
+            ),
+            ("Link", Some("text"), Some("link"), false, true, None),
         ];
         for &(kind, pos, role, container, text, layout) in kinds {
             c.register_node_kind(NodeKindSpec {

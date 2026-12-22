@@ -134,6 +134,7 @@ Overlay #root:
     );
     let _ = session.key_event(&UiKeyEvent {
         key: "Tab".into(),
+        physical_key: Some("Tab".into()),
         text: None,
         pressed: true,
         repeat: false,
