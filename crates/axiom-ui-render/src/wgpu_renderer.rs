@@ -587,6 +587,17 @@ impl GlyphAtlas {
         self.entries.insert(key, reg);
         Some(reg)
     }
+
+    /// Clear cached glyph entries and rewind shelf cursors when fonts hot-reload (`G-54`).
+    fn clear_entries(&mut self) {
+        self.entries.clear();
+        self.pages.truncate(1);
+        if let Some(p) = self.pages.first_mut() {
+            p.cursor_x = 1;
+            p.cursor_y = 1;
+            p.row_h = 0;
+        }
+    }
 }
 
 struct RegisteredTexture {
@@ -750,6 +761,7 @@ pub struct AxiomWgpuRenderer {
     scratch_indices: Vec<u32>,
     cached_ops: Vec<CachedDrawOp>,
     cached_batch_meta: Option<CachedBatchMeta>,
+    last_font_generation: u64,
     pub last_stats: GpuFrameStats,
 }
 
@@ -1191,6 +1203,7 @@ impl AxiomWgpuRenderer {
             scratch_indices: Vec::with_capacity(4096),
             cached_ops: Vec::with_capacity(64),
             cached_batch_meta: None,
+            last_font_generation: 0,
             last_stats: GpuFrameStats::default(),
         };
         let _ = this.register_wgsl_material(device, "holo_sheen", DEFAULT_HOLO_MATERIAL_WGSL);
@@ -1625,18 +1638,10 @@ impl AxiomWgpuRenderer {
                             ),
                         ));
                     }
-                    if let Some(ns) = nine_slice {
-                        let [ml, mt, mr, mb] = ns.margins.map(|m| m as f32);
-                        if ml + mr > src_rect.w + 1e-2 || mt + mb > src_rect.h + 1e-2 {
-                            return Err(UiError::code(
-                                "invalid_nine_slice",
-                                format!(
-                                    "nine_slice margins {:?} exceed src_rect {}x{}",
-                                    ns.margins, src_rect.w, src_rect.h
-                                ),
-                            ));
-                        }
-                    }
+                    // Oversized nine-slice margins (ml + mr > src_rect.w or mt + mb > src_rect.h)
+                    // are scaled down proportionally during tessellation (`G-52`, matching CSS/egui)
+                    // rather than rejecting the entire DisplayList.
+                    let _ = nine_slice;
                 }
                 DisplayCmd::DrawExternalSurface {
                     surface,
@@ -1842,6 +1847,16 @@ impl AxiomWgpuRenderer {
         self.preflight_display_list(list)?;
         let t0 = Instant::now();
         self.glyph_atlas.uploads_this_frame = 0;
+
+        // Automatically flush GPU glyph atlas & batch cache when fonts are replaced/removed (`G-54`)
+        let font_gen = fonts.font_generation();
+        if self.last_font_generation != font_gen {
+            if self.last_font_generation != 0 {
+                self.glyph_atlas.clear_entries();
+                self.invalidate_cache();
+            }
+            self.last_font_generation = font_gen;
+        }
 
         let effective_profile = if self.target_format.is_srgb() {
             ColorProfile::LinearPremultiplied
@@ -3898,7 +3913,33 @@ fn append_textured_quad_or_9slice_verts(
     };
 
     if let Some(ns) = nine_slice {
-        let [ml, mt, mr, mb] = ns.margins.map(|m| m as f32);
+        let [raw_ml, raw_mt, raw_mr, raw_mb] = ns.margins.map(|m| m as f32);
+        // Proportionally clamp margins to fit `src` when oversized (`G-52`), preserving a 1px center band
+        // when `src` is >= 2px so the interior stretches cleanly without leaving an empty hole.
+        let max_h_sum = if src.w >= 2.0 {
+            src.w - 1.0
+        } else {
+            src.w * 0.5
+        };
+        let max_v_sum = if src.h >= 2.0 {
+            src.h - 1.0
+        } else {
+            src.h * 0.5
+        };
+        let src_sx = if raw_ml + raw_mr > max_h_sum && (raw_ml + raw_mr) > 1e-4 {
+            max_h_sum / (raw_ml + raw_mr)
+        } else {
+            1.0
+        };
+        let src_sy = if raw_mt + raw_mb > max_v_sum && (raw_mt + raw_mb) > 1e-4 {
+            max_v_sum / (raw_mt + raw_mb)
+        } else {
+            1.0
+        };
+        let ml = raw_ml * src_sx;
+        let mr = raw_mr * src_sx;
+        let mt = raw_mt * src_sy;
+        let mb = raw_mb * src_sy;
         let sx = [src.x, src.x + ml, src.right() - mr, src.right()];
         let sy = [src.y, src.y + mt, src.bottom() - mb, src.bottom()];
         let scale_x = if ml + mr > dst.w {

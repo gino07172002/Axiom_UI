@@ -155,6 +155,12 @@ pub struct LoweringOptions<'a> {
     pub last_output: Option<String>,
     /// Explicit screen fade override from `Gameplay::screen_fade()` (`N1`).
     pub screen_fade: Option<ScreenFadeOverride>,
+    /// Optional elapsed fade ticks used when `ScreenFade.ticks > 0` and `fade.variable` is a boolean
+    /// trigger (`A10`, `G-53`).
+    pub fade_elapsed_ticks: Option<f32>,
+    /// Current vertical scroll offset (physical window px) for the unplaced bottom document panel
+    /// when its content exceeds 87% of viewport height (`A11`, `G-50`).
+    pub bottom_scroll_y: f32,
     /// Suppress empty panels (root, nested, and page panels) recursively (`A6`, `G-34`).
     pub hide_empty_panels: bool,
 }
@@ -179,6 +185,8 @@ impl Default for LoweringOptions<'_> {
             fault: None,
             last_output: None,
             screen_fade: None,
+            fade_elapsed_ticks: None,
+            bottom_scroll_y: 0.0,
             hide_empty_panels: true,
         }
     }
@@ -280,9 +288,17 @@ impl UiLayoutDiagnostic {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ObservedScrollRegion {
+    pub viewport_rect: [f32; 4],
+    pub content_height: f32,
+    pub scroll_y: f32,
+    pub max_scroll_y: f32,
+}
+
 /// Exact wire-format match for Axiom Engine's `observe.ui_layout` projection
 /// (`D:\rust_learn\crates\axiom-runtime\src\bound_ui.rs:1670-1776`, `P1.14`), plus draw-ordered
-/// `hit_targets` and modal `focus_order` (`A4`, `A9`).
+/// `hit_targets`, modal `focus_order` (`A4`, `A9`), and bottom scroll metadata (`A11`, `G-50`).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct LayoutObservation {
     pub screen: [f32; 2],
@@ -297,6 +313,9 @@ pub struct LayoutObservation {
     /// Ordered focusable target IDs for the active top modal page (`A9`, `G-26`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub focus_order: Vec<String>,
+    /// Scroll metadata for the bottom document panel when content exceeds 87% viewport height (`A11`, `G-50`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bottom_scroll: Option<ObservedScrollRegion>,
 }
 
 impl LayoutObservation {
@@ -408,6 +427,13 @@ impl LayoutObservation {
             }
             HitTargetKind::Slider { .. } | HitTargetKind::Panel | HitTargetKind::ModalScrim => None,
         }
+    }
+
+    /// Compute the next clamped bottom-panel `scroll_y` from a wheel delta (`dy > 0` scrolls up,
+    /// `dy < 0` scrolls down — `A11`, `G-50`). Returns `None` if the bottom panel is not scrollable.
+    pub fn scroll_bottom_by(&self, current_scroll_y: f32, wheel_delta_y: f32) -> Option<f32> {
+        let sr = self.bottom_scroll.as_ref()?;
+        Some((current_scroll_y - wheel_delta_y).clamp(0.0, sr.max_scroll_y))
     }
 }
 
@@ -1106,6 +1132,7 @@ fn lower_compiled(
         diagnostics: Vec::new(),
         hit_targets: Vec::new(),
         focus_order: Vec::new(),
+        bottom_scroll: None,
     };
 
     let base_ctx = LowerCtx {
@@ -1326,15 +1353,11 @@ fn lower_compiled(
     // 6. Full-screen ScreenFade curtain + optional caption (`N1`, `bound_ui.rs:389-426`)
     draw_screen_fade(&base_ctx, &mut dl);
 
-    // 7. Compute `observe.ui_layout` overlap & offscreen diagnostics (capped at 32)
+    // 7. Compute `observe.ui_layout` overlap & offscreen diagnostics (capped at 32).
+    // Include currently open page panels (`G-51`): closed page panels are never pushed to `obs.panels`.
     let child_panel_refs: BTreeSet<&str> =
         compiled.child_panels.iter().map(String::as_str).collect();
-    let page_panel_refs: BTreeSet<&str> = compiled
-        .page_owned_panels
-        .iter()
-        .map(String::as_str)
-        .collect();
-    compute_layout_diagnostics(&mut obs, expanded, &child_panel_refs, &page_panel_refs);
+    compute_layout_diagnostics(&mut obs, expanded, &child_panel_refs);
 
     dl.validate()
         .map_err(|e| AdapterError::Core(format!("display list validation failed: {e}")))?;
@@ -1356,15 +1379,31 @@ fn draw_screen_fade(ctx: &LowerCtx<'_>, dl: &mut DisplayList) {
                 ))
             }
         } else if let Some(fade) = &ctx.doc.fade {
-            let raw = ctx
-                .snapshot
-                .variables
-                .get(&fade.variable)
-                .and_then(Scalar::as_f64)
-                .unwrap_or(0.0) as f32;
+            let var_val = ctx.snapshot.variables.get(&fade.variable);
+            let raw_progress = match (var_val, fade.ticks, ctx.opts.fade_elapsed_ticks) {
+                (Some(Scalar::Bool(true)), ticks, Some(elapsed)) if ticks > 0 => {
+                    (elapsed / ticks as f32).clamp(0.0, 1.0)
+                }
+                (Some(Scalar::Bool(b)), _, _) => {
+                    if *b {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
+                (Some(Scalar::Int(i)), ticks, _) if ticks > 0 => {
+                    (*i as f32 / ticks as f32).clamp(0.0, 1.0)
+                }
+                (Some(Scalar::Number(f)), ticks, _) if ticks > 0 && *f > 1.0 => {
+                    (*f as f32 / ticks as f32).clamp(0.0, 1.0)
+                }
+                (Some(v), _, _) => v.as_f64().unwrap_or(0.0) as f32,
+                (None, _, _) => 0.0,
+            };
+            let raw_progress: f32 = raw_progress;
             let alpha = match fade.direction {
-                FadeDirection::ToColor => raw.clamp(0.0, 1.0),
-                FadeDirection::FromColor => (1.0 - raw).clamp(0.0, 1.0),
+                FadeDirection::ToColor => raw_progress.clamp(0.0, 1.0),
+                FadeDirection::FromColor => (1.0 - raw_progress).clamp(0.0, 1.0),
             };
             if alpha <= 0.001 {
                 None
@@ -1835,8 +1874,9 @@ fn layout_and_draw_panel(
         total_w = total_w.min(mw);
     }
     let mut total_h = explicit_h.unwrap_or(content_h + pad * 2.0);
+    let max_bottom_h = (ctx.viewport[1] - ctx.opts.safe_inset.vertical()).max(40.0) * 0.87;
     if ctx.is_bottom_doc {
-        total_h = total_h.min(ctx.viewport[1] * 0.87);
+        total_h = total_h.min(max_bottom_h);
     }
 
     let rect = forced_rect.unwrap_or_else(|| {
@@ -1898,12 +1938,44 @@ fn layout_and_draw_panel(
         (rect.h - pad * 2.0).max(1.0),
     );
 
-    // Optional session controls bar at top of panel/region (`A7`)
+    // Optional session controls bar stays pinned at top of bottom panel (`A7`, `A11`)
+    let mut session_bar_consumed = 0.0f32;
     if !session_btns.is_empty() {
         let bar_h = draw_session_bar(&session_btns, inner.x, inner.y, inner.w, ctx, dl, obs);
-        inner.y += bar_h + gap;
-        inner.h = (inner.h - bar_h - gap).max(0.0);
+        session_bar_consumed = bar_h + gap;
+        inner.y += session_bar_consumed;
+        inner.h = (inner.h - session_bar_consumed).max(1.0);
     }
+
+    // Bottom document scroll viewport (`A11`, `G-50`): clip & translate when content overflows 87% height
+    let body_content_h = (content_h - session_bar_consumed).max(0.0);
+    let scrollable = ctx.is_bottom_doc && body_content_h > inner.h + 1.0;
+    let max_scroll_y = if scrollable {
+        (body_content_h - inner.h).max(0.0)
+    } else {
+        0.0
+    };
+    let clamped_scroll_y = if scrollable {
+        ctx.opts.bottom_scroll_y.clamp(0.0, max_scroll_y)
+    } else {
+        0.0
+    };
+    let scroll_vp = inner;
+    if scrollable {
+        let sb_gutter = 10.0 * scale;
+        inner.w = (inner.w - sb_gutter).max(40.0);
+        obs.bottom_scroll = Some(ObservedScrollRegion {
+            viewport_rect: round_rect(scroll_vp),
+            content_height: body_content_h,
+            scroll_y: clamped_scroll_y,
+            max_scroll_y,
+        });
+    }
+
+    let cmd_start = dl.commands.len();
+    let widget_start = obs.widgets.len();
+    let hit_start = obs.hit_targets.len();
+    let panel_start = obs.panels.len();
 
     // Place children inside content box
     let used_h = match panel.layout {
@@ -1926,6 +1998,7 @@ fn layout_and_draw_panel(
     };
 
     // Optional bottom document footer (fault + last_output)
+    let mut footer_end_y = inner.y + used_h;
     if include_bottom_footer {
         let mut fy = inner.y + used_h + if used_h > 0.0 { gap } else { 0.0 };
         if let Some(ref fault) = ctx.opts.fault {
@@ -1946,9 +2019,13 @@ fn layout_and_draw_panel(
                 glyphs: Vec::new(),
             });
             fy += fh + gap;
+            footer_end_y = fy;
         }
         if let Some(ref out_msg) = ctx.opts.last_output {
             let size = 12.0 * scale;
+            let (_, oh) = ctx
+                .measurer
+                .measure_text(out_msg, "sans-serif", size, Some(inner.w));
             dl.push(DisplayCmd::DrawGlyphRun {
                 font_family: "sans-serif".into(),
                 text: out_msg.clone(),
@@ -1961,7 +2038,95 @@ fn layout_and_draw_panel(
                 max_width: Some(inner.w),
                 glyphs: Vec::new(),
             });
+            footer_end_y = fy + oh;
         }
+    }
+
+    if scrollable {
+        // Recompute exact content height from actual laid-out children & footer
+        let actual_content_h = (footer_end_y - inner.y).max(body_content_h);
+        let actual_max_scroll = (actual_content_h - scroll_vp.h).max(0.0);
+        let eff_scroll = ctx.opts.bottom_scroll_y.clamp(0.0, actual_max_scroll);
+        obs.bottom_scroll = Some(ObservedScrollRegion {
+            viewport_rect: round_rect(scroll_vp),
+            content_height: actual_content_h,
+            scroll_y: eff_scroll,
+            max_scroll_y: actual_max_scroll,
+        });
+
+        let body_cmds: Vec<DisplayCmd> = dl.commands.drain(cmd_start..).collect();
+        let translated = if eff_scroll > 0.001 {
+            vec![DisplayCmd::Group {
+                matrix: Affine2D::translate(0.0, -eff_scroll),
+                children: body_cmds,
+            }]
+        } else {
+            body_cmds
+        };
+        dl.push(DisplayCmd::Clip {
+            shape: shape_rect(scroll_vp, 0.0),
+            rule: axiom_ui_core::FillRule::EvenOdd,
+            children: translated,
+        });
+
+        // Draw scrollbar track & thumb
+        let track_w = 6.0 * scale;
+        let track_x = scroll_vp.right() - track_w;
+        dl.push(DisplayCmd::DrawGeometry {
+            shape: shape_rect(Rect::new(track_x, scroll_vp.y, track_w, scroll_vp.h), 3.0),
+            fill: Some(PaintFill::Solid(Color::rgba(255, 255, 255, 24))),
+            stroke: None,
+            shadow: None,
+            antialias: true,
+        });
+        let thumb_h = (scroll_vp.h * (scroll_vp.h / actual_content_h.max(1.0)))
+            .clamp(22.0 * scale, scroll_vp.h);
+        let frac = if actual_max_scroll > 0.001 {
+            (eff_scroll / actual_max_scroll).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let thumb_y = scroll_vp.y + frac * (scroll_vp.h - thumb_h);
+        dl.push(DisplayCmd::DrawGeometry {
+            shape: shape_rect(Rect::new(track_x, thumb_y, track_w, thumb_h), 3.0),
+            fill: Some(PaintFill::Solid(Color::rgba(160, 180, 210, 190))),
+            stroke: None,
+            shadow: None,
+            antialias: true,
+        });
+
+        // Shift observed widgets, panels & hit targets by `-eff_scroll` and clip hit targets to viewport
+        if eff_scroll > 0.001 {
+            for w in &mut obs.widgets[widget_start..] {
+                w.rect[1] = (w.rect[1] - eff_scroll).round();
+                if let Some(ref mut cr) = w.content_rect {
+                    cr[1] = (cr[1] - eff_scroll).round();
+                }
+            }
+            for p in &mut obs.panels[panel_start..] {
+                p.rect[1] = (p.rect[1] - eff_scroll).round();
+            }
+        }
+        let vp_top = scroll_vp.y;
+        let vp_bot = scroll_vp.bottom();
+        let mut kept_hits = Vec::with_capacity(obs.hit_targets.len() - hit_start);
+        for mut ht in obs.hit_targets.drain(hit_start..) {
+            ht.rect[1] = (ht.rect[1] - eff_scroll).round();
+            if let HitTargetKind::Slider {
+                ref mut track_rect, ..
+            } = ht.kind
+            {
+                track_rect[1] = (track_rect[1] - eff_scroll).round();
+            }
+            let r_top = ht.rect[1].max(vp_top);
+            let r_bot = (ht.rect[1] + ht.rect[3]).min(vp_bot);
+            if r_bot > r_top + 0.5 {
+                ht.rect[1] = r_top.round();
+                ht.rect[3] = (r_bot - r_top).round();
+                kept_hits.push(ht);
+            }
+        }
+        obs.hit_targets.extend(kept_hits);
     }
 
     Some(rect)
@@ -3324,7 +3489,6 @@ fn compute_layout_diagnostics(
     obs: &mut LayoutObservation,
     doc: &UiDocument,
     child_panels: &BTreeSet<&str>,
-    page_owned_panels: &BTreeSet<&str>,
 ) {
     let vp = obs.screen;
     let mut push_diag = |diag: UiLayoutDiagnostic| {
@@ -3392,10 +3556,7 @@ fn compute_layout_diagnostics(
         .chain(
             obs.panels
                 .iter()
-                .filter(|p| {
-                    !child_panels.contains(p.id.as_str())
-                        && !page_owned_panels.contains(p.id.as_str())
-                })
+                .filter(|p| !child_panels.contains(p.id.as_str()))
                 .map(|p| (format!("panel:{}", p.id), p.rect)),
         )
         .collect();

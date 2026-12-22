@@ -330,13 +330,18 @@ impl<'a> CompileCtx<'a> {
             }
         }
 
-        // Recursively compile children
+        // Recursively compile children (binding loop variable into child env so `scope=...` never prefixes it!)
         let child_in_loop = in_loop || cur.repeat.is_some();
+        let mut child_env = env.clone();
+        if let Some(RepeatSpec::ForEach { var, .. } | RepeatSpec::Count { var, .. }) = &cur.repeat {
+            child_env.insert(var.clone(), PropValue::Binding(var.clone()));
+        }
         let raw_children = std::mem::take(&mut cur.children);
         let mut compiled_children = Vec::with_capacity(raw_children.len());
         for (idx, child) in raw_children.iter().enumerate() {
             path.push(idx);
-            let expanded = self.expand_node(child, env, scope_ref, stack, child_in_loop, path)?;
+            let expanded =
+                self.expand_node(child, &child_env, scope_ref, stack, child_in_loop, path)?;
             path.pop();
             compiled_children.push(expanded);
         }

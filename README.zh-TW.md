@@ -23,13 +23,15 @@ Axiom UI 將三大類產品目標統一在**同一套強型別 UI IR、單一保
 ```toml
 [dependencies]
 # 完整桌面 SDK（Standalone winit + Embedded wgpu + Headless）
-axiom-ui = { git = "https://github.com/gino07172002/Axiom_UI", tag = "v0.10.0-m10a" }
+axiom-ui = { git = "https://github.com/gino07172002/Axiom_UI", tag = "v0.10.0-m10b" }
 
 # 輕量嵌入 / 無頭模式（不含 winit / rfd / arboard 依賴！）
-# axiom-ui = { git = "https://github.com/gino07172002/Axiom_UI", tag = "v0.10.0-m10a", default-features = false }
+# axiom-ui = { git = "https://github.com/gino07172002/Axiom_UI", tag = "v0.10.0-m10b", default-features = false }
 ```
 
-> **嵌入 `wgpu 24` 與遊戲引擎整合（`v0.10.0-m10a`）**：`UiSession` 支援 `prepare(...)`（預熱管線與字形圖集，實測 release 第 0 幀 `2.04 ms`）、`encode_to_view(...)`（直接錄進宿主 `&mut wgpu::CommandEncoder`、`&wgpu::TextureView` 與選配 GPU timestamp writes，內建持久化 GPU Buffer 與 `DisplayList` 繪製快取，實測 release 快取重播平均 `0.11 ms`）、無派送 `hit_test(surface_id, x, y)`、HDR `Rgba16Float` 目標、跨裝置自動重建（`release_gpu_resources`）、共用 `App::fonts(Arc<FontSystem>)`、無外框 `Overlay` 根節點、`WrapRow`、`pointer_events=none` 與 `:focus-visible`。
+> **嵌入 `wgpu 24` 與專業編輯器框架能力（`v0.10.0-m10b`）**：
+> - **引擎嵌入與渲染最佳化（`M10a`）**：`UiSession` 支援 `prepare(...)`（預熱管線與字形圖集，release 第 0 幀 `2.04 ms`）、`encode_to_view(...)`（直接錄進宿主 `&mut wgpu::CommandEncoder`、`&wgpu::TextureView` 與選配 GPU timestamp writes，內建持久化 GPU Buffer 與 `DisplayList` 繪製快取，release 快取重播平均 `0.11 ms`）、無派送 `hit_test(surface_id, x, y)`、HDR `Rgba16Float` 目標、跨裝置自動重建、共用 `App::fonts(Arc<FontSystem>)`、無外框 `Overlay` 根節點、`WrapRow`、`pointer_events=none` 與 `:focus-visible`。
+> - **互動式編輯器控制項與執行期能力（`M10b`）**：結構化 `TableView` 儲存格（顏色/徽章/圖示/連結/按鈕/多選/`stick_to_bottom`）搭配增量串列寫入（`push_list_item`/`extend_list`/`splice_list`）與零複製串列借用（4,000 列結構化 Console 增量追加＋重繪 release 平均 `0.959 ms`）、執行期 `for` 迴圈指令參數插值、`TreeView`（穩定 ID、展開收合、自訂圖示、多選、`F2`/雙擊行內改名、拖曳重排/換父節點）、框架層 Drag & Drop 與 `ViewportHole` 拖放、互動式 `Dock`/`DockView`（`DockController` JSON 儲存/載入、即時分割拖曳、分頁拖放停靠）、多層巢狀 `MenuBar`/`ContextMenu`、`FloatingWindow`、2D `ScrollView`、錨定 `Popup`、`Button`/`Tabs` 貼圖圖示，以及 `G-50`..`G-54` 轉譯/渲染追蹤修正（87% 上限可捲動底部面板、開啟頁面重疊診斷、超界九宮格等比縮放、`ScreenFade` ticks 與 `caption_class`、字型熱重載自動清空字形圖集）。
 
 ```rust
 use axiom_ui::App;

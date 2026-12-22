@@ -14,8 +14,8 @@ pub use coexistence::{
 pub use lowering::{
     eval_condition, localize, lower_to_author_document, lower_to_display_list,
     lower_to_display_list_ex, resolve_text_binding, CompiledUiDocument, HitTarget, HitTargetKind,
-    LayoutObservation, LoweringOptions, ObservedPanel, ObservedRegion, ObservedWidget,
-    ScreenFadeOverride, UiLayoutDiagnostic, UiRuntimeSnapshot, UploadedTextureInfo,
+    LayoutObservation, LoweringOptions, ObservedPanel, ObservedRegion, ObservedScrollRegion,
+    ObservedWidget, ScreenFadeOverride, UiLayoutDiagnostic, UiRuntimeSnapshot, UploadedTextureInfo,
     WidgetVisualOverride, MAX_LAYOUT_DIAGNOSTICS,
 };
 pub use uidoc::{

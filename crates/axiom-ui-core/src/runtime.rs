@@ -700,6 +700,7 @@ pub struct HostWriteCommand {
 /// and strict host-authority write commit (`BIND-01`, `P1.4`).
 pub struct ReactiveGraph {
     inputs: IndexMap<String, TypedValue>,
+    path_revisions: IndexMap<String, u64>,
     computed: IndexMap<String, ComputedNode>,
     authorized_writable: IndexMap<String, Option<ValueType>>,
     pending_writes: Vec<HostWriteCommand>,
@@ -718,6 +719,7 @@ impl ReactiveGraph {
     pub fn new() -> Self {
         Self {
             inputs: IndexMap::new(),
+            path_revisions: IndexMap::new(),
             computed: IndexMap::new(),
             authorized_writable: IndexMap::new(),
             pending_writes: Vec::new(),
@@ -732,16 +734,161 @@ impl ReactiveGraph {
         self.revision
     }
 
+    pub fn has_computed(&self) -> bool {
+        !self.computed.is_empty()
+    }
+
+    pub fn inputs(&self) -> &IndexMap<String, TypedValue> {
+        &self.inputs
+    }
+
+    pub fn inputs_mut(&mut self) -> &mut IndexMap<String, TypedValue> {
+        &mut self.inputs
+    }
+
+    pub fn path_revision(&self, path: &str) -> u64 {
+        self.path_revisions.get(path).copied().unwrap_or(0)
+    }
+
     pub fn set_input(&mut self, key: impl Into<String>, value: TypedValue) -> Result<(), UiError> {
         value
             .validate_finite()
             .map_err(|e| UiError::code("invalid_value", e))?;
         let k = key.into();
         if self.inputs.get(&k) != Some(&value) {
-            self.inputs.insert(k, value);
+            self.inputs.insert(k.clone(), value);
             self.revision = self.revision.wrapping_add(1);
+            self.path_revisions.insert(k, self.revision);
         }
         Ok(())
+    }
+
+    /// Borrow a raw input value by binding path without cloning (`C1`).
+    pub fn get_input(&self, path: &str) -> Option<&TypedValue> {
+        self.inputs.get(path)
+    }
+
+    /// Return the current length of a list binding (`0` if absent or not a list, `C1`).
+    pub fn list_len(&self, path: &str) -> usize {
+        match self.inputs.get(path) {
+            Some(TypedValue::List(items)) => items.len(),
+            _ => 0,
+        }
+    }
+
+    /// Incrementally append one item to a list binding in-place without cloning the full list (`C1`, `G-10`).
+    pub fn list_push(&mut self, path: &str, item: TypedValue) -> Result<usize, UiError> {
+        item.validate_finite()
+            .map_err(|e| UiError::code("invalid_value", e))?;
+        let entry = self
+            .inputs
+            .entry(path.to_string())
+            .or_insert_with(|| TypedValue::List(Vec::new()));
+        match entry {
+            TypedValue::List(items) => {
+                items.push(item);
+                let len = items.len();
+                self.revision = self.revision.wrapping_add(1);
+                self.path_revisions.insert(path.to_string(), self.revision);
+                Ok(len)
+            }
+            _ => {
+                *entry = TypedValue::List(vec![item]);
+                self.revision = self.revision.wrapping_add(1);
+                self.path_revisions.insert(path.to_string(), self.revision);
+                Ok(1)
+            }
+        }
+    }
+
+    /// Incrementally append a batch of items to a list binding in-place (`C1`, `G-10`).
+    pub fn list_extend(
+        &mut self,
+        path: &str,
+        new_items: Vec<TypedValue>,
+    ) -> Result<usize, UiError> {
+        for it in &new_items {
+            it.validate_finite()
+                .map_err(|e| UiError::code("invalid_value", e))?;
+        }
+        if new_items.is_empty() {
+            return Ok(self.list_len(path));
+        }
+        let entry = self
+            .inputs
+            .entry(path.to_string())
+            .or_insert_with(|| TypedValue::List(Vec::new()));
+        match entry {
+            TypedValue::List(items) => {
+                items.extend(new_items);
+                let len = items.len();
+                self.revision = self.revision.wrapping_add(1);
+                self.path_revisions.insert(path.to_string(), self.revision);
+                Ok(len)
+            }
+            _ => {
+                let len = new_items.len();
+                *entry = TypedValue::List(new_items);
+                self.revision = self.revision.wrapping_add(1);
+                self.path_revisions.insert(path.to_string(), self.revision);
+                Ok(len)
+            }
+        }
+    }
+
+    /// Incrementally splice a list binding in-place (`start`, `delete_count`, `insert` — `C1`, `G-10`).
+    pub fn list_splice(
+        &mut self,
+        path: &str,
+        start: usize,
+        delete_count: usize,
+        insert: Vec<TypedValue>,
+    ) -> Result<usize, UiError> {
+        for it in &insert {
+            it.validate_finite()
+                .map_err(|e| UiError::code("invalid_value", e))?;
+        }
+        let entry = self
+            .inputs
+            .entry(path.to_string())
+            .or_insert_with(|| TypedValue::List(Vec::new()));
+        if !matches!(entry, TypedValue::List(_)) {
+            *entry = TypedValue::List(Vec::new());
+        }
+        if let TypedValue::List(items) = entry {
+            let s = start.min(items.len());
+            let e = s.saturating_add(delete_count).min(items.len());
+            items.splice(s..e, insert);
+            let len = items.len();
+            self.revision = self.revision.wrapping_add(1);
+            self.path_revisions.insert(path.to_string(), self.revision);
+            return Ok(len);
+        }
+        Ok(0)
+    }
+
+    /// Incrementally remove one item at `index` from a list binding (`C1`, `G-10`).
+    pub fn list_remove(&mut self, path: &str, index: usize) -> Option<TypedValue> {
+        if let Some(TypedValue::List(items)) = self.inputs.get_mut(path) {
+            if index < items.len() {
+                let removed = items.remove(index);
+                self.revision = self.revision.wrapping_add(1);
+                self.path_revisions.insert(path.to_string(), self.revision);
+                return Some(removed);
+            }
+        }
+        None
+    }
+
+    /// Clear all items from a list binding in-place (`C1`, `G-10`).
+    pub fn list_clear(&mut self, path: &str) {
+        if let Some(TypedValue::List(items)) = self.inputs.get_mut(path) {
+            if !items.is_empty() {
+                items.clear();
+                self.revision = self.revision.wrapping_add(1);
+                self.path_revisions.insert(path.to_string(), self.revision);
+            }
+        }
     }
 
     pub fn authorize_writable(&mut self, path: impl Into<String>) {

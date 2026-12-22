@@ -1299,6 +1299,182 @@ impl Catalog {
             animation: AnimationSupport::None,
             dirty: DirtyFlags::LAYOUT,
         });
+        // M10b: Drag & Drop, Multi-Select, Scroll, Icons, Dock, Menus, FloatingWindow, Popup
+        for (id, vt, def, dirty) in [
+            (
+                "draggable",
+                ValueType::Bool,
+                TypedValue::Bool(false),
+                DirtyFlags::HIT,
+            ),
+            (
+                "drag_payload",
+                ValueType::String,
+                TypedValue::String(String::new()),
+                DirtyFlags::HIT,
+            ),
+            (
+                "drag_kind",
+                ValueType::String,
+                TypedValue::String("generic".into()),
+                DirtyFlags::HIT,
+            ),
+            (
+                "drop_target",
+                ValueType::Bool,
+                TypedValue::Bool(false),
+                DirtyFlags::HIT,
+            ),
+            (
+                "drop_accept",
+                ValueType::String,
+                TypedValue::String("*".into()),
+                DirtyFlags::HIT,
+            ),
+            (
+                "multi_select",
+                ValueType::Bool,
+                TypedValue::Bool(false),
+                DirtyFlags::PAINT,
+            ),
+            (
+                "editable",
+                ValueType::Bool,
+                TypedValue::Bool(false),
+                DirtyFlags::PAINT,
+            ),
+            (
+                "stick_to_bottom",
+                ValueType::Bool,
+                TypedValue::Bool(false),
+                DirtyFlags::PAINT,
+            ),
+            (
+                "scroll_x",
+                ValueType::Float,
+                TypedValue::Float(0.0),
+                DirtyFlags::PAINT | DirtyFlags::HIT,
+            ),
+            (
+                "scroll_y",
+                ValueType::Float,
+                TypedValue::Float(0.0),
+                DirtyFlags::PAINT | DirtyFlags::HIT,
+            ),
+            (
+                "scroll_bars",
+                ValueType::Enum(vec![
+                    "auto".into(),
+                    "both".into(),
+                    "vertical".into(),
+                    "horizontal".into(),
+                    "none".into(),
+                ]),
+                TypedValue::Enum("auto".into()),
+                DirtyFlags::PAINT,
+            ),
+            (
+                "icon",
+                ValueType::String,
+                TypedValue::String(String::new()),
+                DirtyFlags::PAINT,
+            ),
+            (
+                "icon_texture",
+                ValueType::Int,
+                TypedValue::Int(0),
+                DirtyFlags::PAINT,
+            ),
+            (
+                "icon_uv",
+                ValueType::Any,
+                TypedValue::Null,
+                DirtyFlags::PAINT,
+            ),
+            (
+                "icon_tint",
+                ValueType::Color,
+                TypedValue::Color(Color::WHITE),
+                DirtyFlags::PAINT,
+            ),
+            (
+                "icon_size",
+                ValueType::Length,
+                TypedValue::Length(Length::Px(16.0)),
+                DirtyFlags::LAYOUT | DirtyFlags::PAINT,
+            ),
+            (
+                "anchor_id",
+                ValueType::String,
+                TypedValue::String(String::new()),
+                DirtyFlags::LAYOUT | DirtyFlags::PAINT,
+            ),
+            (
+                "open",
+                ValueType::Bool,
+                TypedValue::Bool(false),
+                DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::HIT,
+            ),
+            (
+                "popup_x",
+                ValueType::Float,
+                TypedValue::Float(0.0),
+                DirtyFlags::PAINT | DirtyFlags::HIT,
+            ),
+            (
+                "popup_y",
+                ValueType::Float,
+                TypedValue::Float(0.0),
+                DirtyFlags::PAINT | DirtyFlags::HIT,
+            ),
+            (
+                "resizable",
+                ValueType::Bool,
+                TypedValue::Bool(true),
+                DirtyFlags::PAINT | DirtyFlags::HIT,
+            ),
+            (
+                "closable",
+                ValueType::Bool,
+                TypedValue::Bool(true),
+                DirtyFlags::PAINT | DirtyFlags::HIT,
+            ),
+            (
+                "dock_layout",
+                ValueType::Any,
+                TypedValue::Null,
+                DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::HIT,
+            ),
+            (
+                "menu_items",
+                ValueType::Any,
+                TypedValue::Null,
+                DirtyFlags::PAINT | DirtyFlags::HIT,
+            ),
+            (
+                "selected_ids",
+                ValueType::Any,
+                TypedValue::List(Vec::new()),
+                DirtyFlags::PAINT,
+            ),
+            (
+                "context_menu",
+                ValueType::String,
+                TypedValue::String(String::new()),
+                DirtyFlags::HIT,
+            ),
+        ] {
+            c.reg_prop(PropertySpec {
+                id: id.into(),
+                aliases: vec![],
+                value_type: vt,
+                default: def,
+                inherited: false,
+                validator: PropertyValidator::Any,
+                animation: AnimationSupport::None,
+                dirty,
+            });
+        }
 
         // --- Standard Built-In Node Kinds (extensible via `register_node_kind`) ---
         type KindRow<'a> = (
@@ -1462,7 +1638,30 @@ impl Catalog {
                 false,
                 Some("flex_row"),
             ),
-            ("Dock", None, Some("group"), true, false, Some("dock")),
+            (
+                "Dock",
+                Some("dock_layout"),
+                Some("group"),
+                true,
+                false,
+                Some("dock"),
+            ),
+            (
+                "DockView",
+                Some("dock_layout"),
+                Some("group"),
+                true,
+                false,
+                Some("dock"),
+            ),
+            (
+                "FloatingWindow",
+                Some("text"),
+                Some("window"),
+                true,
+                true,
+                Some("flex_column"),
+            ),
             (
                 "Pane",
                 Some("text"),

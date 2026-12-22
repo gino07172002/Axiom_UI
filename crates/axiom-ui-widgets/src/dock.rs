@@ -65,6 +65,27 @@ pub struct DockDragPreview {
     pub highlight_rect: Rect,
 }
 
+/// Laid-out tab group geometry computed by `DockController::compute_layout_parts` (`C6`, `G-46`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DockTabGroupLayout {
+    pub group_bounds: Rect,
+    pub strip_rect: Rect,
+    pub content_rect: Rect,
+    pub panes: Vec<String>,
+    pub selected: usize,
+    pub active_pane: String,
+}
+
+/// Laid-out interactive split divider computed by `DockController::compute_layout_parts` (`C6`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DockSplitterLayout {
+    /// Path of `0` (first) / `1` (second) hops from root to this `DockNode::Split`.
+    pub path: Vec<u8>,
+    pub axis: SplitAxis,
+    pub rect: Rect,
+    pub parent_bounds: Rect,
+}
+
 #[derive(Debug, Clone)]
 pub struct DockController {
     pub workspace: DockWorkspace,
@@ -173,6 +194,109 @@ impl DockController {
         if let Some(DockNode::Split { ref mut ratio, .. }) = self.workspace.main {
             *ratio = new_ratio.clamp(0.1, 0.9);
         }
+    }
+
+    /// Compute interactive tab groups and splitters for `DockWidget` (`C6`, `G-46`).
+    pub fn compute_layout_parts(
+        &self,
+        bounds: Rect,
+        strip_height: f32,
+    ) -> (Vec<DockTabGroupLayout>, Vec<DockSplitterLayout>) {
+        let mut groups = Vec::new();
+        let mut splitters = Vec::new();
+        if let Some(ref main) = self.workspace.main {
+            let mut path = Vec::new();
+            collect_dock_parts(
+                main,
+                bounds,
+                strip_height,
+                &mut path,
+                &mut groups,
+                &mut splitters,
+            );
+        }
+        (groups, splitters)
+    }
+
+    /// Update a nested split node's ratio by its binary tree path (`0` = first, `1` = second, `C6`).
+    pub fn set_split_ratio_at_path(&mut self, path: &[u8], new_ratio: f32) -> bool {
+        let Some(ref mut root) = self.workspace.main else {
+            return false;
+        };
+        let mut cur = root;
+        for &step in path {
+            match cur {
+                DockNode::Split { first, second, .. } => {
+                    cur = if step == 0 { first } else { second };
+                }
+                DockNode::TabGroup { .. } => return false,
+            }
+        }
+        if let DockNode::Split { ref mut ratio, .. } = cur {
+            *ratio = new_ratio.clamp(0.1, 0.9);
+            return true;
+        }
+        false
+    }
+
+    /// Remove/close a pane from the workspace (refusing if it would empty the entire workspace, `C6`).
+    pub fn close_pane(&mut self, pane_id: &str) -> Result<bool, UiError> {
+        let mut draft = self.workspace.clone();
+        if !remove_pane_from_workspace(&mut draft, pane_id, false) {
+            return Ok(false);
+        }
+        draft.validate()?;
+        self.workspace = draft;
+        Ok(true)
+    }
+
+    /// Reorder a tab inside its owning `TabGroup` (`C6`).
+    pub fn reorder_tab(&mut self, pane_id: &str, to_index: usize) -> bool {
+        self.workspace
+            .main
+            .as_mut()
+            .is_some_and(|m| reorder_tab_in_node(m, pane_id, to_index))
+    }
+
+    /// Determine which target pane and `DropZone` a pointer at `(x, y)` hovers (`C6`).
+    pub fn hit_drop_zone(
+        &self,
+        x: f32,
+        y: f32,
+        bounds: Rect,
+        strip_height: f32,
+    ) -> Option<(String, DropZone, Rect)> {
+        let (groups, _) = self.compute_layout_parts(bounds, strip_height);
+        for g in groups {
+            if !g.group_bounds.contains(x, y) {
+                continue;
+            }
+            let r = g.group_bounds;
+            let nx = ((x - r.x) / r.w.max(1.0)).clamp(0.0, 1.0);
+            let ny = ((y - r.y) / r.h.max(1.0)).clamp(0.0, 1.0);
+            let zone = if y <= g.strip_rect.bottom() {
+                DropZone::CenterTab
+            } else if nx < 0.25 {
+                DropZone::Left
+            } else if nx > 0.75 {
+                DropZone::Right
+            } else if ny < 0.25 {
+                DropZone::Top
+            } else if ny > 0.75 {
+                DropZone::Bottom
+            } else {
+                DropZone::CenterTab
+            };
+            let hl = match zone {
+                DropZone::CenterTab => r,
+                DropZone::Left => Rect::new(r.x, r.y, r.w * 0.5, r.h),
+                DropZone::Right => Rect::new(r.x + r.w * 0.5, r.y, r.w * 0.5, r.h),
+                DropZone::Top => Rect::new(r.x, r.y, r.w, r.h * 0.5),
+                DropZone::Bottom => Rect::new(r.x, r.y + r.h * 0.5, r.w, r.h * 0.5),
+            };
+            return Some((g.active_pane, zone, hl));
+        }
+        None
     }
 
     /// Begin dragging a pane, saving a snapshot for cancel/restore.
@@ -446,6 +570,100 @@ fn layout_dock_node(node: &DockNode, bounds: Rect, out: &mut IndexMap<String, Re
             for p in panes {
                 out.insert(p.clone(), bounds);
             }
+        }
+    }
+}
+
+fn collect_dock_parts(
+    node: &DockNode,
+    bounds: Rect,
+    strip_height: f32,
+    path: &mut Vec<u8>,
+    groups: &mut Vec<DockTabGroupLayout>,
+    splitters: &mut Vec<DockSplitterLayout>,
+) {
+    match node {
+        DockNode::Split {
+            axis,
+            ratio,
+            first,
+            second,
+        } => {
+            let sep = 4.0;
+            let (r1, sep_r, r2) = match axis {
+                SplitAxis::Horizontal => {
+                    let w1 = ((bounds.w - sep) * ratio).round().max(1.0);
+                    let w2 = (bounds.w - sep - w1).max(1.0);
+                    (
+                        Rect::new(bounds.x, bounds.y, w1, bounds.h),
+                        Rect::new(bounds.x + w1, bounds.y, sep, bounds.h),
+                        Rect::new(bounds.x + w1 + sep, bounds.y, w2, bounds.h),
+                    )
+                }
+                SplitAxis::Vertical => {
+                    let h1 = ((bounds.h - sep) * ratio).round().max(1.0);
+                    let h2 = (bounds.h - sep - h1).max(1.0);
+                    (
+                        Rect::new(bounds.x, bounds.y, bounds.w, h1),
+                        Rect::new(bounds.x, bounds.y + h1, bounds.w, sep),
+                        Rect::new(bounds.x, bounds.y + h1 + sep, bounds.w, h2),
+                    )
+                }
+            };
+            splitters.push(DockSplitterLayout {
+                path: path.clone(),
+                axis: *axis,
+                rect: sep_r,
+                parent_bounds: bounds,
+            });
+            path.push(0);
+            collect_dock_parts(first, r1, strip_height, path, groups, splitters);
+            path.pop();
+            path.push(1);
+            collect_dock_parts(second, r2, strip_height, path, groups, splitters);
+            path.pop();
+        }
+        DockNode::TabGroup { selected, panes } => {
+            let sh = strip_height.min(bounds.h);
+            let active_pane = panes
+                .get(*selected)
+                .or_else(|| panes.first())
+                .cloned()
+                .unwrap_or_default();
+            groups.push(DockTabGroupLayout {
+                group_bounds: bounds,
+                strip_rect: Rect::new(bounds.x, bounds.y, bounds.w, sh),
+                content_rect: Rect::new(
+                    bounds.x,
+                    bounds.y + sh,
+                    bounds.w,
+                    (bounds.h - sh).max(1.0),
+                ),
+                panes: panes.clone(),
+                selected: *selected,
+                active_pane,
+            });
+        }
+    }
+}
+
+fn reorder_tab_in_node(node: &mut DockNode, pane_id: &str, to_index: usize) -> bool {
+    match node {
+        DockNode::Split { first, second, .. } => {
+            reorder_tab_in_node(first, pane_id, to_index)
+                || reorder_tab_in_node(second, pane_id, to_index)
+        }
+        DockNode::TabGroup { selected, panes } => {
+            let Some(from) = panes.iter().position(|p| p == pane_id) else {
+                return false;
+            };
+            let target = to_index.min(panes.len().saturating_sub(1));
+            if from != target {
+                let item = panes.remove(from);
+                panes.insert(target, item);
+            }
+            *selected = target;
+            true
         }
     }
 }

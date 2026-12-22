@@ -840,24 +840,23 @@ fn codex_batch4_renderer_preflight_srgb_layers_atlas_gradients_tiles_and_externa
         "invalid_src_rect"
     );
 
-    let mut bad_ns_dl = DisplayList::new(64.0, 64.0, ColorProfile::SrgbCompatibility);
-    bad_ns_dl.push(DisplayCmd::DrawImage {
+    // G-52 (M10b): Oversized nine-slice margins proportionally clamp to fit `src_rect` rather than
+    // rejecting the entire DisplayList (matching CSS border-image & egui).
+    let mut clamped_ns_dl = DisplayList::new(64.0, 64.0, ColorProfile::SrgbCompatibility);
+    clamped_ns_dl.push(DisplayCmd::DrawImage {
         texture: tex_h,
         src_rect: Rect::new(0.0, 0.0, 8.0, 8.0),
         dst_rect: Rect::new(0.0, 0.0, 32.0, 32.0),
         tint: Color::WHITE,
         nine_slice: Some(NineSlice {
-            margins: [5, 2, 5, 2], // 5 + 5 = 10 > 8!
+            margins: [5, 2, 5, 2], // 5 + 5 = 10 > 8 -> proportionally clamped cleanly
             center: NineSliceCenter::Stretch,
         }),
     });
-    assert_eq!(
-        err_code(
-            gpu.render_offscreen_readback(&gpu_ctx, &bad_ns_dl, &fonts, 1.0, None)
-                .unwrap_err()
-        ),
-        "invalid_nine_slice"
-    );
+    let (_clamped_img, clamped_stats) = gpu
+        .render_offscreen_readback(&gpu_ctx, &clamped_ns_dl, &fonts, 1.0, None)
+        .expect("oversized nine-slice margins must clamp proportionally instead of failing preflight (G-52)");
+    assert!(clamped_stats.draw_calls >= 1);
 
     let mut bad_mat_dl = DisplayList::new(64.0, 64.0, ColorProfile::SrgbCompatibility);
     bad_mat_dl.push(DisplayCmd::DrawMaterial {

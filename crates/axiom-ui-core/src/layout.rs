@@ -520,8 +520,12 @@ fn measure_node(
         return Ok(clamped);
     }
 
-    // Measure children
-    let child_constraints = Constraints::loose(inner_max_w, inner_max_h);
+    // Measure children (`scroll` gives children unbounded scroll space so overflowing content measures accurately, `N6`)
+    let child_constraints = if s.algorithm == "scroll" {
+        Constraints::loose(1_000_000.0, 1_000_000.0)
+    } else {
+        Constraints::loose(inner_max_w, inner_max_h)
+    };
     let mut child_sizes = Vec::with_capacity(node.children.len());
     for c in &node.children {
         child_sizes.push(measure_node(
@@ -664,8 +668,28 @@ fn arrange_node(
         "flex_wrap" => {
             arrange_flex_wrap(node, inner, &child_sizes, registry, measured, rects)?;
         }
-        "flex_column" | "scroll" | "dock" => {
+        "flex_column" | "dock" => {
             arrange_flex(node, inner, false, &child_sizes, registry, measured, rects)?;
+        }
+        "scroll" => {
+            let mut cy = inner.y;
+            for (c, &(mw, mh)) in node.children.iter().zip(&child_sizes) {
+                if !c.style.visible {
+                    continue;
+                }
+                let cw = resolve_dim(c.style.width, inner.w, c.style.min_width, c.style.max_width)
+                    .unwrap_or(mw.max(inner.w));
+                let ch = resolve_dim(
+                    c.style.height,
+                    inner.h,
+                    c.style.min_height,
+                    c.style.max_height,
+                )
+                .unwrap_or(mh);
+                let cr = Rect::new(inner.x + c.style.offset_x, cy + c.style.offset_y, cw, ch);
+                arrange_node(c, cr, registry, measured, rects)?;
+                cy += ch + s.gap;
+            }
         }
         "grid" => {
             arrange_grid(node, inner, &child_sizes, registry, measured, rects)?;

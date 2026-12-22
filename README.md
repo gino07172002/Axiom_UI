@@ -23,13 +23,15 @@ Axiom UI unifies three first-class product targets on **one single Typed IR, Uni
 ```toml
 [dependencies]
 # Full desktop SDK (Standalone winit + Embedded wgpu + Headless)
-axiom-ui = { git = "https://github.com/gino07172002/Axiom_UI", tag = "v0.10.0-m10a" }
+axiom-ui = { git = "https://github.com/gino07172002/Axiom_UI", tag = "v0.10.0-m10b" }
 
 # Lightweight embedded / headless mode (zero winit / rfd / arboard dependencies!)
-# axiom-ui = { git = "https://github.com/gino07172002/Axiom_UI", tag = "v0.10.0-m10a", default-features = false }
+# axiom-ui = { git = "https://github.com/gino07172002/Axiom_UI", tag = "v0.10.0-m10b", default-features = false }
 ```
 
-> **Embedded `wgpu 24` & Engine Integration (`v0.10.0-m10a`)**: `UiSession` provides `prepare(...)` (pre-warms pipelines/glyphs for `< 16 ms` frame 0 — measured `2.04 ms` release), `encode_to_view(...)` (records directly into the host's `&mut wgpu::CommandEncoder` + `&wgpu::TextureView` + optional timestamp writes with persistent GPU buffers and retained `DisplayList` batch caching — measured `0.11 ms` release cached avg), non-dispatching `hit_test(surface_id, x, y)`, HDR `Rgba16Float` targets, cross-device recovery (`release_gpu_resources`), shared `App::fonts(Arc<FontSystem>)`, chrome-free `Overlay` root, `WrapRow`, `pointer_events=none`, and `:focus-visible`.
+> **Embedded `wgpu 24` & Editor-Grade Chrome (`v0.10.0-m10b`)**:
+> - **Engine & Embedded Rendering (`M10a`)**: `UiSession` provides `prepare(...)` (`2.04 ms` release frame 0), `encode_to_view(...)` into host `&mut wgpu::CommandEncoder` + `&wgpu::TextureView` + timestamp writes with persistent GPU buffers and retained `DisplayList` batch caching (`0.11 ms` release cached avg), non-dispatching `hit_test(surface_id, x, y)`, HDR `Rgba16Float` targets, cross-device recovery, shared `App::fonts(Arc<FontSystem>)`, chrome-free `Overlay` root, `WrapRow`, `pointer_events=none`, and `:focus-visible`.
+> - **Interactive Editor Widgets & Runtime (`M10b`)**: Structured `TableView` cells (colors/badges/icons/links/buttons/multi-select/`stick_to_bottom`) with incremental list APIs (`push_list_item`/`extend_list`/`splice_list`) and zero-clone list borrowing (`0.959 ms` release avg on 4,000-row Console append+resolve), runtime `for` arg interpolation, `TreeView` (stable IDs, expand/collapse, icons, multi-select, inline `F2`/double-click rename, drag reparent/reorder), framework Drag & Drop + `ViewportHole` drops, interactive `Dock`/`DockView` (`DockController` JSON save/load, live splitters, tab drag-to-dock), nested `MenuBar`/`ContextMenu`, `FloatingWindow`, 2D `ScrollView`, anchored `Popup`, texture icons on `Button`/`Tabs`, and `G-50`..`G-54` adapter/renderer follow-ups (scrollable 87% bottom panel, open-page overlap diagnostics, proportional oversized 9-slice clamping, `ScreenFade` ticks + `caption_class`, font hot-reload glyph-atlas invalidation).
 
 ```rust
 use axiom_ui::App;

@@ -25,7 +25,7 @@ use crate::display_list::{
 };
 use crate::expr::{eval_expr_budgeted, parse_expr, ExprEnv, ExprVal};
 use crate::hit::{hit_test, HitNode};
-use crate::ir::{CompiledTemplate, InteractionState, IrNode, PropValue, SkinDef};
+use crate::ir::{CompiledTemplate, InteractionState, IrNode, PropValue, RepeatSpec, SkinDef};
 use crate::layout::{
     compute_layout, AlignItems, Anchor, HeuristicTextMeasurer, JustifyContent, LayoutNode,
     LayoutOutput, LayoutRegistry, LayoutStyle, TextMeasurer,
@@ -37,8 +37,8 @@ use crate::runtime::{
 };
 use crate::skin::eval_skin_display_cmds;
 use crate::types::{
-    ActionRef, Affine2D, Color, ColorProfile, CoreAccessibleNode, FillRule, Insets, Length,
-    PointerButton, Rect, Shape, TypedValue, UiError, UiKeyEvent,
+    ActionRef, Affine2D, Color, ColorProfile, CoreAccessibleNode, FillRule, Insets, KeyModifiers,
+    Length, PointerButton, Rect, Shape, TypedValue, UiError, UiKeyEvent,
 };
 use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
@@ -91,7 +91,74 @@ pub struct WidgetPaintCtx<'a> {
     pub text_measurer: &'a dyn TextMeasurer,
 }
 
-/// Mutable interaction context delivered to `WidgetPaintProvider` event hooks (`M8.1`, `M8.5`).
+/// Typed drag payload carried by the framework Drag & Drop system (`C5`, `G-45`, `M10b`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DragPayload {
+    /// Semantic kind matched against target `drop_accept` (e.g. `"asset"`, `"entity"`, `"tree_node"`, `"dock_pane"`).
+    pub kind: String,
+    /// Opaque payload data (e.g. asset path, entity ID, pane ID).
+    pub data: String,
+    /// Short human-readable label displayed inside the drag ghost pill.
+    pub label: String,
+}
+
+/// Live in-flight drag operation tracked by `UnifiedUiEngine` (`C5`, `G-45`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActiveDrag {
+    pub surface_id: u64,
+    pub pointer_id: u32,
+    pub source_author_id: String,
+    pub payload: DragPayload,
+    pub start_pos: [f32; 2],
+    pub current_pos: [f32; 2],
+    pub hovered_target: Option<String>,
+    pub hovered_target_rect: Option<Rect>,
+    pub hovered_is_viewport_hole: bool,
+    pub accepted: bool,
+}
+
+/// Structured Drag & Drop lifecycle event emitted into `FrameInputOutcome::drag_drop_events` (`C5`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum DragDropEvent {
+    DragStart {
+        source_id: String,
+        payload: DragPayload,
+        x: f32,
+        y: f32,
+    },
+    DragOver {
+        source_id: String,
+        target_id: Option<String>,
+        payload: DragPayload,
+        accepted: bool,
+        on_viewport_hole: bool,
+        x: f32,
+        y: f32,
+    },
+    Drop {
+        source_id: String,
+        target_id: String,
+        payload: DragPayload,
+        on_viewport_hole: bool,
+        x: f32,
+        y: f32,
+    },
+    DragCancel {
+        source_id: String,
+        payload: DragPayload,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct DragCandidate {
+    surface_id: u64,
+    pointer_id: u32,
+    source_author_id: String,
+    payload: DragPayload,
+    start_pos: [f32; 2],
+}
+
+/// Mutable interaction context delivered to `WidgetPaintProvider` event hooks (`M8.1`, `M8.5`, `M10b`).
 pub struct WidgetEventCtx<'a> {
     pub author_id: &'a str,
     pub kind: &'a str,
@@ -105,15 +172,25 @@ pub struct WidgetEventCtx<'a> {
     /// True on `pointerup` ONLY when the same `(surface_id, pointer_id, button)` pressed
     /// on this widget (or a descendant) AND released while still over this widget's hit shape (`M8.5`).
     pub press_matched: bool,
+    /// Active keyboard modifiers (e.g. `Ctrl`/`Shift` for multi-select & Shift+wheel — `C1`, `C2`, `N6`).
+    pub modifiers: KeyModifiers,
+    /// Logical viewport bounds for popup/menu/floating-window clamping (`C7`, `N5`, `N9`).
+    pub viewport: Rect,
     pub bind_path: Option<&'a str>,
     pub action: Option<&'a ActionRef>,
     pub clipboard_text: &'a str,
     pub text_measurer: &'a dyn TextMeasurer,
+    /// Currently active framework drag, if any (`C5`).
+    pub active_drag: Option<&'a ActiveDrag>,
     pub emitted_actions: Vec<ActionRef>,
     pub write_proposals: Vec<(String, TypedValue)>,
     pub request_capture: Option<bool>,
     pub clipboard_write: Option<String>,
     pub request_file_dialog: Option<FileDialogRequest>,
+    /// Widget-initiated framework drag request (e.g. `TreeView` row or `Dock` tab — `C2`, `C5`, `C6`).
+    pub start_drag: Option<DragPayload>,
+    /// Widget-initiated request to open a `ContextMenu` by author ID at `(x, y)` (`C7`).
+    pub open_context_menu: Option<(String, f32, f32)>,
     pub dirty_layout: bool,
     pub dirty_paint: bool,
 }
@@ -264,6 +341,21 @@ pub trait WidgetPaintProvider: Send + Sync {
     fn on_text_input(&self, _ctx: &mut WidgetEventCtx<'_>, _text: &str) -> bool {
         false
     }
+
+    /// Optional container child-rect override hook for rich composite widgets (e.g. `Dock`,
+    /// `FloatingWindow`, `Popup`) (`C6`, `N5`, `N9`).
+    ///
+    /// Returns `Some(map)` mapping each direct child's `author_id` to `Some(sub_rect)` (visible,
+    /// re-laid-out inside `sub_rect`) or `None` (hidden, e.g. inactive tab or closed popup).
+    fn layout_children_override(
+        &self,
+        _rect: Rect,
+        _props: &IndexMap<String, TypedValue>,
+        _state: &IndexMap<String, TypedValue>,
+        _child_ids: &[String],
+    ) -> Option<IndexMap<String, Option<Rect>>> {
+        None
+    }
 }
 
 #[derive(Default, Clone)]
@@ -318,6 +410,8 @@ pub struct FrameInputOutcome {
     pub consumed: bool,
     pub clipboard_write: Option<String>,
     pub file_dialog_requests: Vec<FileDialogRequest>,
+    /// Structured framework Drag & Drop events (`C5`, `G-45`).
+    pub drag_drop_events: Vec<DragDropEvent>,
     /// Rejected reactive binding writes (never silently dropped, `M8.5`).
     pub rejected_writes: Vec<(String, String)>,
 }
@@ -328,6 +422,11 @@ pub struct UnifiedUiEngine {
     pub layout_registry: LayoutRegistry,
     pub widget_registry: WidgetPaintRegistry,
     pub template: CompiledTemplate,
+    active_root: IrNode,
+    has_repeat_nodes: bool,
+    repeat_sources: IndexSet<String>,
+    last_repeat_revs: IndexMap<String, u64>,
+    borrowed_list_props: IndexMap<InstanceId, Vec<(String, String)>>,
     pub instances: InstanceTree,
     pub reactive: ReactiveGraph,
     pub animations: AnimationEngine,
@@ -349,6 +448,10 @@ pub struct UnifiedUiEngine {
     pub pending_file_dialogs: Vec<FileDialogRequest>,
     pub ime_preedit: String,
     pub ime_preedit_cursor: Option<(usize, usize)>,
+    pub current_modifiers: KeyModifiers,
+    drag_candidate: Option<DragCandidate>,
+    active_drag: Option<ActiveDrag>,
+    hidden_override_nodes: IndexSet<String>,
     text_measurer: Arc<dyn TextMeasurer>,
     active_press_chains: IndexMap<(u64, u32, PointerButton), Vec<InstanceId>>,
     id_to_node_index: IndexMap<InstanceId, Vec<usize>>,
@@ -378,11 +481,20 @@ impl UnifiedUiEngine {
         widget_registry: WidgetPaintRegistry,
     ) -> Result<Self, UiError> {
         let skins = template.skins.clone();
+        let active_root = template.root.clone();
+        let mut repeat_sources = IndexSet::new();
+        collect_repeat_sources(&template.root, &mut repeat_sources);
+        let has_repeat_nodes = tree_has_repeat(&template.root);
         let mut eng = Self {
             catalog,
             layout_registry,
             widget_registry,
             template,
+            active_root,
+            has_repeat_nodes,
+            repeat_sources,
+            last_repeat_revs: IndexMap::new(),
+            borrowed_list_props: IndexMap::new(),
             instances: InstanceTree::new(),
             reactive: ReactiveGraph::new(),
             animations: AnimationEngine::new(),
@@ -404,6 +516,10 @@ impl UnifiedUiEngine {
             pending_file_dialogs: Vec::new(),
             ime_preedit: String::new(),
             ime_preedit_cursor: None,
+            current_modifiers: KeyModifiers::default(),
+            drag_candidate: None,
+            active_drag: None,
+            hidden_override_nodes: IndexSet::new(),
             text_measurer: Arc::new(HeuristicTextMeasurer),
             active_press_chains: IndexMap::new(),
             id_to_node_index: IndexMap::new(),
@@ -460,6 +576,130 @@ impl UnifiedUiEngine {
             self.ime_preedit_cursor = None;
             self.dirty_paint = true;
         }
+        if self.drag_candidate.take().is_some() || self.active_drag.take().is_some() {
+            self.dirty_paint = true;
+        }
+    }
+
+    /// Update tracked keyboard modifiers (`Ctrl`/`Shift`/`Alt`/`Meta`) for pointer multi-select
+    /// and `Shift+wheel` horizontal scrolling (`C1`, `C2`, `N6`).
+    pub fn set_modifiers(&mut self, modifiers: KeyModifiers) {
+        self.current_modifiers = modifiers;
+    }
+
+    /// Return the currently active framework drag operation, if any (`C5`).
+    pub fn active_drag(&self) -> Option<&ActiveDrag> {
+        self.active_drag.as_ref()
+    }
+
+    /// Programmatically open a `ContextMenu` or `Popup` node at `(x, y)` (`C7`, `N9`).
+    pub fn open_context_menu(&mut self, author_id: &str, x: f32, y: f32) -> bool {
+        let Some(id) = self.instance_id_by_author(author_id) else {
+            return false;
+        };
+        if let Some(st) = self.instances.state_mut(&id) {
+            st.insert("open".into(), TypedValue::Bool(true));
+            st.insert("popup_x".into(), TypedValue::Float(x as f64));
+            st.insert("popup_y".into(), TypedValue::Float(y as f64));
+            st.shift_remove("hovered_path");
+            self.dirty_paint = true;
+            return true;
+        }
+        false
+    }
+
+    /// Close all currently open popups, context menus, combobox dropdowns, and menu bar dropdowns (`C7`, `N9`).
+    pub fn close_overlays(&mut self) -> bool {
+        let mut closed_any = false;
+        let ids: Vec<InstanceId> = self.id_to_node_index.keys().cloned().collect();
+        for inst_id in ids {
+            let Some(path) = self.id_to_node_index.get(&inst_id) else {
+                continue;
+            };
+            let Some(node) = node_at_path(&self.active_root, path) else {
+                continue;
+            };
+            let kind = node.kind.as_str();
+            if matches!(kind, "ContextMenu" | "Menu" | "Popup" | "ComboBox") {
+                let prop_open = matches!(
+                    self.resolved_props
+                        .get(&inst_id)
+                        .and_then(|p| p.get("open")),
+                    Some(TypedValue::Bool(true))
+                );
+                let mut was_open = prop_open;
+                if let Some(st) = self.instances.state_mut(&inst_id) {
+                    if matches!(st.get("open"), Some(TypedValue::Bool(true))) || prop_open {
+                        st.insert("open".into(), TypedValue::Bool(false));
+                        st.shift_remove("hovered_path");
+                        was_open = true;
+                    }
+                }
+                if was_open {
+                    if let Some(bp) = &node.bind {
+                        let _ = self.reactive.request_write(bp, TypedValue::Bool(false));
+                    }
+                    closed_any = true;
+                }
+            } else if kind == "MenuBar" {
+                if let Some(st) = self.instances.state_mut(&inst_id) {
+                    if st.get("open_menu").is_some()
+                        || matches!(st.get("menu_open"), Some(TypedValue::Bool(true)))
+                    {
+                        st.shift_remove("open_menu");
+                        st.insert("menu_open".into(), TypedValue::Bool(false));
+                        st.shift_remove("hovered_path");
+                        closed_any = true;
+                    }
+                }
+            }
+        }
+        if closed_any {
+            self.dirty_paint = true;
+        }
+        closed_any
+    }
+
+    /// Programmatically set the 2D scroll offset of a `ScrollView` / `TableView` / `TreeView` (`N6`).
+    pub fn scroll_to(&mut self, author_id: &str, x: f32, y: f32) -> bool {
+        let Some(id) = self.instance_id_by_author(author_id) else {
+            return false;
+        };
+        if let Some(st) = self.instances.state_mut(&id) {
+            let max_x = st
+                .get("__max_scroll_x")
+                .and_then(TypedValue::as_f64)
+                .unwrap_or(f64::INFINITY);
+            let max_y = st
+                .get("__max_scroll_y")
+                .and_then(TypedValue::as_f64)
+                .unwrap_or(f64::INFINITY);
+            let cx = (x.max(0.0) as f64).min(max_x.max(0.0));
+            let cy = (y.max(0.0) as f64).min(max_y.max(0.0));
+            st.insert("scroll_x".into(), TypedValue::Float(cx));
+            st.insert("scroll_y".into(), TypedValue::Float(cy));
+            let at_bottom = max_y.is_finite() && (max_y - cy) <= 2.0;
+            st.insert("__pinned_bottom".into(), TypedValue::Bool(at_bottom));
+            st.insert("user_scrolled_up".into(), TypedValue::Bool(!at_bottom));
+            self.dirty_paint = true;
+            return true;
+        }
+        false
+    }
+
+    /// Read the current 2D scroll offset `(scroll_x, scroll_y)` of a node (`N6`).
+    pub fn scroll_offset(&self, author_id: &str) -> Option<(f32, f32)> {
+        let id = self.instance_id_by_author(author_id)?;
+        let st = self.instances.state(&id)?;
+        let sx = st
+            .get("scroll_x")
+            .and_then(TypedValue::as_f64)
+            .unwrap_or(0.0) as f32;
+        let sy = st
+            .get("scroll_y")
+            .and_then(TypedValue::as_f64)
+            .unwrap_or(0.0) as f32;
+        Some((sx, sy))
     }
 
     /// Register or override a declarative `SkinDef` by name (`SKIN-01`, `M8.1`).
@@ -498,6 +738,10 @@ impl UnifiedUiEngine {
         for (name, skin) in &next.skins {
             self.skins.insert(name.clone(), skin.clone());
         }
+        self.repeat_sources.clear();
+        collect_repeat_sources(&next.root, &mut self.repeat_sources);
+        self.last_repeat_revs.clear();
+        self.has_repeat_nodes = tree_has_repeat(&next.root);
         self.template = next;
         self.dirty_layout = true;
         self.dirty_paint = true;
@@ -505,11 +749,25 @@ impl UnifiedUiEngine {
     }
 
     fn sync_template_reconcile(&mut self) -> Result<Vec<LifecycleEvent>, UiError> {
+        let bindings_ref = if self.reactive.has_computed() {
+            &self.last_bindings
+        } else {
+            self.reactive.inputs()
+        };
+        self.active_root = if self.has_repeat_nodes {
+            expand_repeats(&self.template.root, bindings_ref)
+        } else {
+            self.template.root.clone()
+        };
+        for src in &self.repeat_sources {
+            self.last_repeat_revs
+                .insert(src.clone(), self.reactive.path_revision(src));
+        }
         let mut id_map = IndexMap::new();
         let mut focus_order = Vec::new();
         let spec = build_instance_spec(
             &self.template.document_id,
-            &self.template.root,
+            &self.active_root,
             &mut Vec::new(),
             &mut id_map,
             &mut focus_order,
@@ -588,8 +846,20 @@ impl UnifiedUiEngine {
         }
 
         if bindings_changed {
-            self.last_bindings = self.reactive.evaluate_all()?;
+            if self.reactive.has_computed() {
+                self.last_bindings = self.reactive.evaluate_all()?;
+            }
             self.last_reactive_rev = reactive_rev;
+            if self.has_repeat_nodes {
+                let repeat_dirty = self.repeat_sources.is_empty()
+                    || self.repeat_sources.iter().any(|src| {
+                        self.last_repeat_revs.get(src).copied()
+                            != Some(self.reactive.path_revision(src))
+                    });
+                if repeat_dirty {
+                    let _ = self.sync_template_reconcile()?;
+                }
+            }
         }
 
         // Paint-only fast-path (e.g. scrolling a 100k-row TableView or blinking a caret):
@@ -603,18 +873,37 @@ impl UnifiedUiEngine {
 
         let layout_props_changed = if need_resolve {
             let prev_resolved = std::mem::take(&mut self.resolved_props);
-            let binding_vals = std::mem::take(&mut self.last_bindings);
+            self.borrowed_list_props.clear();
             let mut budget = ExecutionBudget::default();
-            let root_clone = self.template.root.clone();
-            let res = self.resolve_node_recursive(
-                &root_clone,
-                &mut Vec::new(),
-                &binding_vals,
-                &prev_resolved,
-                &mut budget,
-            );
-            self.last_bindings = binding_vals;
-            res?;
+            let root_clone = self.active_root.clone();
+            let use_computed = self.reactive.has_computed();
+            if use_computed {
+                let binding_vals = std::mem::take(&mut self.last_bindings);
+                let res = self.resolve_node_recursive(
+                    &root_clone,
+                    &mut Vec::new(),
+                    &binding_vals,
+                    &prev_resolved,
+                    false,
+                    &mut budget,
+                );
+                self.last_bindings = binding_vals;
+                res?;
+            } else {
+                // Zero-clone fast path (`C1`, `G-10`): borrow `reactive.inputs()` directly without
+                // cloning 4,000+ row lists on incremental append!
+                let inputs_swap = std::mem::take(self.reactive.inputs_mut());
+                let res = self.resolve_node_recursive(
+                    &root_clone,
+                    &mut Vec::new(),
+                    &inputs_swap,
+                    &prev_resolved,
+                    true,
+                    &mut budget,
+                );
+                *self.reactive.inputs_mut() = inputs_swap;
+                res?;
+            }
             self.dirty_layout
                 || vp_changed
                 || prev_resolved.len() != self.resolved_props.len()
@@ -624,10 +913,13 @@ impl UnifiedUiEngine {
         };
 
         if layout_props_changed {
-            let layout_root = self.build_layout_node(&self.template.root, &mut Vec::new());
+            let layout_root = self.build_layout_node(&self.active_root, &mut Vec::new());
             self.layout = compute_layout(&layout_root, viewport, &self.layout_registry, measurer)?;
             self.counters.layout_passes += 1;
         }
+        // Apply container widget child layout overrides (`Dock`, `FloatingWindow`, `Popup`) and refresh metadata (`C6`, `N5`, `N6`, `N9`).
+        self.apply_container_layout_overrides(viewport, measurer)?;
+        self.sync_post_layout_widget_metadata(viewport);
 
         // Build paint-ordered hierarchical HitNode tree & DisplayList from the SAME resolved properties & layout!
         let mut dl = DisplayList::new(viewport.w, viewport.h, color_profile);
@@ -641,12 +933,14 @@ impl UnifiedUiEngine {
         let mut overlay_hits = Vec::new();
         let mut overlay_query_hits = Vec::new();
         let mut uses_time_materials = false;
+        let mut borrowed_pool = std::mem::take(self.reactive.inputs_mut());
         self.emit_node_paint_and_hit(
-            &self.template.root,
+            &self.active_root,
             &mut Vec::new(),
             color_profile,
             measurer,
             true,
+            &mut borrowed_pool,
             &mut bg_cmds,
             &mut bg_hits,
             &mut bg_query_hits,
@@ -658,6 +952,11 @@ impl UnifiedUiEngine {
             &mut overlay_query_hits,
             &mut uses_time_materials,
         );
+        *self.reactive.inputs_mut() = borrowed_pool;
+        // Append framework Drag & Drop ghost pill and drop-target highlight overlay (`C5`, `G-45`)
+        if let Some(ref drag) = self.active_drag {
+            emit_active_drag_overlay(drag, &mut overlay_cmds);
+        }
         dl.commands.extend(bg_cmds);
         dl.commands.extend(normal_cmds);
         dl.commands.extend(overlay_cmds);
@@ -740,6 +1039,179 @@ impl UnifiedUiEngine {
         } else {
             None
         };
+
+        // 0. Click-outside dismissal of open overlays (ContextMenu / Popup / ComboBox / MenuBar) (`C7`, `N9`)
+        if kind == "pointerdown"
+            && (button == PointerButton::Left || button == PointerButton::Right)
+        {
+            let hit_is_overlay_owner = hit_at_point.as_ref().is_some_and(|h| {
+                self.id_to_node_index
+                    .get(h)
+                    .and_then(|p| node_at_path(&self.active_root, p))
+                    .is_some_and(|n| {
+                        matches!(
+                            n.kind.as_str(),
+                            "ContextMenu" | "Menu" | "Popup" | "ComboBox" | "MenuBar"
+                        )
+                    })
+                    || self.ancestor_chain(h).iter().any(|anc| {
+                        self.id_to_node_index
+                            .get(anc)
+                            .and_then(|p| node_at_path(&self.active_root, p))
+                            .is_some_and(|n| matches!(n.kind.as_str(), "Popup" | "ContextMenu"))
+                    })
+            });
+            if !hit_is_overlay_owner {
+                self.close_overlays();
+            }
+        }
+
+        // 0b. Framework Drag & Drop tracking across pointermove / pointerup / pointercancel (`C5`, `G-45`)
+        if kind == "pointermove" {
+            if let Some(cand) = self.drag_candidate.clone() {
+                if cand.surface_id == surface_id
+                    && cand.pointer_id == pointer_id
+                    && (x - cand.start_pos[0]).hypot(y - cand.start_pos[1]) >= 5.0
+                {
+                    self.drag_candidate = None;
+                    let (ht, hr, is_hole, acc) = self.resolve_drop_target_at(
+                        x,
+                        y,
+                        &cand.payload.kind,
+                        &cand.source_author_id,
+                    );
+                    outcome.drag_drop_events.push(DragDropEvent::DragStart {
+                        source_id: cand.source_author_id.clone(),
+                        payload: cand.payload.clone(),
+                        x,
+                        y,
+                    });
+                    self.active_drag = Some(ActiveDrag {
+                        surface_id,
+                        pointer_id,
+                        source_author_id: cand.source_author_id,
+                        payload: cand.payload,
+                        start_pos: cand.start_pos,
+                        current_pos: [x, y],
+                        hovered_target: ht,
+                        hovered_target_rect: hr,
+                        hovered_is_viewport_hole: is_hole,
+                        accepted: acc,
+                    });
+                    self.dirty_paint = true;
+                }
+            }
+            if let Some(mut drag) = self.active_drag.take() {
+                if drag.surface_id == surface_id && drag.pointer_id == pointer_id {
+                    drag.current_pos = [x, y];
+                    let (ht, hr, is_hole, acc) = self.resolve_drop_target_at(
+                        x,
+                        y,
+                        &drag.payload.kind,
+                        &drag.source_author_id,
+                    );
+                    drag.hovered_target = ht.clone();
+                    drag.hovered_target_rect = hr;
+                    drag.hovered_is_viewport_hole = is_hole;
+                    drag.accepted = acc;
+                    outcome.drag_drop_events.push(DragDropEvent::DragOver {
+                        source_id: drag.source_author_id.clone(),
+                        target_id: ht,
+                        payload: drag.payload.clone(),
+                        accepted: acc,
+                        on_viewport_hole: is_hole,
+                        x,
+                        y,
+                    });
+                    self.active_drag = Some(drag);
+                    self.dirty_paint = true;
+                    outcome.consumed = true;
+                } else {
+                    self.active_drag = Some(drag);
+                }
+            }
+        } else if kind == "pointerup" {
+            if self
+                .drag_candidate
+                .as_ref()
+                .is_some_and(|c| c.surface_id == surface_id && c.pointer_id == pointer_id)
+            {
+                self.drag_candidate = None;
+            }
+            if let Some(drag) = self.active_drag.take() {
+                if drag.surface_id == surface_id && drag.pointer_id == pointer_id {
+                    let is_self_drop = hit_at_point
+                        .as_ref()
+                        .is_some_and(|h| h.author_id == drag.source_author_id);
+                    let (ht, _hr, is_hole, acc) = self.resolve_drop_target_at(
+                        x,
+                        y,
+                        &drag.payload.kind,
+                        &drag.source_author_id,
+                    );
+                    if acc {
+                        if let Some(tid) = ht {
+                            outcome.drag_drop_events.push(DragDropEvent::Drop {
+                                source_id: drag.source_author_id.clone(),
+                                target_id: tid.clone(),
+                                payload: drag.payload.clone(),
+                                on_viewport_hole: is_hole,
+                                x,
+                                y,
+                            });
+                            outcome.emitted_actions.push(ActionRef {
+                                name: "drop".into(),
+                                args: vec![
+                                    tid.clone(),
+                                    drag.payload.kind.clone(),
+                                    drag.payload.data.clone(),
+                                ],
+                            });
+                            // Also notify the drop target widget if it has an authored action
+                            if let Some(target_inst) = self.instance_id_by_author(&tid) {
+                                if let Some(path) = self.id_to_node_index.get(&target_inst).cloned()
+                                {
+                                    if let Some(ir_node) =
+                                        node_at_path(&self.active_root, &path).cloned()
+                                    {
+                                        if let Some(act) = &ir_node.action {
+                                            outcome
+                                                .emitted_actions
+                                                .push(self.interpolate_action(act));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if !is_self_drop {
+                        outcome.drag_drop_events.push(DragDropEvent::DragCancel {
+                            source_id: drag.source_author_id,
+                            payload: drag.payload,
+                        });
+                    }
+                    self.dirty_paint = true;
+                    if !is_self_drop {
+                        outcome.consumed = true;
+                        self.pressed.clear();
+                        self.instances
+                            .release_capture_on_surface(surface_id, pointer_id);
+                        outcome.write_proposals = self.reactive.commit_writes();
+                        return Ok(outcome);
+                    }
+                } else {
+                    self.active_drag = Some(drag);
+                }
+            }
+        } else if kind == "pointercancel" {
+            self.drag_candidate = None;
+            if let Some(drag) = self.active_drag.take() {
+                outcome.drag_drop_events.push(DragDropEvent::DragCancel {
+                    source_id: drag.source_author_id,
+                    payload: drag.payload,
+                });
+                self.dirty_paint = true;
+            }
+        }
 
         let Some(target) = target_opt else {
             if kind == "pointermove" {
@@ -891,12 +1363,59 @@ impl UnifiedUiEngine {
         let mut staged_actions = Vec::new();
         let mut staged_writes: Vec<(String, TypedValue)> = Vec::new();
         let mut widget_handled = false;
+        let viewport = self
+            .last_viewport
+            .unwrap_or(Rect::new(0.0, 0.0, 1280.0, 720.0));
+
+        // Register framework drag candidate on left pointerdown if node has `draggable=true` (`C5`)
+        if kind == "pointerdown" && button == PointerButton::Left {
+            for cand_id in &visited_targets {
+                let is_draggable = matches!(
+                    self.resolved_props
+                        .get(cand_id)
+                        .and_then(|p| p.get("draggable")),
+                    Some(TypedValue::Bool(true))
+                );
+                if is_draggable {
+                    let props = self.resolved_props.get(cand_id);
+                    let drag_kind = props
+                        .and_then(|p| p.get("drag_kind"))
+                        .and_then(TypedValue::as_str)
+                        .unwrap_or("generic")
+                        .to_string();
+                    let drag_data = props
+                        .and_then(|p| p.get("drag_payload"))
+                        .and_then(TypedValue::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&cand_id.author_id)
+                        .to_string();
+                    let label = props
+                        .and_then(|p| p.get("text"))
+                        .and_then(TypedValue::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&drag_data)
+                        .to_string();
+                    self.drag_candidate = Some(DragCandidate {
+                        surface_id,
+                        pointer_id,
+                        source_author_id: cand_id.author_id.clone(),
+                        payload: DragPayload {
+                            kind: drag_kind,
+                            data: drag_data,
+                            label,
+                        },
+                        start_pos: [x, y],
+                    });
+                    break;
+                }
+            }
+        }
 
         for inst_id in visited_targets {
             let Some(path) = self.id_to_node_index.get(&inst_id).cloned() else {
                 continue;
             };
-            let Some(ir_node) = node_at_path(&self.template.root, &path).cloned() else {
+            let Some(ir_node) = node_at_path(&self.active_root, &path).cloned() else {
                 continue;
             };
             let disabled = is_node_disabled(&ir_node, self.resolved_props.get(&inst_id));
@@ -915,17 +1434,19 @@ impl UnifiedUiEngine {
                         .get(&inst_id.author_id)
                         .copied()
                         .unwrap_or_default();
-                    let props = self
+                    let mut props = self
                         .resolved_props
                         .get_mut(&inst_id)
                         .map(std::mem::take)
                         .unwrap_or_default();
+                    let swapped_lists = self.swap_in_borrowed_lists(&inst_id, &mut props);
                     let hovered = self.hovered.contains(&inst_id);
                     let pressed = self.pressed.contains(&inst_id);
                     let focused = self.instances.focus.as_ref() == Some(&inst_id);
                     let clip_copy = self.clipboard_text.clone();
                     let measurer = Arc::clone(&self.text_measurer);
                     let mut state_buf = self.instances.state(&inst_id).cloned().unwrap_or_default();
+                    let active_drag_clone = self.active_drag.clone();
                     let mut wctx = WidgetEventCtx {
                         author_id: &inst_id.author_id,
                         kind: &ir_node.kind,
@@ -937,19 +1458,26 @@ impl UnifiedUiEngine {
                         focused,
                         disabled,
                         press_matched,
+                        modifiers: self.current_modifiers,
+                        viewport,
                         bind_path: ir_node.bind.as_deref(),
                         action: ir_node.action.as_ref(),
                         clipboard_text: &clip_copy,
                         text_measurer: measurer.as_ref(),
+                        active_drag: active_drag_clone.as_ref(),
                         emitted_actions: Vec::new(),
                         write_proposals: Vec::new(),
                         request_capture: None,
                         clipboard_write: None,
                         request_file_dialog: None,
+                        start_drag: None,
+                        open_context_menu: None,
                         dirty_layout: false,
                         dirty_paint: false,
                     };
                     let handled = provider.on_pointer_event(&mut wctx, kind, button, x, y);
+                    let req_drag = wctx.start_drag.take();
+                    let req_ctx_menu = wctx.open_context_menu.take();
                     self.apply_widget_event_side_effects(
                         surface_id,
                         pointer_id,
@@ -959,14 +1487,43 @@ impl UnifiedUiEngine {
                         &mut staged_writes,
                         &mut outcome,
                     );
+                    self.swap_out_borrowed_lists(swapped_lists, &mut props);
                     if let Some(slot) = self.resolved_props.get_mut(&inst_id) {
                         *slot = props;
                     }
                     if let Some(live) = self.instances.nodes.get_mut(&inst_id) {
                         live.state = state_buf;
                     }
+                    if let Some(payload) = req_drag {
+                        self.drag_candidate = Some(DragCandidate {
+                            surface_id,
+                            pointer_id,
+                            source_author_id: inst_id.author_id.clone(),
+                            payload,
+                            start_pos: [x, y],
+                        });
+                    }
+                    if let Some((menu_id, mx, my)) = req_ctx_menu {
+                        self.open_context_menu(&menu_id, mx, my);
+                    }
                     if handled {
                         widget_handled = true;
+                        outcome.consumed = true;
+                    }
+                }
+            }
+
+            // 3a-bis. Right-click `context_menu="..."` auto-open at pointer cursor (`C7`, `G-47`)
+            if !disabled && kind == "pointerup" && button == PointerButton::Right && press_matched {
+                if let Some(menu_id) = self
+                    .resolved_props
+                    .get(&inst_id)
+                    .and_then(|p| p.get("context_menu"))
+                    .and_then(TypedValue::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                {
+                    if self.open_context_menu(&menu_id, x, y) {
                         outcome.consumed = true;
                     }
                 }
@@ -980,7 +1537,7 @@ impl UnifiedUiEngine {
                 && press_matched
             {
                 if let Some(act) = &ir_node.action {
-                    staged_actions.push(act.clone());
+                    staged_actions.push(self.interpolate_action(act));
                 }
             }
 
@@ -1080,7 +1637,7 @@ impl UnifiedUiEngine {
                 self.last_pointer_down = None;
                 // Deliver synthetic `doubleclick` to the same target widget if it handles it (`N3`, `M10a`)
                 if let Some(path) = self.id_to_node_index.get(&target).cloned() {
-                    if let Some(ir_node) = node_at_path(&self.template.root, &path).cloned() {
+                    if let Some(ir_node) = node_at_path(&self.active_root, &path).cloned() {
                         if !is_node_disabled(&ir_node, self.resolved_props.get(&target)) {
                             if let Some(provider) = self.widget_registry.get(&ir_node.kind).cloned()
                             {
@@ -1090,11 +1647,13 @@ impl UnifiedUiEngine {
                                     .get(&target.author_id)
                                     .copied()
                                     .unwrap_or_default();
-                                let props = self
+                                let mut props = self
                                     .resolved_props
                                     .get_mut(&target)
                                     .map(std::mem::take)
                                     .unwrap_or_default();
+                                let swapped_lists =
+                                    self.swap_in_borrowed_lists(&target, &mut props);
                                 let clip_copy = self.clipboard_text.clone();
                                 let measurer = Arc::clone(&self.text_measurer);
                                 let mut state_buf =
@@ -1110,15 +1669,20 @@ impl UnifiedUiEngine {
                                     focused: self.instances.focus.as_ref() == Some(&target),
                                     disabled: false,
                                     press_matched: true,
+                                    modifiers: self.current_modifiers,
+                                    viewport,
                                     bind_path: ir_node.bind.as_deref(),
                                     action: ir_node.action.as_ref(),
                                     clipboard_text: &clip_copy,
                                     text_measurer: measurer.as_ref(),
+                                    active_drag: None,
                                     emitted_actions: Vec::new(),
                                     write_proposals: Vec::new(),
                                     request_capture: None,
                                     clipboard_write: None,
                                     request_file_dialog: None,
+                                    start_drag: None,
+                                    open_context_menu: None,
                                     dirty_layout: false,
                                     dirty_paint: false,
                                 };
@@ -1138,6 +1702,7 @@ impl UnifiedUiEngine {
                                     &mut staged_writes,
                                     &mut outcome,
                                 );
+                                self.swap_out_borrowed_lists(swapped_lists, &mut props);
                                 if let Some(slot) = self.resolved_props.get_mut(&target) {
                                     *slot = props;
                                 }
@@ -1206,22 +1771,31 @@ impl UnifiedUiEngine {
         let mut staged_actions = Vec::new();
         let mut staged_writes = Vec::new();
 
+        let viewport = self
+            .last_viewport
+            .unwrap_or(Rect::new(0.0, 0.0, 1280.0, 720.0));
+        let (eff_dx, eff_dy) = if self.current_modifiers.shift && dx.abs() < 1e-4 {
+            (dy, 0.0)
+        } else {
+            (dx, dy)
+        };
         for inst_id in chain {
             let Some(path) = self.id_to_node_index.get(&inst_id).cloned() else {
                 continue;
             };
-            let Some(ir_node) = node_at_path(&self.template.root, &path).cloned() else {
+            let Some(ir_node) = node_at_path(&self.active_root, &path).cloned() else {
                 continue;
             };
             if is_node_disabled(&ir_node, self.resolved_props.get(&inst_id)) {
                 continue;
             }
             if let Some(provider) = self.widget_registry.get(&ir_node.kind).cloned() {
-                let props = self
+                let mut props = self
                     .resolved_props
                     .get_mut(&inst_id)
                     .map(std::mem::take)
                     .unwrap_or_default();
+                let swapped_lists = self.swap_in_borrowed_lists(&inst_id, &mut props);
                 let rect = self
                     .layout
                     .rects
@@ -1242,19 +1816,24 @@ impl UnifiedUiEngine {
                     focused: self.instances.focus.as_ref() == Some(&inst_id),
                     disabled: false,
                     press_matched: false,
+                    modifiers: self.current_modifiers,
+                    viewport,
                     bind_path: ir_node.bind.as_deref(),
                     action: ir_node.action.as_ref(),
                     clipboard_text: &clip_copy,
                     text_measurer: measurer.as_ref(),
+                    active_drag: None,
                     emitted_actions: Vec::new(),
                     write_proposals: Vec::new(),
                     request_capture: None,
                     clipboard_write: None,
                     request_file_dialog: None,
+                    start_drag: None,
+                    open_context_menu: None,
                     dirty_layout: false,
                     dirty_paint: false,
                 };
-                let handled = provider.on_wheel(&mut wctx, dx, dy);
+                let handled = provider.on_wheel(&mut wctx, eff_dx, eff_dy);
                 self.apply_widget_event_side_effects(
                     surface_id,
                     0,
@@ -1264,6 +1843,7 @@ impl UnifiedUiEngine {
                     &mut staged_writes,
                     &mut outcome,
                 );
+                self.swap_out_borrowed_lists(swapped_lists, &mut props);
                 if let Some(slot) = self.resolved_props.get_mut(&inst_id) {
                     *slot = props;
                 }
@@ -1322,12 +1902,35 @@ impl UnifiedUiEngine {
     /// Keyboard event routing to focused widget + `Tab` / `Shift+Tab` focus traversal + fallback actions (`M8.1`).
     pub fn key_event(&mut self, key: &UiKeyEvent) -> Result<FrameInputOutcome, UiError> {
         let mut outcome = FrameInputOutcome::default();
+        self.current_modifiers = key.modifiers;
         if !key.pressed {
             return Ok(outcome);
         }
 
+        // Escape cancels active drag or dismisses open overlays first (`C5`, `C7`, `N9`)
+        if key.key == "Escape" {
+            self.drag_candidate = None;
+            if let Some(drag) = self.active_drag.take() {
+                outcome.drag_drop_events.push(DragDropEvent::DragCancel {
+                    source_id: drag.source_author_id,
+                    payload: drag.payload,
+                });
+                self.dirty_paint = true;
+                outcome.consumed = true;
+                return Ok(outcome);
+            }
+            if self.close_overlays() {
+                outcome.consumed = true;
+                outcome.write_proposals = self.reactive.commit_writes();
+                return Ok(outcome);
+            }
+        }
+
         let mut staged_actions = Vec::new();
         let mut staged_writes = Vec::new();
+        let viewport = self
+            .last_viewport
+            .unwrap_or(Rect::new(0.0, 0.0, 1280.0, 720.0));
 
         if let Some(focused_id) = self.instances.focus.clone() {
             outcome.effective_target = Some(focused_id.clone());
@@ -1344,18 +1947,19 @@ impl UnifiedUiEngine {
                 let Some(path) = self.id_to_node_index.get(&inst_id).cloned() else {
                     continue;
                 };
-                let Some(ir_node) = node_at_path(&self.template.root, &path).cloned() else {
+                let Some(ir_node) = node_at_path(&self.active_root, &path).cloned() else {
                     continue;
                 };
                 if is_node_disabled(&ir_node, self.resolved_props.get(&inst_id)) {
                     continue;
                 }
                 if let Some(provider) = self.widget_registry.get(&ir_node.kind).cloned() {
-                    let props = self
+                    let mut props = self
                         .resolved_props
                         .get_mut(&inst_id)
                         .map(std::mem::take)
                         .unwrap_or_default();
+                    let swapped_lists = self.swap_in_borrowed_lists(&inst_id, &mut props);
                     let rect = self
                         .layout
                         .rects
@@ -1376,15 +1980,20 @@ impl UnifiedUiEngine {
                         focused: self.instances.focus.as_ref() == Some(&inst_id),
                         disabled: false,
                         press_matched: false,
+                        modifiers: key.modifiers,
+                        viewport,
                         bind_path: ir_node.bind.as_deref(),
                         action: ir_node.action.as_ref(),
                         clipboard_text: &clip_copy,
                         text_measurer: measurer.as_ref(),
+                        active_drag: None,
                         emitted_actions: Vec::new(),
                         write_proposals: Vec::new(),
                         request_capture: None,
                         clipboard_write: None,
                         request_file_dialog: None,
+                        start_drag: None,
+                        open_context_menu: None,
                         dirty_layout: false,
                         dirty_paint: false,
                     };
@@ -1398,6 +2007,7 @@ impl UnifiedUiEngine {
                         &mut staged_writes,
                         &mut outcome,
                     );
+                    self.swap_out_borrowed_lists(swapped_lists, &mut props);
                     if let Some(slot) = self.resolved_props.get_mut(&inst_id) {
                         *slot = props;
                     }
@@ -1412,7 +2022,7 @@ impl UnifiedUiEngine {
                 // Fallback keyboard activation on focused actionable node
                 if inst_id == focused_id && (key.key == "Enter" || key.key == "Space") {
                     if let Some(act) = &ir_node.action {
-                        staged_actions.push(act.clone());
+                        staged_actions.push(self.interpolate_action(act));
                         outcome.consumed = true;
                         break;
                     }
@@ -1453,7 +2063,7 @@ impl UnifiedUiEngine {
         let Some(path) = self.id_to_node_index.get(&focused_id).cloned() else {
             return Ok(outcome);
         };
-        let Some(ir_node) = node_at_path(&self.template.root, &path).cloned() else {
+        let Some(ir_node) = node_at_path(&self.active_root, &path).cloned() else {
             return Ok(outcome);
         };
         if is_node_disabled(&ir_node, self.resolved_props.get(&focused_id)) {
@@ -1462,6 +2072,9 @@ impl UnifiedUiEngine {
 
         let mut staged_actions = Vec::new();
         let mut staged_writes = Vec::new();
+        let viewport = self
+            .last_viewport
+            .unwrap_or(Rect::new(0.0, 0.0, 1280.0, 720.0));
 
         if let Some(provider) = self.widget_registry.get(&ir_node.kind).cloned() {
             let props = self
@@ -1493,15 +2106,20 @@ impl UnifiedUiEngine {
                 focused: true,
                 disabled: false,
                 press_matched: false,
+                modifiers: self.current_modifiers,
+                viewport,
                 bind_path: ir_node.bind.as_deref(),
                 action: ir_node.action.as_ref(),
                 clipboard_text: &clip_copy,
                 text_measurer: measurer.as_ref(),
+                active_drag: None,
                 emitted_actions: Vec::new(),
                 write_proposals: Vec::new(),
                 request_capture: None,
                 clipboard_write: None,
                 request_file_dialog: None,
+                start_drag: None,
+                open_context_menu: None,
                 dirty_layout: false,
                 dirty_paint: false,
             };
@@ -1548,7 +2166,7 @@ impl UnifiedUiEngine {
         let focused = self.instances.focus.as_ref()?;
         let rect = *self.layout.rects.get(&focused.author_id)?;
         if let Some(path) = self.id_to_node_index.get(focused) {
-            if let Some(ir_node) = node_at_path(&self.template.root, path) {
+            if let Some(ir_node) = node_at_path(&self.active_root, path) {
                 if let Some(provider) = self.widget_registry.get(&ir_node.kind) {
                     let empty = IndexMap::new();
                     let props = self.resolved_props.get(focused).unwrap_or(&empty);
@@ -1590,7 +2208,7 @@ impl UnifiedUiEngine {
             });
         };
         let path = self.id_to_node_index.get(&inst_id)?;
-        let ir_node = node_at_path(&self.template.root, path)?;
+        let ir_node = node_at_path(&self.active_root, path)?;
         let props = self.resolved_props.get(&inst_id);
         let is_hole = matches!(
             props.and_then(|p| p.get("viewport_hole")),
@@ -1628,10 +2246,15 @@ impl UnifiedUiEngine {
         let Some(path) = self.id_to_node_index.get(fid) else {
             return false;
         };
-        let Some(node) = node_at_path(&self.template.root, path) else {
+        let Some(node) = node_at_path(&self.active_root, path) else {
             return false;
         };
-        matches!(node.kind.as_str(), "Input" | "TextArea" | "NumberInput")
+        if matches!(node.kind.as_str(), "Input" | "TextArea" | "NumberInput") {
+            return true;
+        }
+        self.instances
+            .state(fid)
+            .is_some_and(|st| st.contains_key("renaming_id") || st.contains_key("editing_row"))
     }
 
     /// Programmatically set or clear focus by author ID (`N8`, `M10a`).
@@ -1677,7 +2300,7 @@ impl UnifiedUiEngine {
             return canonical_cursor_name(c);
         }
         if let Some(path) = self.id_to_node_index.get(&target) {
-            if let Some(ir_node) = node_at_path(&self.template.root, path) {
+            if let Some(ir_node) = node_at_path(&self.active_root, path) {
                 if let Some(provider) = self.widget_registry.get(&ir_node.kind) {
                     let state = self.instances.state(&target).unwrap_or(&empty);
                     if let Some(icon) = provider.cursor_icon(props, state) {
@@ -1698,7 +2321,7 @@ impl UnifiedUiEngine {
         let mut next_id = 1u64;
         let mut focus_id = 1u64;
         let root_id = self.collect_accessible_recursive(
-            &self.template.root,
+            &self.active_root,
             &mut Vec::new(),
             &mut next_id,
             &mut focus_id,
@@ -1923,6 +2546,7 @@ impl UnifiedUiEngine {
         path: &mut Vec<usize>,
         bindings: &IndexMap<String, TypedValue>,
         prev_resolved: &IndexMap<InstanceId, IndexMap<String, TypedValue>>,
+        allow_borrow_lists: bool,
         budget: &mut ExecutionBudget,
     ) -> Result<(), UiError> {
         let inst_id = instance_id_for(&self.template.document_id, node, path);
@@ -1974,10 +2598,29 @@ impl UnifiedUiEngine {
                 .node_kind(&node.kind)
                 .and_then(|k| k.positional_prop.as_deref())
                 .unwrap_or("text");
-            if let Some(tv) =
-                eval_prop_value(pos, &self.template.theme, bindings, &node_state, budget)?
-            {
-                resolved.insert(pos_key.to_string(), tv);
+            let borrowed_pos = if allow_borrow_lists {
+                if let PropValue::Binding(bp) | PropValue::WritableBinding(bp) = pos {
+                    if matches!(bindings.get(bp), Some(TypedValue::List(_))) {
+                        self.borrowed_list_props
+                            .entry(inst_id.clone())
+                            .or_default()
+                            .push((pos_key.to_string(), bp.clone()));
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !borrowed_pos {
+                if let Some(tv) =
+                    eval_prop_value(pos, &self.template.theme, bindings, &node_state, budget)?
+                {
+                    resolved.insert(pos_key.to_string(), tv);
+                }
             }
         }
 
@@ -2000,6 +2643,27 @@ impl UnifiedUiEngine {
         let prev_node_props = prev_resolved.get(&inst_id);
 
         for k in keys {
+            // Zero-clone fast path for large `TypedValue::List` bindings (e.g. 4k+ TableView/TreeView rows, `C1`/`G-10`)
+            if allow_borrow_lists
+                && !node.states.iter().any(|sr| sr.props.contains_key(&k))
+                && !self
+                    .instance_overrides
+                    .get(&inst_id.author_id)
+                    .is_some_and(|m| m.contains_key(&k))
+                && !node.transitions.iter().any(|t| t.property == k)
+            {
+                if let Some(PropValue::Binding(bp) | PropValue::WritableBinding(bp)) =
+                    node.props.get(&k)
+                {
+                    if matches!(bindings.get(bp), Some(TypedValue::List(_))) {
+                        self.borrowed_list_props
+                            .entry(inst_id.clone())
+                            .or_default()
+                            .push((k, bp.clone()));
+                        continue;
+                    }
+                }
+            }
             let mut input = CascadeInput {
                 disabled,
                 ..CascadeInput::default()
@@ -2107,7 +2771,14 @@ impl UnifiedUiEngine {
 
         for (i, ch) in node.children.iter().enumerate() {
             path.push(i);
-            self.resolve_node_recursive(ch, path, bindings, prev_resolved, budget)?;
+            self.resolve_node_recursive(
+                ch,
+                path,
+                bindings,
+                prev_resolved,
+                allow_borrow_lists,
+                budget,
+            )?;
             path.pop();
         }
         Ok(())
@@ -2135,6 +2806,23 @@ impl UnifiedUiEngine {
         let mut text = None;
         if let Some(p) = props {
             apply_resolved_props_to_layout_style(p, &mut style, &mut text);
+        }
+        // Also honor FloatingWindow runtime geometry overrides from instance state (`N5`)
+        if let Some(st) = state {
+            if let Some(wx) = st.get("__win_x").and_then(TypedValue::as_f64) {
+                style.anchor = Some(Anchor::TopLeft);
+                style.offset_x = wx as f32;
+            }
+            if let Some(wy) = st.get("__win_y").and_then(TypedValue::as_f64) {
+                style.anchor = Some(Anchor::TopLeft);
+                style.offset_y = wy as f32;
+            }
+            if let Some(ww) = st.get("__win_w").and_then(TypedValue::as_f64) {
+                style.width = Length::Px(ww as f32);
+            }
+            if let Some(wh) = st.get("__win_h").and_then(TypedValue::as_f64) {
+                style.height = Length::Px(wh as f32);
+            }
         }
 
         let empty = IndexMap::new();
@@ -2168,6 +2856,7 @@ impl UnifiedUiEngine {
         color_profile: ColorProfile,
         measurer: &dyn TextMeasurer,
         parent_pointer_events: bool,
+        borrowed_pool: &mut IndexMap<String, TypedValue>,
         bg_cmds: &mut Vec<DisplayCmd>,
         bg_hits: &mut Vec<HitNode>,
         bg_query_hits: &mut Vec<HitNode>,
@@ -2180,7 +2869,9 @@ impl UnifiedUiEngine {
         uses_time_materials: &mut bool,
     ) {
         let inst_id = instance_id_for(&self.template.document_id, node, path);
-        if self.instances.is_node_effectively_hidden(&inst_id) {
+        if self.instances.is_node_effectively_hidden(&inst_id)
+            || self.hidden_override_nodes.contains(&inst_id.author_id)
+        {
             return;
         }
         let empty = IndexMap::new();
@@ -2430,9 +3121,24 @@ impl UnifiedUiEngine {
         // 5. Registered `WidgetPaintProvider` OR generic primitive rendering
         if !rendered_by_skin {
             if let Some(provider) = self.widget_registry.get(&node.kind) {
+                let mut temp_props_owned: Option<IndexMap<String, TypedValue>> = None;
+                let mut swapped_entries: Vec<(String, String)> = Vec::new();
+                if let Some(blist) = self.borrowed_list_props.get(&inst_id) {
+                    if !blist.is_empty() {
+                        let mut pclone = props.clone();
+                        for (prop_k, bind_p) in blist {
+                            if let Some(val) = borrowed_pool.swap_remove(bind_p) {
+                                pclone.insert(prop_k.clone(), val);
+                                swapped_entries.push((prop_k.clone(), bind_p.clone()));
+                            }
+                        }
+                        temp_props_owned = Some(pclone);
+                    }
+                }
+                let eff_props = temp_props_owned.as_ref().unwrap_or(props);
                 let hit_shape = parsed_polygon
                     .clone()
-                    .unwrap_or_else(|| provider.hit_shape_with_state(rect, props, state));
+                    .unwrap_or_else(|| provider.hit_shape_with_state(rect, eff_props, state));
                 if eff_pointer_events {
                     self_hit_shape = Some(hit_shape.clone());
                     self_query_shape = Some(hit_shape);
@@ -2441,7 +3147,7 @@ impl UnifiedUiEngine {
                     author_id: &inst_id.author_id,
                     kind: &node.kind,
                     rect,
-                    props,
+                    props: eff_props,
                     state,
                     hovered,
                     pressed,
@@ -2454,7 +3160,7 @@ impl UnifiedUiEngine {
                     text_measurer: measurer,
                 };
                 provider.emit_display_cmds_ctx(&pctx, &mut self_cmds);
-                if let Some(ov_shape) = provider.overlay_hit_shape(rect, props, state) {
+                if let Some(ov_shape) = provider.overlay_hit_shape(rect, eff_props, state) {
                     provider.emit_overlay_cmds_ctx(&pctx, overlay_cmds);
                     if eff_pointer_events {
                         overlay_hits.push(
@@ -2462,6 +3168,13 @@ impl UnifiedUiEngine {
                         );
                         overlay_query_hits
                             .push(HitNode::new(inst_id.author_id.clone()).with_shape(ov_shape));
+                    }
+                }
+                if let Some(mut owned) = temp_props_owned {
+                    for (prop_k, bind_p) in swapped_entries {
+                        if let Some(val) = owned.swap_remove(&prop_k) {
+                            borrowed_pool.insert(bind_p, val);
+                        }
                     }
                 }
             } else {
@@ -2622,6 +3335,7 @@ impl UnifiedUiEngine {
                 color_profile,
                 measurer,
                 eff_pointer_events,
+                borrowed_pool,
                 bg_cmds,
                 bg_hits,
                 bg_query_hits,
@@ -2740,6 +3454,586 @@ impl UnifiedUiEngine {
             target_query_hits.push(qhit);
         }
     }
+
+    fn resolve_drop_target_at(
+        &self,
+        x: f32,
+        y: f32,
+        payload_kind: &str,
+        source_author_id: &str,
+    ) -> (Option<String>, Option<Rect>, bool, bool) {
+        let Some(hit) = self.hit_test_query(x, y) else {
+            return (None, None, false, false);
+        };
+        let Some(inst) = self.instance_id_by_author(&hit.author_id) else {
+            return (None, None, false, false);
+        };
+        let chain = self.ancestor_chain(&inst);
+        for anc in chain {
+            if anc.author_id == source_author_id {
+                continue;
+            }
+            let props = self.resolved_props.get(&anc);
+            let is_hole = matches!(
+                props.and_then(|p| p.get("viewport_hole")),
+                Some(TypedValue::Bool(true))
+            );
+            let is_drop = matches!(
+                props.and_then(|p| p.get("drop_target")),
+                Some(TypedValue::Bool(true))
+            ) || is_hole;
+            if is_drop {
+                let accept_spec = props
+                    .and_then(|p| p.get("drop_accept"))
+                    .and_then(TypedValue::as_str)
+                    .unwrap_or("*");
+                let accepted = drop_accepts_kind(accept_spec, payload_kind);
+                let rect = self.layout.rects.get(&anc.author_id).copied();
+                return (Some(anc.author_id), rect, is_hole, accepted);
+            }
+        }
+        (None, None, false, false)
+    }
+
+    fn swap_in_borrowed_lists(
+        &mut self,
+        inst_id: &InstanceId,
+        props: &mut IndexMap<String, TypedValue>,
+    ) -> Vec<(String, String)> {
+        let mut swapped = Vec::new();
+        if let Some(entries) = self.borrowed_list_props.get(inst_id).cloned() {
+            let inputs = self.reactive.inputs_mut();
+            for (prop_k, bind_p) in entries {
+                if let Some(val) = inputs.swap_remove(&bind_p) {
+                    props.insert(prop_k.clone(), val);
+                    swapped.push((prop_k, bind_p));
+                }
+            }
+        }
+        swapped
+    }
+
+    fn swap_out_borrowed_lists(
+        &mut self,
+        swapped: Vec<(String, String)>,
+        props: &mut IndexMap<String, TypedValue>,
+    ) {
+        if swapped.is_empty() {
+            return;
+        }
+        let inputs = self.reactive.inputs_mut();
+        for (prop_k, bind_p) in swapped {
+            if let Some(val) = props.swap_remove(&prop_k) {
+                inputs.insert(bind_p, val);
+            }
+        }
+    }
+
+    fn interpolate_action(&self, act: &ActionRef) -> ActionRef {
+        if act.args.is_empty() {
+            return act.clone();
+        }
+        let bindings = if self.reactive.has_computed() {
+            &self.last_bindings
+        } else {
+            self.reactive.inputs()
+        };
+        let args = act
+            .args
+            .iter()
+            .map(|a| {
+                let t = a.trim();
+                if let Some(bp) = t.strip_prefix('@') {
+                    if let Some(tv) = bindings.get(bp) {
+                        return typed_value_to_arg_string(tv);
+                    }
+                }
+                a.clone()
+            })
+            .collect();
+        ActionRef {
+            name: act.name.clone(),
+            args,
+        }
+    }
+
+    fn apply_container_layout_overrides(
+        &mut self,
+        viewport: Rect,
+        measurer: &dyn TextMeasurer,
+    ) -> Result<(), UiError> {
+        self.hidden_override_nodes.clear();
+        let root_clone = self.active_root.clone();
+        self.apply_container_layout_overrides_rec(&root_clone, &mut Vec::new(), viewport, measurer)
+    }
+
+    fn apply_container_layout_overrides_rec(
+        &mut self,
+        node: &IrNode,
+        path: &mut Vec<usize>,
+        viewport: Rect,
+        measurer: &dyn TextMeasurer,
+    ) -> Result<(), UiError> {
+        let inst_id = instance_id_for(&self.template.document_id, node, path);
+        if self.hidden_override_nodes.contains(&inst_id.author_id) {
+            return Ok(());
+        }
+        // Inject viewport & anchor rect into state BEFORE calling `layout_children_override`
+        if let Some(props) = self.resolved_props.get(&inst_id).cloned() {
+            let anchor_rect = props
+                .get("anchor_id")
+                .and_then(TypedValue::as_str)
+                .filter(|s| !s.is_empty())
+                .and_then(|aid| self.layout.rects.get(aid).copied());
+            if let Some(st) = self.instances.state_mut(&inst_id) {
+                st.insert("__viewport_w".into(), TypedValue::Float(viewport.w as f64));
+                st.insert("__viewport_h".into(), TypedValue::Float(viewport.h as f64));
+                if let Some(ar) = anchor_rect {
+                    st.insert("__anchor_x".into(), TypedValue::Float(ar.x as f64));
+                    st.insert("__anchor_y".into(), TypedValue::Float(ar.y as f64));
+                    st.insert("__anchor_w".into(), TypedValue::Float(ar.w as f64));
+                    st.insert("__anchor_h".into(), TypedValue::Float(ar.h as f64));
+                }
+            }
+        }
+
+        // Apply FloatingWindow absolute position/size (`__win_x/y/w/h` or `x`/`y` props) regardless of parent container (`N5`)
+        if node.kind == "FloatingWindow" {
+            let cur_r = self
+                .layout
+                .rects
+                .get(&inst_id.author_id)
+                .copied()
+                .unwrap_or(Rect::new(0.0, 0.0, 320.0, 240.0));
+            let st = self.instances.state(&inst_id);
+            let props = self.resolved_props.get(&inst_id);
+            let wx = st
+                .and_then(|s| s.get("__win_x").and_then(TypedValue::as_f64))
+                .or_else(|| props.and_then(|p| p.get("x").and_then(TypedValue::as_f64)))
+                .map(|v| v as f32)
+                .unwrap_or(cur_r.x);
+            let wy = st
+                .and_then(|s| s.get("__win_y").and_then(TypedValue::as_f64))
+                .or_else(|| props.and_then(|p| p.get("y").and_then(TypedValue::as_f64)))
+                .map(|v| v as f32)
+                .unwrap_or(cur_r.y);
+            let ww = st
+                .and_then(|s| s.get("__win_w").and_then(TypedValue::as_f64))
+                .map(|v| v as f32)
+                .unwrap_or(cur_r.w);
+            let wh = st
+                .and_then(|s| s.get("__win_h").and_then(TypedValue::as_f64))
+                .map(|v| v as f32)
+                .unwrap_or(cur_r.h);
+            self.layout
+                .rects
+                .insert(inst_id.author_id.clone(), Rect::new(wx, wy, ww, wh));
+        }
+
+        if !node.children.is_empty() {
+            if let Some(provider) = self.widget_registry.get(&node.kind).cloned() {
+                if let Some(&rect) = self.layout.rects.get(&inst_id.author_id) {
+                    let empty = IndexMap::new();
+                    let props = self.resolved_props.get(&inst_id).unwrap_or(&empty);
+                    let state = self.instances.state(&inst_id).unwrap_or(&empty);
+                    let mut child_ids = Vec::with_capacity(node.children.len());
+                    for (ci, ch) in node.children.iter().enumerate() {
+                        path.push(ci);
+                        let cid = instance_id_for(&self.template.document_id, ch, path);
+                        child_ids.push(cid.author_id);
+                        path.pop();
+                    }
+                    if let Some(map) =
+                        provider.layout_children_override(rect, props, state, &child_ids)
+                    {
+                        for (ci, ch) in node.children.iter().enumerate() {
+                            path.push(ci);
+                            let cid = instance_id_for(&self.template.document_id, ch, path);
+                            if let Some(opt_sub) = map.get(&cid.author_id) {
+                                match opt_sub {
+                                    Some(sub_rect) => {
+                                        let sub_ln = self.build_layout_node(ch, path);
+                                        let sub_out = compute_layout(
+                                            &sub_ln,
+                                            *sub_rect,
+                                            &self.layout_registry,
+                                            measurer,
+                                        )?;
+                                        for (k, v) in sub_out.rects {
+                                            self.layout.rects.insert(k, v);
+                                        }
+                                        // Ensure direct child fills its assigned slot if it was auto-sized
+                                        self.layout.rects.insert(cid.author_id.clone(), *sub_rect);
+                                    }
+                                    None => {
+                                        self.hidden_override_nodes.insert(cid.author_id.clone());
+                                    }
+                                }
+                            }
+                            path.pop();
+                        }
+                    }
+                }
+            }
+        }
+
+        for (ci, ch) in node.children.iter().enumerate() {
+            path.push(ci);
+            self.apply_container_layout_overrides_rec(ch, path, viewport, measurer)?;
+            path.pop();
+        }
+        Ok(())
+    }
+
+    fn sync_post_layout_widget_metadata(&mut self, viewport: Rect) {
+        let ids: Vec<InstanceId> = self.id_to_node_index.keys().cloned().collect();
+        for inst_id in ids {
+            let Some(path) = self.id_to_node_index.get(&inst_id).cloned() else {
+                continue;
+            };
+            let Some(node) = node_at_path(&self.active_root, &path).cloned() else {
+                continue;
+            };
+            let Some(&rect) = self.layout.rects.get(&inst_id.author_id) else {
+                continue;
+            };
+            if matches!(node.kind.as_str(), "ScrollView" | "Scroll") {
+                let mut max_r = rect.x;
+                let mut max_b = rect.y;
+                for (ci, ch) in node.children.iter().enumerate() {
+                    let mut cpath = path.clone();
+                    cpath.push(ci);
+                    let cid = instance_id_for(&self.template.document_id, ch, &cpath);
+                    if let Some(&cr) = self.layout.rects.get(&cid.author_id) {
+                        max_r = max_r.max(cr.right());
+                        max_b = max_b.max(cr.bottom());
+                    }
+                }
+                let content_w = (max_r - rect.x).max(rect.w);
+                let content_h = (max_b - rect.y).max(rect.h);
+                let max_sx = (content_w - rect.w).max(0.0);
+                let max_sy = (content_h - rect.h).max(0.0);
+                let stick_bottom = matches!(
+                    self.resolved_props
+                        .get(&inst_id)
+                        .and_then(|p| p.get("stick_to_bottom")),
+                    Some(TypedValue::Bool(true))
+                );
+                if let Some(st) = self.instances.state_mut(&inst_id) {
+                    let prev_max_sy = st
+                        .get("__max_scroll_y")
+                        .and_then(TypedValue::as_f64)
+                        .unwrap_or(0.0);
+                    let cur_sx = st
+                        .get("scroll_x")
+                        .and_then(TypedValue::as_f64)
+                        .unwrap_or(0.0);
+                    let mut cur_sy = st
+                        .get("scroll_y")
+                        .and_then(TypedValue::as_f64)
+                        .unwrap_or(0.0);
+                    let was_pinned = st
+                        .get("__pinned_bottom")
+                        .and_then(TypedValue::as_bool)
+                        .unwrap_or(true);
+                    if stick_bottom && (was_pinned || (prev_max_sy - cur_sy).abs() <= 2.0) {
+                        cur_sy = max_sy as f64;
+                    }
+                    let clamped_sx = cur_sx.clamp(0.0, max_sx as f64);
+                    let clamped_sy = cur_sy.clamp(0.0, max_sy as f64);
+                    st.insert("__content_w".into(), TypedValue::Float(content_w as f64));
+                    st.insert("__content_h".into(), TypedValue::Float(content_h as f64));
+                    st.insert("__max_scroll_x".into(), TypedValue::Float(max_sx as f64));
+                    st.insert("__max_scroll_y".into(), TypedValue::Float(max_sy as f64));
+                    st.insert("scroll_x".into(), TypedValue::Float(clamped_sx));
+                    st.insert("scroll_y".into(), TypedValue::Float(clamped_sy));
+                    st.insert(
+                        "__pinned_bottom".into(),
+                        TypedValue::Bool((max_sy as f64 - clamped_sy) <= 2.0),
+                    );
+                }
+            } else if matches!(
+                node.kind.as_str(),
+                "Popup" | "ContextMenu" | "Menu" | "MenuBar"
+            ) {
+                if let Some(st) = self.instances.state_mut(&inst_id) {
+                    st.insert("__viewport_w".into(), TypedValue::Float(viewport.w as f64));
+                    st.insert("__viewport_h".into(), TypedValue::Float(viewport.h as f64));
+                }
+            }
+        }
+    }
+}
+
+fn drop_accepts_kind(accept_spec: &str, payload_kind: &str) -> bool {
+    let trimmed = accept_spec.trim();
+    if trimmed.is_empty() || trimmed == "*" {
+        return true;
+    }
+    trimmed
+        .split([',', '|'])
+        .map(str::trim)
+        .any(|tok| tok == "*" || tok.eq_ignore_ascii_case(payload_kind))
+}
+
+fn typed_value_to_arg_string(tv: &TypedValue) -> String {
+    match tv {
+        TypedValue::String(s)
+        | TypedValue::Enum(s)
+        | TypedValue::PathRef(s)
+        | TypedValue::AssetRef(s) => s.clone(),
+        TypedValue::Int(i) => i.to_string(),
+        TypedValue::Float(f) => format!("{f}"),
+        TypedValue::Bool(b) => b.to_string(),
+        TypedValue::Color(c) => c.to_hex(),
+        _ => String::new(),
+    }
+}
+
+fn tree_has_repeat(node: &IrNode) -> bool {
+    if node.repeat.is_some() {
+        return true;
+    }
+    node.children.iter().any(tree_has_repeat)
+}
+
+fn collect_repeat_sources(node: &IrNode, out: &mut IndexSet<String>) {
+    if let Some(ref rep) = node.repeat {
+        match rep {
+            RepeatSpec::ForEach { source, .. } => {
+                out.insert(source.clone());
+            }
+            RepeatSpec::Count { count_expr, .. } => {
+                if let Some(bp) = count_expr.trim().strip_prefix('@') {
+                    out.insert(bp.to_string());
+                }
+            }
+        }
+    }
+    for ch in &node.children {
+        collect_repeat_sources(ch, out);
+    }
+}
+
+fn expand_repeats(node: &IrNode, bindings: &IndexMap<String, TypedValue>) -> IrNode {
+    let mut out = node.clone();
+    out.children = Vec::new();
+    for ch in &node.children {
+        if let Some(ref rep) = ch.repeat {
+            match rep {
+                RepeatSpec::ForEach {
+                    var,
+                    source,
+                    key_expr,
+                } => {
+                    if let Some(TypedValue::List(items)) = bindings.get(source) {
+                        for (idx, item) in items.iter().enumerate() {
+                            let item_key = key_expr
+                                .as_deref()
+                                .and_then(|ke| resolve_loop_var_value(ke, var, item, idx))
+                                .map(|v| typed_value_to_arg_string(&v))
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| idx.to_string());
+                            for (body_idx, body_child) in ch.children.iter().enumerate() {
+                                let mut inst =
+                                    subst_loop_node(body_child, var, item, idx, &item_key);
+                                if inst.id.is_none() {
+                                    inst.id = Some(format!(
+                                        "{}_{}_{}",
+                                        source.replace('.', "_"),
+                                        item_key,
+                                        body_idx
+                                    ));
+                                }
+                                out.children.push(expand_repeats(&inst, bindings));
+                            }
+                        }
+                    }
+                }
+                RepeatSpec::Count { var, count_expr } => {
+                    let count = count_expr
+                        .trim()
+                        .parse::<usize>()
+                        .ok()
+                        .or_else(|| {
+                            bindings
+                                .get(count_expr.trim().trim_start_matches('@'))
+                                .and_then(TypedValue::as_f64)
+                                .map(|v| v.max(0.0) as usize)
+                        })
+                        .unwrap_or(0)
+                        .min(4096);
+                    for idx in 0..count {
+                        let item = TypedValue::Int(idx as i64);
+                        let item_key = idx.to_string();
+                        for (body_idx, body_child) in ch.children.iter().enumerate() {
+                            let mut inst = subst_loop_node(body_child, var, &item, idx, &item_key);
+                            if inst.id.is_none() {
+                                inst.id = Some(format!("repeat_{var}_{idx}_{body_idx}"));
+                            }
+                            out.children.push(expand_repeats(&inst, bindings));
+                        }
+                    }
+                }
+            }
+        } else {
+            out.children.push(expand_repeats(ch, bindings));
+        }
+    }
+    out
+}
+
+fn resolve_loop_var_value(
+    expr_path: &str,
+    var: &str,
+    item: &TypedValue,
+    idx: usize,
+) -> Option<TypedValue> {
+    let clean = expr_path.trim().trim_start_matches('@');
+    if clean == var {
+        return Some(item.clone());
+    }
+    if clean == format!("{var}_index") || clean == "index" {
+        return Some(TypedValue::Int(idx as i64));
+    }
+    if let Some(rest) = clean.strip_prefix(var).and_then(|s| s.strip_prefix('.')) {
+        let mut cur = item;
+        for seg in rest.split('.') {
+            match cur {
+                TypedValue::Record(map) => {
+                    cur = map.get(seg)?;
+                }
+                _ => return None,
+            }
+        }
+        return Some(cur.clone());
+    }
+    None
+}
+
+fn subst_loop_prop_value(pv: &PropValue, var: &str, item: &TypedValue, idx: usize) -> PropValue {
+    match pv {
+        PropValue::Binding(p) | PropValue::WritableBinding(p) => {
+            if let Some(val) = resolve_loop_var_value(p, var, item, idx) {
+                PropValue::Literal(val)
+            } else {
+                pv.clone()
+            }
+        }
+        PropValue::Literal(TypedValue::String(s)) => {
+            if let Some(val) = s
+                .strip_prefix('@')
+                .and_then(|p| resolve_loop_var_value(p, var, item, idx))
+            {
+                PropValue::Literal(val)
+            } else {
+                pv.clone()
+            }
+        }
+        _ => pv.clone(),
+    }
+}
+
+fn subst_loop_node(
+    node: &IrNode,
+    var: &str,
+    item: &TypedValue,
+    idx: usize,
+    item_key: &str,
+) -> IrNode {
+    let mut out = node.clone();
+    if let Some(ref base_id) = out.id {
+        out.id = Some(format!("{base_id}_{item_key}"));
+    }
+    if let Some(ref pos) = out.positional {
+        out.positional = Some(subst_loop_prop_value(pos, var, item, idx));
+    }
+    let mut new_props = IndexMap::with_capacity(out.props.len());
+    for (k, v) in &out.props {
+        new_props.insert(k.clone(), subst_loop_prop_value(v, var, item, idx));
+    }
+    out.props = new_props;
+    if let Some(ref mut act) = out.action {
+        for arg in &mut act.args {
+            if let Some(val) = resolve_loop_var_value(arg, var, item, idx) {
+                *arg = typed_value_to_arg_string(&val);
+            }
+        }
+    }
+    out.children = out
+        .children
+        .iter()
+        .map(|c| subst_loop_node(c, var, item, idx, item_key))
+        .collect();
+    out
+}
+
+fn emit_active_drag_overlay(drag: &ActiveDrag, out: &mut Vec<DisplayCmd>) {
+    if let Some(tr) = drag.hovered_target_rect {
+        let stroke_col = if drag.accepted {
+            Color::rgba(72, 184, 255, 230)
+        } else {
+            Color::rgba(228, 76, 86, 220)
+        };
+        let fill_col = if drag.accepted {
+            Color::rgba(72, 184, 255, 34)
+        } else {
+            Color::rgba(228, 76, 86, 28)
+        };
+        out.push(DisplayCmd::DrawGeometry {
+            shape: Shape::rounded_rect(tr.x, tr.y, tr.w, tr.h, 4.0),
+            fill: Some(PaintFill::Solid(fill_col)),
+            stroke: Some(StrokeStyle {
+                color: stroke_col,
+                width: 2.0,
+            }),
+            shadow: None,
+            antialias: true,
+        });
+    }
+    let label = if drag.payload.label.is_empty() {
+        drag.payload.data.as_str()
+    } else {
+        drag.payload.label.as_str()
+    };
+    let pill_w = (label.chars().count() as f32 * 7.2 + 28.0).clamp(72.0, 260.0);
+    let pill_h = 26.0;
+    let px = drag.current_pos[0] + 12.0;
+    let py = drag.current_pos[1] + 12.0;
+    let border_col = if drag.accepted {
+        Color::rgba(88, 190, 255, 240)
+    } else if drag.hovered_target.is_some() {
+        Color::rgba(228, 76, 86, 240)
+    } else {
+        Color::rgba(140, 158, 184, 220)
+    };
+    out.push(DisplayCmd::DrawGeometry {
+        shape: Shape::rounded_rect(px, py, pill_w, pill_h, 6.0),
+        fill: Some(PaintFill::Solid(Color::rgba(22, 27, 36, 232))),
+        stroke: Some(StrokeStyle {
+            color: border_col,
+            width: 1.5,
+        }),
+        shadow: Some(DropShadow {
+            blur: 12.0,
+            color: Color::rgba(0, 0, 0, 160),
+            offset_x: 0.0,
+            offset_y: 4.0,
+        }),
+        antialias: true,
+    });
+    out.push(DisplayCmd::DrawGlyphRun {
+        font_family: "sans".into(),
+        text: label.to_string(),
+        x: px + 10.0,
+        y: py + pill_h * 0.5,
+        size: 12.0,
+        weight: 600,
+        color: Color::rgb(236, 240, 248),
+        align: TextAlign::Left,
+        max_width: Some(pill_w - 18.0),
+        glyphs: Vec::new(),
+    });
 }
 
 /// Shared layout property application used by BOTH `UnifiedUiEngine` and `IncrementalScene` (`P1.8`).

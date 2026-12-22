@@ -51,6 +51,11 @@ struct CosmicState {
     font_id_map: HashMap<cosmic_text::fontdb::ID, usize>,
     raster_cache: HashMap<CacheKey, RasterizedGlyph>,
     family_aliases: HashMap<String, String>,
+    /// Tracks fontdb face IDs loaded per logical family key so hot-reloading a family replaces
+    /// prior faces cleanly instead of accumulating stale duplicates (`A8`, `G-54`).
+    family_face_ids: HashMap<String, Vec<cosmic_text::fontdb::ID>>,
+    /// Monotonic generation bumped whenever fonts are added, replaced, or removed (`G-54`).
+    generation: u64,
     loaded_sources: usize,
 }
 
@@ -63,6 +68,8 @@ impl CosmicState {
             font_id_map: HashMap::new(),
             raster_cache: HashMap::new(),
             family_aliases: HashMap::new(),
+            family_face_ids: HashMap::new(),
+            generation: 1,
             loaded_sources,
         }
     }
@@ -214,9 +221,45 @@ impl FontSystem {
                 font_id_map: HashMap::new(),
                 raster_cache: HashMap::new(),
                 family_aliases: HashMap::new(),
+                family_face_ids: HashMap::new(),
+                generation: 1,
                 loaded_sources: loaded,
             }),
         }
+    }
+
+    /// Monotonic generation incremented whenever fonts are loaded, replaced, or removed (`G-54`).
+    /// Renderers compare this value to flush stale GPU glyph atlases automatically on hot reload.
+    pub fn font_generation(&self) -> u64 {
+        self.state.lock().map(|g| g.generation).unwrap_or(0)
+    }
+
+    /// Remove all font faces previously loaded under `family` (and its alias mapping), flushing
+    /// the CPU raster cache and bumping `font_generation()` (`A8`, `G-54`).
+    pub fn remove_font_family(&self, family: &str) -> usize {
+        let Ok(mut eng) = self.state.lock() else {
+            return 0;
+        };
+        let mut removed = 0usize;
+        if let Some(ids) = eng.family_face_ids.remove(family) {
+            for id in ids {
+                eng.fs.db_mut().remove_face(id);
+                eng.font_id_map.remove(&id);
+                removed += 1;
+            }
+        }
+        eng.family_aliases.remove(family);
+        if removed > 0 {
+            eng.raster_cache.clear();
+            eng.swash = SwashCache::new();
+            eng.generation = eng.generation.wrapping_add(1);
+        }
+        removed
+    }
+
+    /// Replace any existing font faces loaded under `family` with `bytes` atomically (`A8`, `G-54`).
+    pub fn replace_font_bytes_shared(&self, family: &str, bytes: Vec<u8>) -> Result<usize, String> {
+        self.load_font_bytes_shared(family, bytes)
     }
 
     /// Register an explicit alias mapping a logical font ID (e.g. `ui.document` font ID)
@@ -224,32 +267,68 @@ impl FontSystem {
     pub fn register_family_alias(&self, alias: impl Into<String>, real_family: impl Into<String>) {
         if let Ok(mut eng) = self.state.lock() {
             eng.family_aliases.insert(alias.into(), real_family.into());
+            eng.raster_cache.clear();
+            eng.generation = eng.generation.wrapping_add(1);
         }
     }
 
-    /// Thread-safe font bytes loader usable on a shared `Arc<FontSystem>` (`A8`, `B6`, `G-22`).
-    /// Automatically extracts the internal TTF/OTF family name and binds `family` as an alias!
+    /// Thread-safe font bytes loader usable on a shared `Arc<FontSystem>` (`A8`, `B6`, `G-22`, `G-54`).
+    /// Automatically extracts the internal TTF/OTF family name, replaces any previously loaded
+    /// faces for the same `family` key, invalidates glyph caches, and binds `family` as an alias!
     pub fn load_font_bytes_shared(&self, family: &str, bytes: Vec<u8>) -> Result<usize, String> {
         let extracted = extract_ttf_family_name(&bytes);
         ttf_parser::Face::parse(&bytes, 0).map_err(|e| format!("invalid font bytes: {e}"))?;
         let mut eng = self.state.lock().map_err(|_| "font lock poisoned")?;
-        let before = eng.fs.db().faces().count();
+        // Remove prior faces loaded under this same logical family key so hot reload never leaves
+        // ambiguous old+new faces in fontdb (`G-54`).
+        let track_key = if !family.is_empty() {
+            Some(family.to_string())
+        } else {
+            extracted.clone()
+        };
+        if let Some(ref key) = track_key {
+            if let Some(old_ids) = eng.family_face_ids.remove(key) {
+                for id in old_ids {
+                    eng.fs.db_mut().remove_face(id);
+                    eng.font_id_map.remove(&id);
+                }
+            }
+        }
+        let existing_ids: std::collections::HashSet<cosmic_text::fontdb::ID> =
+            eng.fs.db().faces().map(|f| f.id).collect();
         eng.fs.db_mut().load_font_data(bytes);
-        let after = eng.fs.db().faces().count();
+        let added_ids: Vec<cosmic_text::fontdb::ID> = eng
+            .fs
+            .db()
+            .faces()
+            .map(|f| f.id)
+            .filter(|id| !existing_ids.contains(id))
+            .collect();
+        let added_count = added_ids.len();
         let resolved_name = extracted.or_else(|| {
-            eng.fs
-                .db()
-                .faces()
-                .last()
-                .and_then(|f| f.families.first().map(|(n, _)| n.clone()))
+            added_ids.first().and_then(|id| {
+                eng.fs
+                    .db()
+                    .face(*id)
+                    .and_then(|f| f.families.first().map(|(n, _)| n.clone()))
+            })
         });
+        if let Some(key) = track_key {
+            if !added_ids.is_empty() {
+                eng.family_face_ids.insert(key, added_ids);
+            }
+        }
         if !family.is_empty() {
             if let Some(real_name) = resolved_name {
                 eng.family_aliases.insert(family.to_string(), real_name);
             }
         }
+        // Flush cached glyph rasters and bump generation so GPU atlases refresh on hot reload!
+        eng.raster_cache.clear();
+        eng.swash = SwashCache::new();
+        eng.generation = eng.generation.wrapping_add(1);
         eng.loaded_sources += 1;
-        Ok(after.saturating_sub(before).max(1))
+        Ok(added_count.max(1))
     }
 
     pub fn load_font_bytes(&mut self, family: &str, bytes: Vec<u8>) -> Result<usize, String> {

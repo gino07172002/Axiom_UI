@@ -56,14 +56,14 @@ pub use axiom_ui_authoring::{
     compile_aul, compile_document, parse_aul, AiInspector, DocumentStore, WhyAspect,
 };
 pub use axiom_ui_core::{
-    ActionRef, Affine2D, AxisMapping, BlendMode, Catalog, Color, ColorProfile, Constraints,
-    CoreAccessibleNode, CustomLayoutAlgorithm, DisplayCmd, DisplayList, DropShadow,
-    FileDialogRequest, FillRule, FilterOp, FrameInputOutcome, GradientStop, HeuristicTextMeasurer,
-    Insets, KeyModifiers, LayoutNode, LayoutRegistry, LayoutStyle, Length, LinearGradient,
-    NodeKindSpec, PaintFill, PointerButton, PropValue, Rect, ResourceHandle, Shape, SkinDef,
-    SkinSlotDef, SourceSpan, StrokeStyle, TextAlign, TextMeasurer, TypedValue, UiError,
-    UiHitResult, UiKeyEvent, UnifiedFrameCounters, UnifiedUiEngine, ValueType, WidgetEventCtx,
-    WidgetPaintCtx, WidgetPaintProvider, WidgetPaintRegistry, SCHEMA_VERSION,
+    ActionRef, ActiveDrag, Affine2D, AxisMapping, BlendMode, Catalog, Color, ColorProfile,
+    Constraints, CoreAccessibleNode, CustomLayoutAlgorithm, DisplayCmd, DisplayList, DragDropEvent,
+    DragPayload, DropShadow, FileDialogRequest, FillRule, FilterOp, FrameInputOutcome,
+    GradientStop, HeuristicTextMeasurer, Insets, KeyModifiers, LayoutNode, LayoutRegistry,
+    LayoutStyle, Length, LinearGradient, NodeKindSpec, PaintFill, PointerButton, PropValue, Rect,
+    ResourceHandle, Shape, SkinDef, SkinSlotDef, SourceSpan, StrokeStyle, TextAlign, TextMeasurer,
+    TypedValue, UiError, UiHitResult, UiKeyEvent, UnifiedFrameCounters, UnifiedUiEngine, ValueType,
+    WidgetEventCtx, WidgetPaintCtx, WidgetPaintProvider, WidgetPaintRegistry, SCHEMA_VERSION,
 };
 #[cfg(feature = "desktop")]
 pub use axiom_ui_platform::{
@@ -150,7 +150,10 @@ mod embedded_platform_stubs {
     }
 }
 
-pub use axiom_ui_widgets::{register_standard_widgets, PathLayout, RadialLayout};
+pub use axiom_ui_widgets::{
+    register_standard_widgets, DockController, DockDragPreview, DockNode, DockSplitterLayout,
+    DockTabGroupLayout, DockWorkspace, DropZone, FloatingPane, PathLayout, RadialLayout, SplitAxis,
+};
 #[cfg(not(feature = "desktop"))]
 pub use embedded_platform_stubs::{ClipboardService, FileDialogService, FrameMetrics};
 pub use indexmap;
@@ -324,6 +327,131 @@ impl<'a> CommandCtx<'a> {
             let _ = eng.reactive.set_input(key.clone(), tv.clone());
             eng.mark_dirty_paint();
         }
+    }
+
+    /// Incrementally append one item to a list binding in-place (`C1`, `G-10`).
+    pub fn push_list_item(&mut self, path: &str, item: impl IntoTypedValue) -> usize {
+        let tv = item.into_typed_value();
+        let entry = self
+            .state
+            .entry(path.to_string())
+            .or_insert_with(|| TypedValue::List(Vec::new()));
+        if !matches!(entry, TypedValue::List(_)) {
+            *entry = TypedValue::List(Vec::new());
+        }
+        if let TypedValue::List(v) = entry {
+            v.push(tv.clone());
+        }
+        let len = self
+            .engine
+            .reactive
+            .list_push(path, tv.clone())
+            .unwrap_or(0);
+        self.engine.mark_dirty_paint();
+        for eng in self.secondary_engines.values_mut() {
+            let _ = eng.reactive.list_push(path, tv.clone());
+            eng.mark_dirty_paint();
+        }
+        len
+    }
+
+    /// Incrementally append multiple items to a list binding in-place (`C1`, `G-10`).
+    pub fn extend_list(&mut self, path: &str, items: Vec<TypedValue>) -> usize {
+        let entry = self
+            .state
+            .entry(path.to_string())
+            .or_insert_with(|| TypedValue::List(Vec::new()));
+        if !matches!(entry, TypedValue::List(_)) {
+            *entry = TypedValue::List(Vec::new());
+        }
+        if let TypedValue::List(v) = entry {
+            v.extend(items.iter().cloned());
+        }
+        let len = self
+            .engine
+            .reactive
+            .list_extend(path, items.clone())
+            .unwrap_or(0);
+        self.engine.mark_dirty_paint();
+        for eng in self.secondary_engines.values_mut() {
+            let _ = eng.reactive.list_extend(path, items.clone());
+            eng.mark_dirty_paint();
+        }
+        len
+    }
+
+    /// Incrementally splice a list binding in-place (`start`, `delete_count`, `insert` — `C1`, `G-10`).
+    pub fn splice_list(
+        &mut self,
+        path: &str,
+        start: usize,
+        delete_count: usize,
+        insert: Vec<TypedValue>,
+    ) -> usize {
+        let entry = self
+            .state
+            .entry(path.to_string())
+            .or_insert_with(|| TypedValue::List(Vec::new()));
+        if !matches!(entry, TypedValue::List(_)) {
+            *entry = TypedValue::List(Vec::new());
+        }
+        if let TypedValue::List(v) = entry {
+            let s = start.min(v.len());
+            let e = s.saturating_add(delete_count).min(v.len());
+            v.splice(s..e, insert.iter().cloned());
+        }
+        let len = self
+            .engine
+            .reactive
+            .list_splice(path, start, delete_count, insert.clone())
+            .unwrap_or(0);
+        self.engine.mark_dirty_paint();
+        for eng in self.secondary_engines.values_mut() {
+            let _ = eng
+                .reactive
+                .list_splice(path, start, delete_count, insert.clone());
+            eng.mark_dirty_paint();
+        }
+        len
+    }
+
+    /// Incrementally remove one item from a list binding in-place (`C1`, `G-10`).
+    pub fn remove_list_item(&mut self, path: &str, index: usize) -> Option<TypedValue> {
+        if let Some(TypedValue::List(v)) = self.state.get_mut(path) {
+            if index < v.len() {
+                v.remove(index);
+            }
+        }
+        let out = self.engine.reactive.list_remove(path, index);
+        self.engine.mark_dirty_paint();
+        for eng in self.secondary_engines.values_mut() {
+            let _ = eng.reactive.list_remove(path, index);
+            eng.mark_dirty_paint();
+        }
+        out
+    }
+
+    /// Clear a list binding in-place (`C1`, `G-10`).
+    pub fn clear_list(&mut self, path: &str) {
+        if let Some(TypedValue::List(v)) = self.state.get_mut(path) {
+            v.clear();
+        }
+        self.engine.reactive.list_clear(path);
+        self.engine.mark_dirty_paint();
+        for eng in self.secondary_engines.values_mut() {
+            eng.reactive.list_clear(path);
+            eng.mark_dirty_paint();
+        }
+    }
+
+    /// Programmatically open a `ContextMenu` or `Popup` by author ID at `(x, y)` (`C7`, `N9`).
+    pub fn open_context_menu(&mut self, author_id: &str, x: f32, y: f32) -> bool {
+        self.engine.open_context_menu(author_id, x, y)
+    }
+
+    /// Programmatically scroll a `ScrollView` / `TableView` / `TreeView` (`N6`).
+    pub fn scroll_to(&mut self, author_id: &str, x: f32, y: f32) -> bool {
+        self.engine.scroll_to(author_id, x, y)
     }
 
     /// Read private instance state from a widget by its AUL `#author_id` (e.g. `TextArea`'s `"cursor_line"`).
@@ -1303,6 +1431,154 @@ impl UiSession {
             .set_focus_by_author(author_id, focus_visible)
     }
 
+    /// Incrementally append one item to a list binding in-place without cloning the entire list (`C1`, `G-10`).
+    pub fn push_list_item(&mut self, path: &str, item: impl IntoTypedValue) -> usize {
+        let tv = item.into_typed_value();
+        let entry = self
+            .state
+            .entry(path.to_string())
+            .or_insert_with(|| TypedValue::List(Vec::new()));
+        if !matches!(entry, TypedValue::List(_)) {
+            *entry = TypedValue::List(Vec::new());
+        }
+        if let TypedValue::List(v) = entry {
+            v.push(tv.clone());
+        }
+        let len = self
+            .engine
+            .reactive
+            .list_push(path, tv.clone())
+            .unwrap_or(0);
+        self.engine.mark_dirty_paint();
+        for eng in self.secondary_engines.values_mut() {
+            let _ = eng.reactive.list_push(path, tv.clone());
+            eng.mark_dirty_paint();
+        }
+        len
+    }
+
+    /// Incrementally append a batch of items to a list binding in-place (`C1`, `G-10`).
+    pub fn extend_list(&mut self, path: &str, items: Vec<TypedValue>) -> usize {
+        let entry = self
+            .state
+            .entry(path.to_string())
+            .or_insert_with(|| TypedValue::List(Vec::new()));
+        if !matches!(entry, TypedValue::List(_)) {
+            *entry = TypedValue::List(Vec::new());
+        }
+        if let TypedValue::List(v) = entry {
+            v.extend(items.iter().cloned());
+        }
+        let len = self
+            .engine
+            .reactive
+            .list_extend(path, items.clone())
+            .unwrap_or(0);
+        self.engine.mark_dirty_paint();
+        for eng in self.secondary_engines.values_mut() {
+            let _ = eng.reactive.list_extend(path, items.clone());
+            eng.mark_dirty_paint();
+        }
+        len
+    }
+
+    /// Incrementally splice a list binding in-place (`start`, `delete_count`, `insert` — `C1`, `G-10`).
+    pub fn splice_list(
+        &mut self,
+        path: &str,
+        start: usize,
+        delete_count: usize,
+        insert: Vec<TypedValue>,
+    ) -> usize {
+        let entry = self
+            .state
+            .entry(path.to_string())
+            .or_insert_with(|| TypedValue::List(Vec::new()));
+        if !matches!(entry, TypedValue::List(_)) {
+            *entry = TypedValue::List(Vec::new());
+        }
+        if let TypedValue::List(v) = entry {
+            let s = start.min(v.len());
+            let e = s.saturating_add(delete_count).min(v.len());
+            v.splice(s..e, insert.iter().cloned());
+        }
+        let len = self
+            .engine
+            .reactive
+            .list_splice(path, start, delete_count, insert.clone())
+            .unwrap_or(0);
+        self.engine.mark_dirty_paint();
+        for eng in self.secondary_engines.values_mut() {
+            let _ = eng
+                .reactive
+                .list_splice(path, start, delete_count, insert.clone());
+            eng.mark_dirty_paint();
+        }
+        len
+    }
+
+    /// Incrementally remove one item from a list binding in-place (`C1`, `G-10`).
+    pub fn remove_list_item(&mut self, path: &str, index: usize) -> Option<TypedValue> {
+        if let Some(TypedValue::List(v)) = self.state.get_mut(path) {
+            if index < v.len() {
+                v.remove(index);
+            }
+        }
+        let out = self.engine.reactive.list_remove(path, index);
+        self.engine.mark_dirty_paint();
+        for eng in self.secondary_engines.values_mut() {
+            let _ = eng.reactive.list_remove(path, index);
+            eng.mark_dirty_paint();
+        }
+        out
+    }
+
+    /// Clear a list binding in-place (`C1`, `G-10`).
+    pub fn clear_list(&mut self, path: &str) {
+        if let Some(TypedValue::List(v)) = self.state.get_mut(path) {
+            v.clear();
+        }
+        self.engine.reactive.list_clear(path);
+        self.engine.mark_dirty_paint();
+        for eng in self.secondary_engines.values_mut() {
+            eng.reactive.list_clear(path);
+            eng.mark_dirty_paint();
+        }
+    }
+
+    /// Programmatically open a `ContextMenu` or `Popup` by author ID at `(x, y)` (`C7`, `N9`).
+    pub fn open_context_menu(&mut self, surface_id: u64, author_id: &str, x: f32, y: f32) -> bool {
+        self.ensure_surface_engine(surface_id)
+            .open_context_menu(author_id, x, y)
+    }
+
+    /// Close all open popups, context menus, combobox dropdowns, and menu bar dropdowns (`C7`, `N9`).
+    pub fn close_overlays(&mut self, surface_id: u64) -> bool {
+        self.ensure_surface_engine(surface_id).close_overlays()
+    }
+
+    /// Programmatically set the 2D scroll offset of a `ScrollView` / `TableView` / `TreeView` (`N6`).
+    pub fn scroll_to(&mut self, surface_id: u64, author_id: &str, x: f32, y: f32) -> bool {
+        self.ensure_surface_engine(surface_id)
+            .scroll_to(author_id, x, y)
+    }
+
+    /// Read the current 2D scroll offset `(scroll_x, scroll_y)` of a node (`N6`).
+    pub fn scroll_offset(&self, surface_id: u64, author_id: &str) -> Option<(f32, f32)> {
+        self.engine_for_surface(surface_id).scroll_offset(author_id)
+    }
+
+    /// Update active keyboard modifiers on `surface_id` for `Ctrl`/`Shift` multi-select & `Shift+wheel` (`C1`, `C2`, `N6`).
+    pub fn set_modifiers(&mut self, surface_id: u64, modifiers: KeyModifiers) {
+        self.ensure_surface_engine(surface_id)
+            .set_modifiers(modifiers);
+    }
+
+    /// Inspect the currently active framework drag operation on `surface_id`, if any (`C5`).
+    pub fn active_drag(&self, surface_id: u64) -> Option<&ActiveDrag> {
+        self.engine_for_surface(surface_id).active_drag()
+    }
+
     /// Bind an external `wgpu::TextureView` (e.g. a 3D camera render target) for `external_surface=<id>` in AUL.
     #[allow(clippy::too_many_arguments)]
     pub fn bind_external_texture_view(
@@ -1616,7 +1892,7 @@ impl UiSession {
                     handler(&mut ctx);
                     self.commands.insert(key, handler);
                 }
-            } else {
+            } else if !is_optional_builtin_action(&act.name) {
                 let msg = format!("unregistered command emitted: '{}'", act.name);
                 self.runtime_errors.push(msg);
             }
@@ -2023,6 +2299,62 @@ impl HeadlessApp {
         self.session.set_state(path, value);
     }
 
+    pub fn push_list_item(&mut self, path: &str, item: impl IntoTypedValue) -> usize {
+        self.session.push_list_item(path, item)
+    }
+
+    pub fn extend_list(&mut self, path: &str, items: Vec<TypedValue>) -> usize {
+        self.session.extend_list(path, items)
+    }
+
+    pub fn splice_list(
+        &mut self,
+        path: &str,
+        start: usize,
+        delete_count: usize,
+        insert: Vec<TypedValue>,
+    ) -> usize {
+        self.session.splice_list(path, start, delete_count, insert)
+    }
+
+    pub fn remove_list_item(&mut self, path: &str, index: usize) -> Option<TypedValue> {
+        self.session.remove_list_item(path, index)
+    }
+
+    pub fn clear_list(&mut self, path: &str) {
+        self.session.clear_list(path);
+    }
+
+    pub fn open_context_menu(&mut self, author_id: &str, x: f32, y: f32) -> Result<bool> {
+        let ok = self.session.open_context_menu(1, author_id, x, y);
+        self.refresh_if_sized()?;
+        Ok(ok)
+    }
+
+    pub fn close_overlays(&mut self) -> Result<bool> {
+        let ok = self.session.close_overlays(1);
+        self.refresh_if_sized()?;
+        Ok(ok)
+    }
+
+    pub fn scroll_to(&mut self, author_id: &str, x: f32, y: f32) -> Result<bool> {
+        let ok = self.session.scroll_to(1, author_id, x, y);
+        self.refresh_if_sized()?;
+        Ok(ok)
+    }
+
+    pub fn scroll_offset(&self, author_id: &str) -> Option<(f32, f32)> {
+        self.session.scroll_offset(1, author_id)
+    }
+
+    pub fn set_modifiers(&mut self, modifiers: KeyModifiers) {
+        self.session.set_modifiers(1, modifiers);
+    }
+
+    pub fn active_drag(&self) -> Option<&ActiveDrag> {
+        self.session.active_drag(1)
+    }
+
     pub fn state(&self, path: &str) -> Option<&TypedValue> {
         self.session.state(path)
     }
@@ -2244,4 +2576,23 @@ impl HeadlessApp {
         }
         Ok(())
     }
+}
+
+fn is_optional_builtin_action(name: &str) -> bool {
+    matches!(
+        name,
+        "tree_toggle"
+            | "tree_rename"
+            | "tree_reparent"
+            | "table_cell"
+            | "tab_close"
+            | "dock_select"
+            | "dock_close"
+            | "dock_change"
+            | "window_close"
+            | "drop"
+            | "context_menu"
+    ) || name.starts_with("sort:")
+        || name.starts_with("menu:")
+        || name.starts_with("context:")
 }

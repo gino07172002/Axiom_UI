@@ -12,10 +12,10 @@
 //! - Feedback & Visualization: `Progress`, `Badge`, `Divider`, `Chart`, `Donut`
 
 use axiom_ui_core::{
-    fixed_visible_range, ActionRef, Color, DisplayCmd, DropShadow, FileDialogRequest, FillRule,
-    GradientStop, HeuristicTextMeasurer, Length, LinearGradient, PaintFill, PointerButton, Rect,
-    Shape, StrokeStyle, TextAlign, TextMeasurer, TypedValue, UiKeyEvent, WidgetEventCtx,
-    WidgetPaintCtx, WidgetPaintProvider, WidgetPaintRegistry,
+    fixed_visible_range, ActionRef, Color, DisplayCmd, DragPayload, DropShadow, FileDialogRequest,
+    FillRule, GradientStop, HeuristicTextMeasurer, Length, LinearGradient, PaintFill,
+    PointerButton, Rect, ResourceHandle, Shape, StrokeStyle, TextAlign, TextMeasurer, TypedValue,
+    UiKeyEvent, WidgetEventCtx, WidgetPaintCtx, WidgetPaintProvider, WidgetPaintRegistry,
 };
 use indexmap::IndexMap;
 use std::borrow::Cow;
@@ -45,13 +45,15 @@ pub fn register_standard_widgets(reg: &mut WidgetPaintRegistry) {
     reg.register("MenuBar", Arc::new(MenuBarWidget));
     reg.register("Menu", Arc::new(ContextMenuWidget));
     reg.register("ContextMenu", Arc::new(ContextMenuWidget));
-    reg.register("Dock", Arc::new(TabGroupWidget));
+    reg.register("Dock", Arc::new(DockWidget));
+    reg.register("DockView", Arc::new(DockWidget));
     reg.register("TabGroup", Arc::new(TabGroupWidget));
     reg.register("Tabs", Arc::new(TabGroupWidget));
     reg.register("Splitter", Arc::new(SplitterWidget));
     reg.register("Dialog", Arc::new(DialogWidget { modal_scrim: true }));
     reg.register("Modal", Arc::new(DialogWidget { modal_scrim: true }));
-    reg.register("Popup", Arc::new(DialogWidget { modal_scrim: false }));
+    reg.register("Popup", Arc::new(PopupWidget));
+    reg.register("FloatingWindow", Arc::new(FloatingWindowWidget));
     reg.register("Toolbar", Arc::new(ChromeBarWidget { is_status: false }));
     reg.register("StatusBar", Arc::new(ChromeBarWidget { is_status: true }));
     reg.register("Progress", Arc::new(ProgressWidget));
@@ -338,6 +340,106 @@ fn prop_label(props: &IndexMap<String, TypedValue>) -> &str {
         .unwrap_or("")
 }
 
+fn parse_uv_value(val: Option<&TypedValue>) -> Rect {
+    match val {
+        Some(TypedValue::Rect(r)) => *r,
+        Some(TypedValue::List(items)) if items.len() >= 4 => {
+            let x = items[0].as_f64().unwrap_or(0.0) as f32;
+            let y = items[1].as_f64().unwrap_or(0.0) as f32;
+            let w = items[2].as_f64().unwrap_or(1.0) as f32;
+            let h = items[3].as_f64().unwrap_or(1.0) as f32;
+            Rect::new(x, y, w.max(0.001), h.max(0.001))
+        }
+        Some(TypedValue::String(s)) => {
+            let nums: Vec<f32> = s
+                .split([',', ' ', '|'])
+                .filter_map(|p| p.trim().parse::<f32>().ok())
+                .collect();
+            if nums.len() >= 4 {
+                Rect::new(nums[0], nums[1], nums[2].max(0.001), nums[3].max(0.001))
+            } else {
+                Rect::new(0.0, 0.0, 1.0, 1.0)
+            }
+        }
+        _ => Rect::new(0.0, 0.0, 1.0, 1.0),
+    }
+}
+
+fn prop_u32(props: &IndexMap<String, TypedValue>, key: &str) -> Option<u32> {
+    props.get(key).and_then(|v| match v {
+        TypedValue::Int(i) if *i > 0 => Some(*i as u32),
+        TypedValue::Float(f) if *f >= 1.0 => Some(*f as u32),
+        _ => None,
+    })
+}
+
+fn emit_icon_cmd(
+    out: &mut Vec<DisplayCmd>,
+    dst: Rect,
+    tex_id: Option<u32>,
+    uv: Rect,
+    tint: Color,
+    glyph_icon: Option<&str>,
+    glyph_size: f32,
+) {
+    if let Some(id) = tex_id.filter(|&v| v > 0) {
+        out.push(DisplayCmd::DrawImage {
+            texture: ResourceHandle::new(id, 1),
+            src_rect: uv,
+            dst_rect: dst,
+            tint,
+            nine_slice: None,
+        });
+    } else if let Some(sym) = glyph_icon.filter(|s| !s.is_empty()) {
+        push_text(
+            out,
+            sym,
+            dst.x + dst.w * 0.5,
+            dst.y + dst.h * 0.5,
+            glyph_size,
+            700,
+            tint,
+            TextAlign::Center,
+            None,
+            "monospace",
+        );
+    }
+}
+
+fn rec_str<'a>(rec: &'a IndexMap<String, TypedValue>, key: &str) -> Option<&'a str> {
+    rec.get(key).and_then(TypedValue::as_str)
+}
+
+fn rec_color(rec: &IndexMap<String, TypedValue>, key: &str) -> Option<Color> {
+    rec.get(key).and_then(|v| match v {
+        TypedValue::Color(c) => Some(*c),
+        TypedValue::String(s) => Color::parse(s).ok(),
+        _ => None,
+    })
+}
+
+fn rec_bool(rec: &IndexMap<String, TypedValue>, key: &str) -> Option<bool> {
+    rec.get(key).and_then(TypedValue::as_bool)
+}
+
+fn rec_u32(rec: &IndexMap<String, TypedValue>, key: &str) -> Option<u32> {
+    rec.get(key).and_then(|v| match v {
+        TypedValue::Int(i) if *i > 0 => Some(*i as u32),
+        TypedValue::Float(f) if *f >= 1.0 => Some(*f as u32),
+        _ => None,
+    })
+}
+
+fn state_string_list(state: &IndexMap<String, TypedValue>, key: &str) -> Vec<String> {
+    match state.get(key) {
+        Some(TypedValue::List(items)) => items
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 fn truncate_for_width_measured(
     s: &str,
     max_px: f32,
@@ -444,7 +546,18 @@ impl WidgetPaintProvider for ButtonWidget {
     ) -> Option<(f32, f32)> {
         let label = prop_str(props, "text").unwrap_or("Button");
         let size = prop_f32(props, "font").unwrap_or(13.0);
-        let est_w = (label.chars().count() as f32 * size * 0.62 + 28.0).max(76.0);
+        let has_icon = prop_u32(props, "icon_texture").is_some()
+            || prop_str(props, "icon").is_some_and(|s| !s.is_empty());
+        let icon_extra = if has_icon {
+            prop_f32(props, "icon_size").unwrap_or(16.0) + if label.is_empty() { 14.0 } else { 8.0 }
+        } else {
+            0.0
+        };
+        let est_w = if label.is_empty() && has_icon {
+            icon_extra.max(30.0)
+        } else {
+            (label.chars().count() as f32 * size * 0.62 + 28.0 + icon_extra).max(76.0)
+        };
         Some((est_w, 30.0))
     }
 
@@ -553,18 +666,69 @@ impl WidgetPaintProvider for ButtonWidget {
             pal.text
         });
         let weight = prop_f32(ctx.props, "weight").unwrap_or(600.0) as u16;
-        push_text(
-            out,
-            label,
-            r.x + r.w * 0.5,
-            r.y + r.h * 0.5,
-            size,
-            weight,
-            color,
-            TextAlign::Center,
-            Some((r.w - 12.0).max(8.0)),
-            prop_str(ctx.props, "font_family").unwrap_or("sans"),
-        );
+        let font_family = prop_str(ctx.props, "font_family").unwrap_or("sans");
+        let icon_tex = prop_u32(ctx.props, "icon_texture");
+        let icon_glyph = prop_str(ctx.props, "icon").filter(|s| !s.is_empty());
+        let has_icon = icon_tex.is_some() || icon_glyph.is_some();
+        if has_icon {
+            let icon_sz = prop_f32(ctx.props, "icon_size")
+                .unwrap_or(16.0)
+                .min((r.h - 6.0).max(10.0));
+            let uv = parse_uv_value(ctx.props.get("icon_uv"));
+            let tint = prop_color(ctx.props, "icon_tint").unwrap_or(if icon_tex.is_some() {
+                if ctx.disabled {
+                    with_alpha(Color::WHITE, 130)
+                } else {
+                    Color::WHITE
+                }
+            } else {
+                color
+            });
+            if label.is_empty() {
+                let dst = Rect::new(
+                    r.x + (r.w - icon_sz) * 0.5,
+                    r.y + (r.h - icon_sz) * 0.5,
+                    icon_sz,
+                    icon_sz,
+                );
+                emit_icon_cmd(out, dst, icon_tex, uv, tint, icon_glyph, size);
+            } else {
+                let text_w = ctx
+                    .text_measurer
+                    .cursor_x_for_byte(label, label.len(), font_family, size, weight)
+                    .min((r.w - icon_sz - 18.0).max(8.0));
+                let gap = 6.0;
+                let total_w = icon_sz + gap + text_w;
+                let start_x = r.x + ((r.w - total_w) * 0.5).max(6.0);
+                let dst = Rect::new(start_x, r.y + (r.h - icon_sz) * 0.5, icon_sz, icon_sz);
+                emit_icon_cmd(out, dst, icon_tex, uv, tint, icon_glyph, size * 0.95);
+                push_text(
+                    out,
+                    label,
+                    start_x + icon_sz + gap,
+                    r.y + r.h * 0.5,
+                    size,
+                    weight,
+                    color,
+                    TextAlign::Left,
+                    Some((r.right() - (start_x + icon_sz + gap) - 6.0).max(8.0)),
+                    font_family,
+                );
+            }
+        } else {
+            push_text(
+                out,
+                label,
+                r.x + r.w * 0.5,
+                r.y + r.h * 0.5,
+                size,
+                weight,
+                color,
+                TextAlign::Center,
+                Some((r.w - 12.0).max(8.0)),
+                font_family,
+            );
+        }
     }
 
     fn on_pointer_event(
@@ -3142,10 +3306,41 @@ impl WidgetPaintProvider for ListBoxWidget {
 }
 
 // ============================================================================
-// 9. ScrollView
+// 9. ScrollView (2D Scrollbars, Draggable Thumbs, Stick-to-Bottom, Programmatic Scroll — N6)
 // ============================================================================
 
 struct ScrollViewWidget;
+
+impl ScrollViewWidget {
+    fn metrics(
+        rect: Rect,
+        props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+    ) -> (f32, f32, f32, f32, bool, bool) {
+        let mode = prop_str(props, "scroll_bars").unwrap_or("auto");
+        let content_w = state
+            .get("__content_w")
+            .and_then(TypedValue::as_f64)
+            .unwrap_or(rect.w as f64) as f32;
+        let content_h = state
+            .get("__content_h")
+            .and_then(TypedValue::as_f64)
+            .unwrap_or(rect.h as f64) as f32;
+        let max_sx = (content_w - rect.w).max(0.0);
+        let max_sy = (content_h - rect.h).max(0.0);
+        let show_v = match mode {
+            "none" | "horizontal" => false,
+            "both" | "vertical" => true,
+            _ => max_sy > 1.0,
+        };
+        let show_h = match mode {
+            "none" | "vertical" => false,
+            "both" | "horizontal" => true,
+            _ => max_sx > 1.0,
+        };
+        (content_w, content_h, max_sx, max_sy, show_v, show_h)
+    }
+}
 
 impl WidgetPaintProvider for ScrollViewWidget {
     fn emit_display_cmds(
@@ -3189,30 +3384,162 @@ impl WidgetPaintProvider for ScrollViewWidget {
                 None,
             );
         }
+        let (content_w, content_h, max_sx, max_sy, show_v, show_h) =
+            Self::metrics(ctx.rect, ctx.props, ctx.state);
+        let scroll_x = ctx
+            .state
+            .get("scroll_x")
+            .and_then(TypedValue::as_f64)
+            .unwrap_or(0.0) as f32;
         let scroll_y = ctx
             .state
             .get("scroll_y")
             .and_then(TypedValue::as_f64)
             .unwrap_or(0.0) as f32;
-        if scroll_y > 0.5 || ctx.hovered {
-            let thumb_y = ctx.rect.y + 4.0 + (scroll_y * 0.25).min((ctx.rect.h - 44.0).max(0.0));
+        let corner_pad = if show_v && show_h { 10.0 } else { 2.0 };
+        if show_v || scroll_y > 0.5 {
+            let track_h = (ctx.rect.h - corner_pad - 4.0).max(16.0);
+            let track_x = ctx.rect.right() - 9.0;
             push_rect(
                 out,
-                Rect::new(
-                    ctx.rect.right() - 7.0,
-                    thumb_y,
-                    5.0,
-                    36.0_f32.min(ctx.rect.h * 0.5),
-                ),
+                Rect::new(track_x, ctx.rect.y + 2.0, 7.0, track_h),
+                3.5,
+                Some(PaintFill::Solid(with_alpha(pal.bg, 120))),
+                None,
+                None,
+            );
+            let thumb_h =
+                (track_h * (ctx.rect.h / content_h.max(ctx.rect.h).max(1.0))).clamp(22.0, track_h);
+            let frac = if max_sy > 0.5 {
+                (scroll_y / max_sy).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let thumb_y = ctx.rect.y + 2.0 + frac * (track_h - thumb_h);
+            push_rect(
+                out,
+                Rect::new(track_x + 1.0, thumb_y, 5.0, thumb_h),
                 2.5,
-                Some(PaintFill::Solid(with_alpha(pal.border_strong, 170))),
+                Some(PaintFill::Solid(with_alpha(
+                    pal.border_strong,
+                    if ctx.hovered || ctx.pressed { 230 } else { 175 },
+                ))),
+                None,
+                None,
+            );
+        }
+        if show_h || scroll_x > 0.5 {
+            let track_w = (ctx.rect.w - corner_pad - 4.0).max(16.0);
+            let track_y = ctx.rect.bottom() - 9.0;
+            push_rect(
+                out,
+                Rect::new(ctx.rect.x + 2.0, track_y, track_w, 7.0),
+                3.5,
+                Some(PaintFill::Solid(with_alpha(pal.bg, 120))),
+                None,
+                None,
+            );
+            let thumb_w =
+                (track_w * (ctx.rect.w / content_w.max(ctx.rect.w).max(1.0))).clamp(22.0, track_w);
+            let frac = if max_sx > 0.5 {
+                (scroll_x / max_sx).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let thumb_x = ctx.rect.x + 2.0 + frac * (track_w - thumb_w);
+            push_rect(
+                out,
+                Rect::new(thumb_x, track_y + 1.0, thumb_w, 5.0),
+                2.5,
+                Some(PaintFill::Solid(with_alpha(
+                    pal.border_strong,
+                    if ctx.hovered || ctx.pressed { 230 } else { 175 },
+                ))),
                 None,
                 None,
             );
         }
     }
 
+    fn on_pointer_event(
+        &self,
+        ctx: &mut WidgetEventCtx<'_>,
+        kind: &str,
+        button: PointerButton,
+        x: f32,
+        y: f32,
+    ) -> bool {
+        let (_, _, max_sx, max_sy, show_v, show_h) = Self::metrics(ctx.rect, ctx.props, ctx.state);
+        match kind {
+            "pointerdown" if button == PointerButton::Left => {
+                if show_v && x >= ctx.rect.right() - 12.0 && max_sy > 0.5 {
+                    ctx.state
+                        .insert("drag_sb".into(), TypedValue::String("v".into()));
+                    ctx.request_capture = Some(true);
+                    let frac = ((y - ctx.rect.y) / ctx.rect.h.max(1.0)).clamp(0.0, 1.0);
+                    let next_y = (frac * max_sy) as f64;
+                    ctx.state
+                        .insert("scroll_y".into(), TypedValue::Float(next_y));
+                    ctx.state.insert(
+                        "__pinned_bottom".into(),
+                        TypedValue::Bool((max_sy as f64 - next_y) <= 2.0),
+                    );
+                    ctx.dirty_paint = true;
+                    return true;
+                }
+                if show_h && y >= ctx.rect.bottom() - 12.0 && max_sx > 0.5 {
+                    ctx.state
+                        .insert("drag_sb".into(), TypedValue::String("h".into()));
+                    ctx.request_capture = Some(true);
+                    let frac = ((x - ctx.rect.x) / ctx.rect.w.max(1.0)).clamp(0.0, 1.0);
+                    ctx.state
+                        .insert("scroll_x".into(), TypedValue::Float((frac * max_sx) as f64));
+                    ctx.dirty_paint = true;
+                    return true;
+                }
+                false
+            }
+            "pointermove" => {
+                let axis = ctx
+                    .state
+                    .get("drag_sb")
+                    .and_then(TypedValue::as_str)
+                    .map(str::to_string);
+                if axis.as_deref() == Some("v") && max_sy > 0.5 {
+                    let frac = ((y - ctx.rect.y) / ctx.rect.h.max(1.0)).clamp(0.0, 1.0);
+                    let next_y = (frac * max_sy) as f64;
+                    ctx.state
+                        .insert("scroll_y".into(), TypedValue::Float(next_y));
+                    ctx.state.insert(
+                        "__pinned_bottom".into(),
+                        TypedValue::Bool((max_sy as f64 - next_y) <= 2.0),
+                    );
+                    ctx.dirty_paint = true;
+                    return true;
+                }
+                if axis.as_deref() == Some("h") && max_sx > 0.5 {
+                    let frac = ((x - ctx.rect.x) / ctx.rect.w.max(1.0)).clamp(0.0, 1.0);
+                    ctx.state
+                        .insert("scroll_x".into(), TypedValue::Float((frac * max_sx) as f64));
+                    ctx.dirty_paint = true;
+                    return true;
+                }
+                false
+            }
+            "pointerup" | "pointercancel" => {
+                if ctx.state.shift_remove("drag_sb").is_some() {
+                    ctx.request_capture = Some(false);
+                    ctx.dirty_paint = true;
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
     fn on_wheel(&self, ctx: &mut WidgetEventCtx<'_>, dx: f32, dy: f32) -> bool {
+        let (_, _, max_sx, max_sy, _, _) = Self::metrics(ctx.rect, ctx.props, ctx.state);
         let sy = ctx
             .state
             .get("scroll_y")
@@ -3223,13 +3550,23 @@ impl WidgetPaintProvider for ScrollViewWidget {
             .get("scroll_x")
             .and_then(TypedValue::as_f64)
             .unwrap_or(0.0);
+        let next_y = if max_sy > 0.5 {
+            (sy - dy as f64).clamp(0.0, max_sy as f64)
+        } else {
+            (sy - dy as f64).max(0.0)
+        };
+        let next_x = if max_sx > 0.5 {
+            (sx - dx as f64).clamp(0.0, max_sx as f64)
+        } else {
+            (sx - dx as f64).max(0.0)
+        };
+        ctx.state
+            .insert("scroll_y".into(), TypedValue::Float(next_y));
+        ctx.state
+            .insert("scroll_x".into(), TypedValue::Float(next_x));
         ctx.state.insert(
-            "scroll_y".into(),
-            TypedValue::Float((sy - dy as f64).max(0.0)),
-        );
-        ctx.state.insert(
-            "scroll_x".into(),
-            TypedValue::Float((sx - dx as f64).max(0.0)),
+            "__pinned_bottom".into(),
+            TypedValue::Bool((max_sy as f64 - next_y) <= 2.0),
         );
         ctx.dirty_paint = true;
         true
@@ -3237,30 +3574,275 @@ impl WidgetPaintProvider for ScrollViewWidget {
 }
 
 // ============================================================================
-// 10. TreeView (Virtualized Hierarchical Tree with Expand/Collapse & Right-Click)
+// 10. TreeView (Stable IDs, Expand/Collapse, Multi-Select, Inline Rename, Drag Reparent — C2/G-42)
 // ============================================================================
+
+#[derive(Debug, Clone)]
+struct TreeNodeRow {
+    id: String,
+    depth: usize,
+    icon: String,
+    icon_color: Option<Color>,
+    icon_texture: Option<u32>,
+    icon_uv: Rect,
+    icon_tint: Color,
+    label: String,
+    badge: Option<String>,
+    has_children: bool,
+    default_expanded: bool,
+}
 
 struct TreeViewWidget;
 
 impl TreeViewWidget {
-    /// Parse rows formatted as `"depth|icon|label"` or `"label"` (`depth` defaults to 0).
-    fn parse_rows(props: &IndexMap<String, TypedValue>) -> Vec<(usize, String, String)> {
-        prop_string_list(props, "rows")
-            .into_iter()
-            .map(|r| {
-                let parts: Vec<&str> = r.split(':').collect();
-                if parts.len() >= 3 {
-                    let depth = parts[0].trim().parse::<usize>().unwrap_or(0);
-                    (
-                        depth,
-                        parts[1].trim().to_string(),
-                        parts[2..].join(":").trim().to_string(),
-                    )
-                } else {
-                    (0, "item".into(), r)
+    /// Parse rows from `TypedValue::Record`, `"id::depth:icon:label"`, or legacy `"depth:icon:label"`.
+    fn parse_rows(
+        props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+    ) -> Vec<TreeNodeRow> {
+        let mut raw: Vec<TreeNodeRow> = match props.get("rows") {
+            Some(TypedValue::List(items)) => items
+                .iter()
+                .enumerate()
+                .map(|(idx, item)| match item {
+                    TypedValue::Record(rec) => {
+                        let label = rec_str(rec, "label")
+                            .or_else(|| rec_str(rec, "text"))
+                            .unwrap_or("")
+                            .to_string();
+                        let id = rec
+                            .get("id")
+                            .map(|v| match v {
+                                TypedValue::Int(i) => i.to_string(),
+                                _ => v.as_str().unwrap_or(&label).to_string(),
+                            })
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| {
+                                if label.is_empty() {
+                                    format!("row_{idx}")
+                                } else {
+                                    label.clone()
+                                }
+                            });
+                        let depth = rec
+                            .get("depth")
+                            .and_then(TypedValue::as_f64)
+                            .unwrap_or(0.0)
+                            .max(0.0) as usize;
+                        let icon = rec_str(rec, "icon").unwrap_or("item").to_string();
+                        let icon_color = rec_color(rec, "icon_color");
+                        let icon_texture = rec_u32(rec, "icon_texture");
+                        let icon_uv = parse_uv_value(rec.get("icon_uv"));
+                        let icon_tint = rec_color(rec, "icon_tint").unwrap_or(Color::WHITE);
+                        let badge = rec_str(rec, "badge").map(str::to_string);
+                        let has_children = rec_bool(rec, "has_children").unwrap_or(false);
+                        let default_expanded = rec_bool(rec, "expanded").unwrap_or(true);
+                        let display_label = state
+                            .get(&format!("__rename:{id}"))
+                            .and_then(TypedValue::as_str)
+                            .map(str::to_string)
+                            .unwrap_or(label);
+                        TreeNodeRow {
+                            id,
+                            depth,
+                            icon,
+                            icon_color,
+                            icon_texture,
+                            icon_uv,
+                            icon_tint,
+                            label: display_label,
+                            badge,
+                            has_children,
+                            default_expanded,
+                        }
+                    }
+                    other => {
+                        let s = match other {
+                            TypedValue::String(s) | TypedValue::Enum(s) => s.as_str(),
+                            _ => "",
+                        };
+                        Self::parse_string_row(s, state)
+                    }
+                })
+                .collect(),
+            Some(TypedValue::String(s)) if !s.is_empty() => s
+                .split('|')
+                .map(|part| Self::parse_string_row(part.trim(), state))
+                .collect(),
+            _ => Vec::new(),
+        };
+        // Infer `has_children` when a subsequent row is deeper
+        for i in 0..raw.len() {
+            if i + 1 < raw.len() && raw[i + 1].depth > raw[i].depth {
+                raw[i].has_children = true;
+            }
+        }
+        raw
+    }
+
+    fn parse_string_row(raw: &str, state: &IndexMap<String, TypedValue>) -> TreeNodeRow {
+        let (explicit_id, body) = if let Some((id, rest)) = raw.split_once("::") {
+            (Some(id.trim().to_string()), rest.trim())
+        } else {
+            (None, raw)
+        };
+        let parts: Vec<&str> = body.split(':').collect();
+        let (depth, icon, label) = if parts.len() >= 3 {
+            let depth = parts[0].trim().parse::<usize>().unwrap_or(0);
+            (
+                depth,
+                parts[1].trim().to_string(),
+                parts[2..].join(":").trim().to_string(),
+            )
+        } else {
+            (0, "item".into(), body.to_string())
+        };
+        let default_expanded = icon != "collapsed";
+        let id = explicit_id.unwrap_or_else(|| label.clone());
+        let display_label = state
+            .get(&format!("__rename:{id}"))
+            .and_then(TypedValue::as_str)
+            .map(str::to_string)
+            .unwrap_or(label);
+        TreeNodeRow {
+            id,
+            depth,
+            icon,
+            icon_color: None,
+            icon_texture: None,
+            icon_uv: Rect::new(0.0, 0.0, 1.0, 1.0),
+            icon_tint: Color::WHITE,
+            label: display_label,
+            badge: None,
+            has_children: false,
+            default_expanded,
+        }
+    }
+
+    fn is_expanded(row: &TreeNodeRow, state: &IndexMap<String, TypedValue>) -> bool {
+        if let Some(TypedValue::Bool(ov)) = state.get(&format!("__exp:{}", row.id)) {
+            return *ov;
+        }
+        let collapsed = state_string_list(state, "collapsed_ids");
+        if collapsed.iter().any(|c| c == &row.id) {
+            return false;
+        }
+        row.default_expanded
+    }
+
+    fn visible_rows(
+        all: &[TreeNodeRow],
+        state: &IndexMap<String, TypedValue>,
+    ) -> Vec<(usize, bool)> {
+        let mut vis = Vec::with_capacity(all.len());
+        let mut hidden_below_depth: Option<usize> = None;
+        for (i, row) in all.iter().enumerate() {
+            if let Some(hd) = hidden_below_depth {
+                if row.depth > hd {
+                    continue;
                 }
-            })
-            .collect()
+                hidden_below_depth = None;
+            }
+            let expanded = Self::is_expanded(row, state);
+            vis.push((i, expanded));
+            if row.has_children && !expanded {
+                hidden_below_depth = Some(row.depth);
+            }
+        }
+        vis
+    }
+
+    fn selected_set(
+        props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+    ) -> Vec<String> {
+        let from_state = state_string_list(state, "selected_ids");
+        if !from_state.is_empty() {
+            return from_state;
+        }
+        if let Some(TypedValue::List(items)) = props.get("selected_ids") {
+            let v: Vec<String> = items
+                .iter()
+                .filter_map(|i| i.as_str().map(str::to_string))
+                .collect();
+            if !v.is_empty() {
+                return v;
+            }
+        }
+        let primary = props
+            .get("value")
+            .or_else(|| state.get("value"))
+            .and_then(TypedValue::as_str)
+            .unwrap_or("");
+        if primary.is_empty() {
+            Vec::new()
+        } else {
+            vec![primary.to_string()]
+        }
+    }
+
+    fn toggle_expand(ctx: &mut WidgetEventCtx<'_>, id: &str, currently_expanded: bool) {
+        let next = !currently_expanded;
+        ctx.state
+            .insert(format!("__exp:{id}"), TypedValue::Bool(next));
+        let mut collapsed = state_string_list(ctx.state, "collapsed_ids");
+        if next {
+            collapsed.retain(|c| c != id);
+        } else if !collapsed.iter().any(|c| c == id) {
+            collapsed.push(id.to_string());
+        }
+        ctx.state.insert(
+            "collapsed_ids".into(),
+            TypedValue::List(collapsed.into_iter().map(TypedValue::String).collect()),
+        );
+        ctx.emitted_actions.push(ActionRef {
+            name: "tree_toggle".into(),
+            args: vec![id.to_string(), next.to_string()],
+        });
+        ctx.dirty_paint = true;
+    }
+
+    fn select_row(
+        ctx: &mut WidgetEventCtx<'_>,
+        all: &[TreeNodeRow],
+        vis: &[(usize, bool)],
+        vis_idx: usize,
+        multi: bool,
+    ) {
+        let Some(&(row_idx, _)) = vis.get(vis_idx) else {
+            return;
+        };
+        let id = all[row_idx].id.clone();
+        let mut sel = Self::selected_set(ctx.props, ctx.state);
+        if multi && ctx.modifiers.ctrl {
+            if let Some(pos) = sel.iter().position(|s| s == &id) {
+                sel.remove(pos);
+            } else {
+                sel.push(id.clone());
+            }
+        } else if multi && ctx.modifiers.shift {
+            let anchor = ctx
+                .state
+                .get("anchor_vis_idx")
+                .and_then(TypedValue::as_f64)
+                .map(|v| v as usize)
+                .unwrap_or(vis_idx);
+            let lo = anchor.min(vis_idx);
+            let hi = anchor.max(vis_idx).min(vis.len().saturating_sub(1));
+            sel = (lo..=hi).map(|vi| all[vis[vi].0].id.clone()).collect();
+        } else {
+            sel = vec![id.clone()];
+            ctx.state
+                .insert("anchor_vis_idx".into(), TypedValue::Int(vis_idx as i64));
+        }
+        ctx.state
+            .insert("value".into(), TypedValue::String(id.clone()));
+        ctx.state.insert(
+            "selected_ids".into(),
+            TypedValue::List(sel.into_iter().map(TypedValue::String).collect()),
+        );
+        ctx.propose_bind_write(TypedValue::String(id));
+        ctx.dirty_paint = true;
     }
 }
 
@@ -3334,33 +3916,36 @@ impl WidgetPaintProvider for TreeViewWidget {
             None,
         );
 
-        let rows = Self::parse_rows(ctx.props);
+        let all_rows = Self::parse_rows(ctx.props, ctx.state);
+        let vis_rows = Self::visible_rows(&all_rows, ctx.state);
         let row_h = prop_f32(ctx.props, "row").unwrap_or(24.0).max(18.0);
         let scroll_y = ctx
             .state
             .get("scroll_y")
             .and_then(TypedValue::as_f64)
             .unwrap_or(0.0) as f32;
-        let selected = ctx
-            .props
-            .get("value")
-            .or_else(|| ctx.state.get("value"))
-            .and_then(|v| match v {
-                TypedValue::String(s) => Some(s.as_str()),
-                _ => None,
-            })
+        let selected_ids = Self::selected_set(ctx.props, ctx.state);
+        let renaming_id = ctx.state.get("renaming_id").and_then(TypedValue::as_str);
+        let rename_buf = ctx
+            .state
+            .get("rename_buf")
+            .and_then(TypedValue::as_str)
             .unwrap_or("");
+        let drop_target_id = ctx.state.get("drop_target_id").and_then(TypedValue::as_str);
+        let drop_zone = ctx.state.get("drop_zone").and_then(TypedValue::as_str);
 
         let mut inner = Vec::new();
-        if let Ok(vis) = fixed_visible_range(rows.len(), row_h, scroll_y, ctx.rect.h.max(1.0), 1) {
-            for (off, &(depth, ref icon, ref label)) in rows[vis.start..vis.end].iter().enumerate()
+        if let Ok(vis) =
+            fixed_visible_range(vis_rows.len(), row_h, scroll_y, ctx.rect.h.max(1.0), 1)
+        {
+            for (vi, &(row_idx, expanded)) in
+                vis_rows.iter().enumerate().take(vis.end).skip(vis.start)
             {
-                let idx = vis.start + off;
-                let y = ctx.rect.y + 4.0 + idx as f32 * row_h - scroll_y;
+                let row = &all_rows[row_idx];
+                let y = ctx.rect.y + 4.0 + vi as f32 * row_h - scroll_y;
                 let rr = Rect::new(ctx.rect.x + 2.0, y, ctx.rect.w - 4.0, row_h);
-                let active = label == selected;
+                let active = selected_ids.iter().any(|s| s == &row.id);
                 if active {
-                    // Distinguish focused selection vs inactive current folder (`M8.5`)
                     let sel_bg = if ctx.focused {
                         with_alpha(pal.accent, 115)
                     } else {
@@ -3387,44 +3972,225 @@ impl WidgetPaintProvider for TreeViewWidget {
                         None,
                     );
                 }
-                let indent = 10.0 + depth as f32 * 14.0;
-                let glyph = match icon.as_str() {
-                    "dir" | "folder" => "v",
-                    "collapsed" => ">",
-                    "cam" => "C",
-                    "light" => "L",
-                    _ => "•",
-                };
-                let glyph_col = match icon.as_str() {
-                    "dir" | "folder" | "collapsed" => pal.warning,
-                    "cam" => pal.accent_hover,
-                    "light" => pal.success,
-                    _ => pal.text_muted,
-                };
-                push_text(
-                    &mut inner,
-                    glyph,
-                    rr.x + indent,
-                    rr.y + row_h * 0.5,
-                    11.0,
-                    700,
-                    glyph_col,
-                    TextAlign::Left,
-                    None,
-                    "monospace",
-                );
-                push_text(
-                    &mut inner,
-                    label,
-                    rr.x + indent + 14.0,
-                    rr.y + row_h * 0.5,
-                    12.5,
-                    if active { 600 } else { 400 },
-                    pal.text,
-                    TextAlign::Left,
-                    Some((rr.w - indent - 20.0).max(8.0)),
-                    "sans",
-                );
+
+                // Drag reparent / reorder drop feedback (`C2`, `C5`)
+                if drop_target_id == Some(row.id.as_str()) {
+                    match drop_zone {
+                        Some("before") => {
+                            push_rect(
+                                &mut inner,
+                                Rect::new(rr.x + 4.0, rr.y, (rr.w - 8.0).max(4.0), 2.0),
+                                1.0,
+                                Some(PaintFill::Solid(pal.accent_hover)),
+                                None,
+                                None,
+                            );
+                        }
+                        Some("after") => {
+                            push_rect(
+                                &mut inner,
+                                Rect::new(
+                                    rr.x + 4.0,
+                                    rr.bottom() - 2.0,
+                                    (rr.w - 8.0).max(4.0),
+                                    2.0,
+                                ),
+                                1.0,
+                                Some(PaintFill::Solid(pal.accent_hover)),
+                                None,
+                                None,
+                            );
+                        }
+                        _ => {
+                            push_rect(
+                                &mut inner,
+                                rr,
+                                3.0,
+                                Some(PaintFill::Solid(with_alpha(pal.accent, 42))),
+                                Some(StrokeStyle {
+                                    color: pal.accent_hover,
+                                    width: 1.5,
+                                }),
+                                None,
+                            );
+                        }
+                    }
+                }
+
+                let indent = 8.0 + row.depth as f32 * 14.0;
+                // Disclosure chevron for parent nodes (`C2`)
+                if row.has_children {
+                    push_text(
+                        &mut inner,
+                        if expanded { "▾" } else { "▸" },
+                        rr.x + indent,
+                        rr.y + row_h * 0.5,
+                        11.0,
+                        700,
+                        pal.text_muted,
+                        TextAlign::Left,
+                        None,
+                        "sans",
+                    );
+                }
+                let icon_x = rr.x + indent + 14.0;
+                if row.icon_texture.is_some() {
+                    let isz = (row_h - 8.0).clamp(12.0, 16.0);
+                    emit_icon_cmd(
+                        &mut inner,
+                        Rect::new(icon_x, rr.y + (row_h - isz) * 0.5, isz, isz),
+                        row.icon_texture,
+                        row.icon_uv,
+                        row.icon_tint,
+                        None,
+                        11.0,
+                    );
+                } else {
+                    let glyph = match row.icon.as_str() {
+                        "dir" | "folder" => {
+                            if expanded {
+                                "▾"
+                            } else {
+                                "▸"
+                            }
+                        }
+                        "collapsed" => "▸",
+                        "cam" | "camera" => "C",
+                        "light" => "L",
+                        "mesh" | "cube" => "M",
+                        "audio" => "A",
+                        "script" => "S",
+                        "prefab" => "P",
+                        "vfx" => "*",
+                        "item" | "" => "•",
+                        other => other,
+                    };
+                    let glyph_col = row.icon_color.unwrap_or(match row.icon.as_str() {
+                        "dir" | "folder" | "collapsed" => pal.warning,
+                        "cam" | "camera" => pal.accent_hover,
+                        "light" => pal.success,
+                        "mesh" | "cube" => pal.accent,
+                        "vfx" => pal.danger,
+                        _ => pal.text_muted,
+                    });
+                    // Avoid double chevron when `has_children` already drew disclosure arrow for folder icon
+                    if !(row.has_children
+                        && matches!(row.icon.as_str(), "dir" | "folder" | "collapsed"))
+                    {
+                        push_text(
+                            &mut inner,
+                            glyph,
+                            icon_x,
+                            rr.y + row_h * 0.5,
+                            11.0,
+                            700,
+                            glyph_col,
+                            TextAlign::Left,
+                            None,
+                            "monospace",
+                        );
+                    }
+                }
+
+                let label_x = icon_x + 16.0;
+                let badge_w = row
+                    .badge
+                    .as_ref()
+                    .map(|b| (b.chars().count() as f32 * 7.0 + 12.0).max(24.0))
+                    .unwrap_or(0.0);
+                let label_max_w = (rr.right() - label_x - badge_w - 8.0).max(16.0);
+
+                if renaming_id == Some(row.id.as_str()) {
+                    let er = Rect::new(label_x - 3.0, rr.y + 2.0, label_max_w + 4.0, row_h - 4.0);
+                    push_rect(
+                        &mut inner,
+                        er,
+                        3.0,
+                        Some(PaintFill::Solid(pal.input_bg)),
+                        Some(StrokeStyle {
+                            color: pal.accent_hover,
+                            width: 1.5,
+                        }),
+                        None,
+                    );
+                    push_text(
+                        &mut inner,
+                        rename_buf,
+                        er.x + 5.0,
+                        er.y + er.h * 0.5,
+                        12.0,
+                        500,
+                        pal.text,
+                        TextAlign::Left,
+                        Some((er.w - 10.0).max(8.0)),
+                        "sans",
+                    );
+                    let cx = (er.x
+                        + 5.0
+                        + ctx.text_measurer.cursor_x_for_byte(
+                            rename_buf,
+                            rename_buf.len(),
+                            "sans",
+                            12.0,
+                            500,
+                        ))
+                    .min(er.right() - 4.0);
+                    inner.push(DisplayCmd::DrawLine {
+                        x1: cx,
+                        y1: er.y + 3.0,
+                        x2: cx,
+                        y2: er.bottom() - 3.0,
+                        stroke: StrokeStyle {
+                            color: pal.accent_hover,
+                            width: 1.5,
+                        },
+                    });
+                } else {
+                    push_text(
+                        &mut inner,
+                        &row.label,
+                        label_x,
+                        rr.y + row_h * 0.5,
+                        12.5,
+                        if active { 600 } else { 400 },
+                        pal.text,
+                        TextAlign::Left,
+                        Some(label_max_w),
+                        "sans",
+                    );
+                }
+
+                if let Some(ref b) = row.badge {
+                    let br = Rect::new(
+                        rr.right() - badge_w - 4.0,
+                        rr.y + (row_h - 16.0) * 0.5,
+                        badge_w,
+                        16.0,
+                    );
+                    push_rect(
+                        &mut inner,
+                        br,
+                        8.0,
+                        Some(PaintFill::Solid(with_alpha(pal.surface_alt, 220))),
+                        Some(StrokeStyle {
+                            color: pal.border,
+                            width: 1.0,
+                        }),
+                        None,
+                    );
+                    push_text(
+                        &mut inner,
+                        b,
+                        br.x + br.w * 0.5,
+                        br.y + br.h * 0.5,
+                        10.0,
+                        600,
+                        pal.text_muted,
+                        TextAlign::Center,
+                        None,
+                        "monospace",
+                    );
+                }
             }
         }
         out.push(DisplayCmd::Clip {
@@ -3444,38 +4210,157 @@ impl WidgetPaintProvider for TreeViewWidget {
         ctx: &mut WidgetEventCtx<'_>,
         kind: &str,
         button: PointerButton,
-        _x: f32,
+        x: f32,
         y: f32,
     ) -> bool {
-        if kind != "pointerup" || !ctx.press_matched {
-            return kind == "pointerdown";
-        }
-        let rows = Self::parse_rows(ctx.props);
+        let all_rows = Self::parse_rows(ctx.props, ctx.state);
+        let vis_rows = Self::visible_rows(&all_rows, ctx.state);
         let row_h = prop_f32(ctx.props, "row").unwrap_or(24.0).max(18.0);
         let scroll_y = ctx
             .state
             .get("scroll_y")
             .and_then(TypedValue::as_f64)
             .unwrap_or(0.0) as f32;
-        let idx = (((y - ctx.rect.y - 4.0 + scroll_y).max(0.0)) / row_h).floor() as usize;
-        if let Some((_, _, label)) = rows.get(idx) {
-            ctx.state
-                .insert("value".into(), TypedValue::String(label.clone()));
-            ctx.propose_bind_write(TypedValue::String(label.clone()));
-            if button == PointerButton::Right {
-                if let Ok(act) = ActionRef::parse("context_menu") {
-                    ctx.emitted_actions.push(act);
+        let vi = (((y - ctx.rect.y - 4.0 + scroll_y).max(0.0)) / row_h).floor() as usize;
+
+        if kind == "doubleclick" && button == PointerButton::Left {
+            if prop_bool(ctx.props, "editable").unwrap_or(false) {
+                if let Some(&(row_idx, _)) = vis_rows.get(vi) {
+                    let row = &all_rows[row_idx];
+                    ctx.state
+                        .insert("renaming_id".into(), TypedValue::String(row.id.clone()));
+                    ctx.state
+                        .insert("rename_buf".into(), TypedValue::String(row.label.clone()));
+                    ctx.dirty_paint = true;
+                    return true;
                 }
-            } else {
-                ctx.emit_node_action();
             }
-            ctx.dirty_paint = true;
+            return false;
+        }
+
+        if kind == "pointerdown" && button == PointerButton::Left {
+            if let Some(&(row_idx, _)) = vis_rows.get(vi) {
+                let row = &all_rows[row_idx];
+                if prop_bool(ctx.props, "draggable").unwrap_or(false) {
+                    ctx.state
+                        .insert("drag_row_id".into(), TypedValue::String(row.id.clone()));
+                    ctx.state
+                        .insert("drag_start_y".into(), TypedValue::Float(y as f64));
+                    ctx.start_drag = Some(DragPayload {
+                        kind: prop_str(ctx.props, "drag_kind")
+                            .unwrap_or("tree_node")
+                            .to_string(),
+                        data: row.id.clone(),
+                        label: row.label.clone(),
+                    });
+                }
+            }
             return true;
         }
-        false
+
+        if kind == "pointermove" {
+            if let Some(drag_id) = ctx
+                .state
+                .get("drag_row_id")
+                .and_then(TypedValue::as_str)
+                .map(str::to_string)
+            {
+                let start_y = ctx
+                    .state
+                    .get("drag_start_y")
+                    .and_then(TypedValue::as_f64)
+                    .unwrap_or(y as f64) as f32;
+                if (y - start_y).abs() >= 5.0 {
+                    if let Some(&(row_idx, _)) = vis_rows.get(vi) {
+                        let target = &all_rows[row_idx];
+                        if target.id != drag_id {
+                            let row_top = ctx.rect.y + 4.0 + vi as f32 * row_h - scroll_y;
+                            let frac = ((y - row_top) / row_h).clamp(0.0, 1.0);
+                            let zone = if frac < 0.25 {
+                                "before"
+                            } else if frac > 0.75 {
+                                "after"
+                            } else {
+                                "into"
+                            };
+                            ctx.state.insert(
+                                "drop_target_id".into(),
+                                TypedValue::String(target.id.clone()),
+                            );
+                            ctx.state
+                                .insert("drop_zone".into(), TypedValue::String(zone.into()));
+                            ctx.dirty_paint = true;
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+
+        if kind != "pointerup" {
+            return kind == "pointerdown";
+        }
+
+        // Complete internal tree reparent / reorder if active (`C2`)
+        let drag_row = ctx
+            .state
+            .shift_remove("drag_row_id")
+            .and_then(|v| v.as_str().map(str::to_string));
+        let drop_target = ctx
+            .state
+            .shift_remove("drop_target_id")
+            .and_then(|v| v.as_str().map(str::to_string));
+        let drop_zone = ctx
+            .state
+            .shift_remove("drop_zone")
+            .and_then(|v| v.as_str().map(str::to_string));
+        if let (Some(src), Some(dst), Some(zone)) = (drag_row, drop_target, drop_zone) {
+            if src != dst {
+                ctx.emitted_actions.push(ActionRef {
+                    name: "tree_reparent".into(),
+                    args: vec![src, dst, zone],
+                });
+                ctx.dirty_paint = true;
+                return true;
+            }
+        }
+
+        if !ctx.press_matched {
+            return false;
+        }
+        let Some(&(row_idx, expanded)) = vis_rows.get(vi) else {
+            return false;
+        };
+        let row = &all_rows[row_idx];
+        let indent = 8.0 + row.depth as f32 * 14.0;
+        let chevron_end = ctx.rect.x + 2.0 + indent + 16.0;
+        if button == PointerButton::Left && row.has_children && x <= chevron_end {
+            Self::toggle_expand(ctx, &row.id, expanded);
+            return true;
+        }
+
+        let multi = prop_bool(ctx.props, "multi_select").unwrap_or(false);
+        Self::select_row(ctx, &all_rows, &vis_rows, vi, multi);
+        if button == PointerButton::Right {
+            if let Some(menu_id) = prop_str(ctx.props, "context_menu").filter(|s| !s.is_empty()) {
+                ctx.open_context_menu = Some((menu_id.to_string(), x, y));
+            }
+            ctx.emitted_actions.push(ActionRef {
+                name: "context_menu".into(),
+                args: vec![row.id.clone()],
+            });
+        } else {
+            ctx.emit_node_action();
+        }
+        true
     }
 
     fn on_wheel(&self, ctx: &mut WidgetEventCtx<'_>, _dx: f32, dy: f32) -> bool {
+        let all_rows = Self::parse_rows(ctx.props, ctx.state);
+        let vis_len = Self::visible_rows(&all_rows, ctx.state).len();
+        let row_h = prop_f32(ctx.props, "row").unwrap_or(24.0).max(18.0) as f64;
+        let max_s = (vis_len as f64 * row_h - ctx.rect.h as f64 + 8.0).max(0.0);
         let cur = ctx
             .state
             .get("scroll_y")
@@ -3483,42 +4368,160 @@ impl WidgetPaintProvider for TreeViewWidget {
             .unwrap_or(0.0);
         ctx.state.insert(
             "scroll_y".into(),
-            TypedValue::Float((cur - dy as f64).max(0.0)),
+            TypedValue::Float((cur - dy as f64).clamp(0.0, max_s)),
         );
         ctx.dirty_paint = true;
         true
     }
 
+    fn on_text_input(&self, ctx: &mut WidgetEventCtx<'_>, text: &str) -> bool {
+        if !ctx.state.contains_key("renaming_id") {
+            return false;
+        }
+        let mut buf = ctx
+            .state
+            .get("rename_buf")
+            .and_then(TypedValue::as_str)
+            .unwrap_or("")
+            .to_string();
+        buf.push_str(text);
+        ctx.state
+            .insert("rename_buf".into(), TypedValue::String(buf));
+        ctx.dirty_paint = true;
+        true
+    }
+
     fn on_key(&self, ctx: &mut WidgetEventCtx<'_>, key: &UiKeyEvent) -> bool {
-        let rows = Self::parse_rows(ctx.props);
-        if rows.is_empty() {
+        // Inline rename key handling (`C2`)
+        if let Some(ren_id) = ctx
+            .state
+            .get("renaming_id")
+            .and_then(TypedValue::as_str)
+            .map(str::to_string)
+        {
+            match key.key.as_str() {
+                "Backspace" => {
+                    let mut buf = ctx
+                        .state
+                        .get("rename_buf")
+                        .and_then(TypedValue::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    buf.pop();
+                    ctx.state
+                        .insert("rename_buf".into(), TypedValue::String(buf));
+                    ctx.dirty_paint = true;
+                    return true;
+                }
+                "Enter" => {
+                    let new_name = ctx
+                        .state
+                        .get("rename_buf")
+                        .and_then(TypedValue::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    ctx.state.shift_remove("renaming_id");
+                    ctx.state.shift_remove("rename_buf");
+                    if !new_name.is_empty() {
+                        ctx.state.insert(
+                            format!("__rename:{ren_id}"),
+                            TypedValue::String(new_name.clone()),
+                        );
+                        ctx.emitted_actions.push(ActionRef {
+                            name: "tree_rename".into(),
+                            args: vec![ren_id, new_name],
+                        });
+                    }
+                    ctx.dirty_paint = true;
+                    return true;
+                }
+                "Escape" => {
+                    ctx.state.shift_remove("renaming_id");
+                    ctx.state.shift_remove("rename_buf");
+                    ctx.dirty_paint = true;
+                    return true;
+                }
+                _ => {
+                    if let Some(ref t) = key.text {
+                        return self.on_text_input(ctx, t);
+                    }
+                    return false;
+                }
+            }
+        }
+
+        let all_rows = Self::parse_rows(ctx.props, ctx.state);
+        let vis_rows = Self::visible_rows(&all_rows, ctx.state);
+        if vis_rows.is_empty() {
             return false;
         }
         let cur = ctx
             .props
             .get("value")
             .or_else(|| ctx.state.get("value"))
-            .and_then(|v| match v {
-                TypedValue::String(s) => Some(s.as_str()),
-                _ => None,
-            })
+            .and_then(TypedValue::as_str)
             .unwrap_or("");
-        let idx = rows.iter().position(|r| r.2 == cur).unwrap_or(0);
-        let next_idx = match key.key.as_str() {
-            "ArrowDown" => Some((idx + 1).min(rows.len() - 1)),
-            "ArrowUp" => Some(idx.saturating_sub(1)),
-            _ => None,
-        };
-        if let Some(ni) = next_idx {
-            let lbl = rows[ni].2.clone();
-            ctx.state
-                .insert("value".into(), TypedValue::String(lbl.clone()));
-            ctx.propose_bind_write(TypedValue::String(lbl));
-            ctx.emit_node_action();
-            ctx.dirty_paint = true;
-            return true;
+        let vi = vis_rows
+            .iter()
+            .position(|(ri, _)| all_rows[*ri].id == cur)
+            .unwrap_or(0);
+        let (cur_row_idx, cur_expanded) = vis_rows[vi];
+        let cur_row = &all_rows[cur_row_idx];
+        match key.key.as_str() {
+            "ArrowDown" => {
+                let ni = (vi + 1).min(vis_rows.len() - 1);
+                Self::select_row(ctx, &all_rows, &vis_rows, ni, false);
+                ctx.emit_node_action();
+                true
+            }
+            "ArrowUp" => {
+                let ni = vi.saturating_sub(1);
+                Self::select_row(ctx, &all_rows, &vis_rows, ni, false);
+                ctx.emit_node_action();
+                true
+            }
+            "ArrowRight" => {
+                if cur_row.has_children && !cur_expanded {
+                    Self::toggle_expand(ctx, &cur_row.id, false);
+                    return true;
+                }
+                if vi + 1 < vis_rows.len() {
+                    Self::select_row(ctx, &all_rows, &vis_rows, vi + 1, false);
+                    ctx.emit_node_action();
+                    return true;
+                }
+                false
+            }
+            "ArrowLeft" => {
+                if cur_row.has_children && cur_expanded {
+                    Self::toggle_expand(ctx, &cur_row.id, true);
+                    return true;
+                }
+                if cur_row.depth > 0 {
+                    if let Some(parent_vi) = (0..vi)
+                        .rev()
+                        .find(|&pvi| all_rows[vis_rows[pvi].0].depth < cur_row.depth)
+                    {
+                        Self::select_row(ctx, &all_rows, &vis_rows, parent_vi, false);
+                        ctx.emit_node_action();
+                        return true;
+                    }
+                }
+                false
+            }
+            "F2" if prop_bool(ctx.props, "editable").unwrap_or(false) => {
+                ctx.state
+                    .insert("renaming_id".into(), TypedValue::String(cur_row.id.clone()));
+                ctx.state.insert(
+                    "rename_buf".into(),
+                    TypedValue::String(cur_row.label.clone()),
+                );
+                ctx.dirty_paint = true;
+                true
+            }
+            _ => false,
         }
-        false
     }
 }
 
@@ -3678,6 +4681,137 @@ impl TableViewWidget {
         lower.parse::<f64>().ok()
     }
 
+    /// Zero-copy row accessor returning either a structured `TypedValue::Record` or a raw string (`C1`, `G-12`).
+    fn row_item_at(props: &IndexMap<String, TypedValue>, idx: usize) -> Option<&TypedValue> {
+        match props.get("rows") {
+            Some(TypedValue::List(items)) => items.get(idx),
+            _ => None,
+        }
+    }
+
+    fn row_stable_id<'a>(props: &'a IndexMap<String, TypedValue>, idx: usize) -> Cow<'a, str> {
+        if let Some(TypedValue::Record(rec)) = Self::row_item_at(props, idx) {
+            if let Some(idv) = rec.get("id") {
+                return match idv {
+                    TypedValue::String(s) | TypedValue::Enum(s) => Cow::Borrowed(s.as_str()),
+                    TypedValue::Int(i) => Cow::Owned(i.to_string()),
+                    _ => Cow::Owned(format!("row_{idx}")),
+                };
+            }
+            if let Some(TypedValue::List(cells)) = rec.get("cells") {
+                if let Some(first) = cells.first() {
+                    return match first {
+                        TypedValue::String(s) => Cow::Borrowed(s.as_str()),
+                        TypedValue::Record(cr) => Cow::Borrowed(rec_str(cr, "text").unwrap_or("")),
+                        _ => Cow::Owned(format!("row_{idx}")),
+                    };
+                }
+            }
+            return Cow::Owned(format!("row_{idx}"));
+        }
+        if let Some(s) = prop_list_item_str(props, "rows", idx) {
+            return match s {
+                Cow::Borrowed(b) => Cow::Borrowed(Self::split_row_id(b).0),
+                Cow::Owned(o) => Cow::Owned(Self::split_row_id(&o).0.to_string()),
+            };
+        }
+        Cow::Owned(format!("row_{idx}"))
+    }
+
+    fn row_cell_text<'a>(
+        props: &'a IndexMap<String, TypedValue>,
+        idx: usize,
+        col: usize,
+    ) -> Cow<'a, str> {
+        if let Some(TypedValue::Record(rec)) = Self::row_item_at(props, idx) {
+            if let Some(TypedValue::List(cells)) = rec.get("cells") {
+                if let Some(c) = cells.get(col) {
+                    return match c {
+                        TypedValue::String(s) | TypedValue::Enum(s) => Cow::Borrowed(s.as_str()),
+                        TypedValue::Int(i) => Cow::Owned(i.to_string()),
+                        TypedValue::Float(f) => Cow::Owned(format!("{f:.2}")),
+                        TypedValue::Record(cr) => Cow::Borrowed(rec_str(cr, "text").unwrap_or("")),
+                        _ => Cow::Borrowed(""),
+                    };
+                }
+            }
+            return Cow::Borrowed("");
+        }
+        if let Some(s) = prop_list_item_str(props, "rows", idx) {
+            let owned = match s {
+                Cow::Borrowed(b) => Self::split_row_id(b)
+                    .1
+                    .split('|')
+                    .nth(col)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                Cow::Owned(o) => Self::split_row_id(&o)
+                    .1
+                    .split('|')
+                    .nth(col)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+            };
+            return Cow::Owned(owned);
+        }
+        Cow::Borrowed("")
+    }
+
+    fn effective_scroll_y(
+        props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+        row_count: usize,
+        row_h: f32,
+        body_h: f32,
+    ) -> f32 {
+        let max_s = ((row_count as f32 * row_h) - body_h).max(0.0);
+        let stick = prop_bool(props, "stick_to_bottom").unwrap_or(false);
+        let user_up = state
+            .get("user_scrolled_up")
+            .and_then(TypedValue::as_bool)
+            .unwrap_or(false);
+        if stick && !user_up {
+            max_s
+        } else {
+            (state
+                .get("scroll_y")
+                .and_then(TypedValue::as_f64)
+                .unwrap_or(0.0) as f32)
+                .clamp(0.0, max_s)
+        }
+    }
+
+    fn selected_ids(
+        props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+    ) -> Vec<String> {
+        let from_state = state_string_list(state, "selected_ids");
+        if !from_state.is_empty() {
+            return from_state;
+        }
+        if let Some(TypedValue::List(items)) = props.get("selected_ids") {
+            let v: Vec<String> = items
+                .iter()
+                .filter_map(|i| i.as_str().map(str::to_string))
+                .collect();
+            if !v.is_empty() {
+                return v;
+            }
+        }
+        let primary = props
+            .get("value")
+            .or_else(|| state.get("value"))
+            .and_then(TypedValue::as_str)
+            .unwrap_or("");
+        if primary.is_empty() {
+            Vec::new()
+        } else {
+            vec![primary.to_string()]
+        }
+    }
+
     /// Compute a lightweight O(1) content fingerprint for sort-cache invalidation (`M8.5`).
     fn rows_fingerprint(props: &IndexMap<String, TypedValue>, row_count: usize) -> u64 {
         use std::hash::{Hash, Hasher};
@@ -3685,9 +4819,10 @@ impl TableViewWidget {
         row_count.hash(&mut h);
         if row_count > 0 {
             for idx in [0usize, row_count / 3, (row_count * 2) / 3, row_count - 1] {
-                if let Some(s) = prop_list_item_str(props, "rows", idx) {
-                    s.as_ref().hash(&mut h);
-                }
+                let id = Self::row_stable_id(props, idx);
+                id.as_ref().hash(&mut h);
+                let c0 = Self::row_cell_text(props, idx, 0);
+                c0.as_ref().hash(&mut h);
             }
         }
         h.finish()
@@ -3731,15 +4866,11 @@ impl TableViewWidget {
 
         let mut idxs: Vec<usize> = (0..row_count).collect();
         idxs.sort_by(|&a, &b| {
-            let ra = prop_list_item_str(props, "rows", a).unwrap_or(Cow::Borrowed(""));
-            let rb = prop_list_item_str(props, "rows", b).unwrap_or(Cow::Borrowed(""));
-            let (_, ca_row) = Self::split_row_id(&ra);
-            let (_, cb_row) = Self::split_row_id(&rb);
-            let ca = ca_row.split('|').nth(sc).unwrap_or("").trim();
-            let cb = cb_row.split('|').nth(sc).unwrap_or("").trim();
+            let ca = Self::row_cell_text(props, a, sc);
+            let cb = Self::row_cell_text(props, b, sc);
             let ord = match (
-                Self::parse_sortable_number(ca),
-                Self::parse_sortable_number(cb),
+                Self::parse_sortable_number(ca.as_ref()),
+                Self::parse_sortable_number(cb.as_ref()),
             ) {
                 (Some(na), Some(nb)) => na.partial_cmp(&nb).unwrap_or(std::cmp::Ordering::Equal),
                 _ => ca.to_ascii_lowercase().cmp(&cb.to_ascii_lowercase()),
@@ -3843,11 +4974,9 @@ impl WidgetPaintProvider for TableViewWidget {
         let row_count = prop_list_len(ctx.props, "rows");
         let header_h = 28.0;
         let row_h = prop_f32(ctx.props, "row").unwrap_or(26.0).max(18.0);
-        let scroll_y = ctx
-            .state
-            .get("scroll_y")
-            .and_then(TypedValue::as_f64)
-            .unwrap_or(0.0) as f32;
+        let body_y = ctx.rect.y + header_h;
+        let body_h = (ctx.rect.h - header_h).max(1.0);
+        let scroll_y = Self::effective_scroll_y(ctx.props, ctx.state, row_count, row_h, body_h);
         let sort_col = ctx
             .state
             .get("sort_col")
@@ -3861,15 +4990,7 @@ impl WidgetPaintProvider for TableViewWidget {
                 _ => None,
             })
             .unwrap_or(true);
-        let selected = ctx
-            .props
-            .get("value")
-            .or_else(|| ctx.state.get("value"))
-            .and_then(|v| match v {
-                TypedValue::String(s) => Some(s.as_str()),
-                _ => None,
-            })
-            .unwrap_or("");
+        let selected_list = Self::selected_ids(ctx.props, ctx.state);
 
         push_rect(
             out,
@@ -3889,8 +5010,6 @@ impl WidgetPaintProvider for TableViewWidget {
             None,
         );
 
-        let body_y = ctx.rect.y + header_h;
-        let body_h = (ctx.rect.h - header_h).max(1.0);
         let total_h = row_count as f32 * row_h;
         let sb_w = if total_h > body_h { 12.0 } else { 2.0 };
         let col_widths = Self::compute_col_widths(&cols, ctx.props, ctx.rect.w - sb_w - 2.0);
@@ -3959,28 +5078,31 @@ impl WidgetPaintProvider for TableViewWidget {
             );
         }
 
-        // Virtualized body clip (`VIRT-01`: ZERO full-list clone when unsorted; O(visible) commands!)
+        // Virtualized body clip (`VIRT-01`, `C1`: ZERO full-list clone; O(visible) commands for both String & Record rows!)
         let sorted_perm =
             Self::sorted_indices(ctx.author_id, ctx.props, row_count, sort_col, sort_asc);
         let mut body_cmds = Vec::new();
         if let Ok(vis) = fixed_visible_range(row_count, row_h, scroll_y, body_h, 1) {
             for ri in vis.start..vis.end {
                 let src_idx = sorted_perm.as_ref().map(|p| p[ri]).unwrap_or(ri);
-                let Some(row_cow) = prop_list_item_str(ctx.props, "rows", src_idx) else {
-                    continue;
-                };
-                let row_str = row_cow.as_ref();
-                let (row_id, cells_str) = Self::split_row_id(row_str);
                 let y = body_y + ri as f32 * row_h - scroll_y;
-                let active = !selected.is_empty() && (row_id == selected || row_str == selected);
                 let rr = Rect::new(
                     ctx.rect.x + 1.0,
                     y,
                     (ctx.rect.w - sb_w - 2.0).max(1.0),
                     row_h,
                 );
+                let row_id = Self::row_stable_id(ctx.props, src_idx);
+                let raw_item = Self::row_item_at(ctx.props, src_idx);
+                let rec_opt = match raw_item {
+                    Some(TypedValue::Record(rec)) => Some(rec),
+                    _ => None,
+                };
+                let active = selected_list.iter().any(|s| s == row_id.as_ref());
+                let custom_row_bg = rec_opt.and_then(|rec| rec_color(rec, "bg"));
+                let custom_row_color = rec_opt.and_then(|rec| rec_color(rec, "row_color"));
+
                 if active {
-                    // Subtle accent tint + left indicator bar (never washes out severity badges, `M8.5`)
                     push_rect(
                         &mut body_cmds,
                         rr,
@@ -3997,6 +5119,15 @@ impl WidgetPaintProvider for TableViewWidget {
                         Rect::new(rr.x, rr.y + 1.0, 3.0, (rr.h - 2.0).max(4.0)),
                         0.0,
                         Some(PaintFill::Solid(pal.accent_hover)),
+                        None,
+                        None,
+                    );
+                } else if let Some(rbg) = custom_row_bg {
+                    push_rect(
+                        &mut body_cmds,
+                        rr,
+                        0.0,
+                        Some(PaintFill::Solid(rbg)),
                         None,
                         None,
                     );
@@ -4020,6 +5151,329 @@ impl WidgetPaintProvider for TableViewWidget {
                         width: 1.0,
                     },
                 });
+
+                if let Some(rec) = rec_opt {
+                    let row_icon = rec_str(rec, "icon");
+                    let row_icon_tex = rec_u32(rec, "icon_texture");
+                    let row_icon_uv = parse_uv_value(rec.get("icon_uv"));
+                    let row_icon_tint = rec_color(rec, "icon_tint").unwrap_or(Color::WHITE);
+                    if let Some(TypedValue::List(cells)) = rec.get("cells") {
+                        for (ci, cell_val) in cells.iter().take(col_count).enumerate() {
+                            let cw = col_widths[ci];
+                            let cx = col_xs[ci];
+                            let align = col_aligns.get(ci).copied().unwrap_or(TextAlign::Left);
+                            let col_name_lc = cols
+                                .get(ci)
+                                .map(|c| c.to_ascii_lowercase())
+                                .unwrap_or_default();
+                            let (
+                                text_str,
+                                cell_color,
+                                cell_bg,
+                                is_badge,
+                                is_link,
+                                is_btn,
+                                cell_icon,
+                                cell_icon_col,
+                                cell_icon_tex,
+                                cell_icon_uv,
+                                cell_icon_tint,
+                                font_override,
+                                bold_override,
+                            ) = match cell_val {
+                                TypedValue::Record(cr) => (
+                                    Cow::Borrowed(rec_str(cr, "text").unwrap_or("")),
+                                    rec_color(cr, "color"),
+                                    rec_color(cr, "bg"),
+                                    rec_bool(cr, "badge").unwrap_or(false),
+                                    rec_bool(cr, "link").unwrap_or(false),
+                                    rec_bool(cr, "button").unwrap_or(false),
+                                    rec_str(cr, "icon"),
+                                    rec_color(cr, "icon_color"),
+                                    rec_u32(cr, "icon_texture"),
+                                    parse_uv_value(cr.get("icon_uv")),
+                                    rec_color(cr, "icon_tint").unwrap_or(Color::WHITE),
+                                    rec_str(cr, "font"),
+                                    rec_bool(cr, "bold").unwrap_or(false),
+                                ),
+                                TypedValue::String(s) | TypedValue::Enum(s) => (
+                                    Cow::Borrowed(s.as_str()),
+                                    None,
+                                    None,
+                                    false,
+                                    false,
+                                    false,
+                                    None,
+                                    None,
+                                    None,
+                                    Rect::new(0.0, 0.0, 1.0, 1.0),
+                                    Color::WHITE,
+                                    None,
+                                    false,
+                                ),
+                                TypedValue::Int(i) => (
+                                    Cow::Owned(i.to_string()),
+                                    None,
+                                    None,
+                                    false,
+                                    false,
+                                    false,
+                                    None,
+                                    None,
+                                    None,
+                                    Rect::new(0.0, 0.0, 1.0, 1.0),
+                                    Color::WHITE,
+                                    None,
+                                    false,
+                                ),
+                                TypedValue::Float(f) => (
+                                    Cow::Owned(format!("{f:.2}")),
+                                    None,
+                                    None,
+                                    false,
+                                    false,
+                                    false,
+                                    None,
+                                    None,
+                                    None,
+                                    Rect::new(0.0, 0.0, 1.0, 1.0),
+                                    Color::WHITE,
+                                    None,
+                                    false,
+                                ),
+                                _ => (
+                                    Cow::Borrowed(""),
+                                    None,
+                                    None,
+                                    false,
+                                    false,
+                                    false,
+                                    None,
+                                    None,
+                                    None,
+                                    Rect::new(0.0, 0.0, 1.0, 1.0),
+                                    Color::WHITE,
+                                    None,
+                                    false,
+                                ),
+                            };
+                            let cell = text_str.as_ref();
+                            let eff_icon = cell_icon.or(if ci == 0 { row_icon } else { None });
+                            let eff_icon_tex =
+                                cell_icon_tex.or(if ci == 0 { row_icon_tex } else { None });
+                            let eff_icon_uv = if cell_icon_tex.is_some() {
+                                cell_icon_uv
+                            } else {
+                                row_icon_uv
+                            };
+                            let eff_icon_tint = if cell_icon_tex.is_some() {
+                                cell_icon_tint
+                            } else {
+                                row_icon_tint
+                            };
+
+                            if is_btn {
+                                let bh = (row_h - 6.0).clamp(16.0, 22.0);
+                                let bw = (ctx.text_measurer.cursor_x_for_byte(
+                                    cell,
+                                    cell.len(),
+                                    "sans",
+                                    11.0,
+                                    600,
+                                ) + 16.0)
+                                    .min((cw - 12.0).max(24.0))
+                                    .max(36.0);
+                                let br = Rect::new(cx + 6.0, y + (row_h - bh) * 0.5, bw, bh);
+                                push_rect(
+                                    &mut body_cmds,
+                                    br,
+                                    4.0,
+                                    Some(PaintFill::Solid(cell_bg.unwrap_or(pal.surface_alt))),
+                                    Some(StrokeStyle {
+                                        color: pal.border_strong,
+                                        width: 1.0,
+                                    }),
+                                    None,
+                                );
+                                push_text(
+                                    &mut body_cmds,
+                                    cell,
+                                    br.x + br.w * 0.5,
+                                    br.y + br.h * 0.5,
+                                    11.0,
+                                    600,
+                                    cell_color.unwrap_or(pal.text),
+                                    TextAlign::Center,
+                                    Some((br.w - 6.0).max(8.0)),
+                                    font_override.unwrap_or("sans"),
+                                );
+                                continue;
+                            }
+
+                            if is_badge
+                                || (cell_color.is_none()
+                                    && cell_bg.is_none()
+                                    && Self::severity_badge_style(cell, &pal).is_some())
+                            {
+                                let (badge_bg, badge_fg) = match (cell_bg, cell_color) {
+                                    (Some(b), Some(f)) => (b, f),
+                                    (None, Some(f)) => (with_alpha(f, 52), f),
+                                    (Some(b), None) => (b, pal.text),
+                                    (None, None) => Self::severity_badge_style(cell, &pal)
+                                        .unwrap_or((with_alpha(pal.accent, 52), pal.accent_hover)),
+                                };
+                                let bw = (ctx.text_measurer.cursor_x_for_byte(
+                                    cell,
+                                    cell.len(),
+                                    "sans",
+                                    10.5,
+                                    700,
+                                ) + 14.0)
+                                    .min((cw - 10.0).max(24.0))
+                                    .max(36.0);
+                                let bh = (row_h - 8.0).clamp(15.0, 20.0);
+                                let bx = cx + 8.0;
+                                let by = y + (row_h - bh) * 0.5;
+                                push_rect(
+                                    &mut body_cmds,
+                                    Rect::new(bx, by, bw, bh),
+                                    bh * 0.5,
+                                    Some(PaintFill::Solid(badge_bg)),
+                                    Some(StrokeStyle {
+                                        color: with_alpha(badge_fg, 145),
+                                        width: 1.0,
+                                    }),
+                                    None,
+                                );
+                                push_text(
+                                    &mut body_cmds,
+                                    cell,
+                                    bx + bw * 0.5,
+                                    y + row_h * 0.5,
+                                    10.5,
+                                    700,
+                                    badge_fg,
+                                    TextAlign::Center,
+                                    Some((bw - 6.0).max(8.0)),
+                                    font_override.unwrap_or("sans"),
+                                );
+                                continue;
+                            }
+
+                            if let Some(cbg) = cell_bg {
+                                push_rect(
+                                    &mut body_cmds,
+                                    Rect::new(cx + 1.0, y + 1.0, (cw - 2.0).max(1.0), row_h - 2.0),
+                                    2.0,
+                                    Some(PaintFill::Solid(cbg)),
+                                    None,
+                                    None,
+                                );
+                            }
+
+                            let mut text_left_pad = 10.0;
+                            if eff_icon_tex.is_some() || eff_icon.is_some() {
+                                let isz = (row_h - 10.0).clamp(12.0, 16.0);
+                                emit_icon_cmd(
+                                    &mut body_cmds,
+                                    Rect::new(cx + 8.0, y + (row_h - isz) * 0.5, isz, isz),
+                                    eff_icon_tex,
+                                    eff_icon_uv,
+                                    cell_icon_col.unwrap_or(if eff_icon_tex.is_some() {
+                                        eff_icon_tint
+                                    } else {
+                                        cell_color.or(custom_row_color).unwrap_or(pal.accent_hover)
+                                    }),
+                                    eff_icon,
+                                    11.0,
+                                );
+                                text_left_pad += isz + 5.0;
+                            }
+
+                            let is_mono = col_name_lc == "size"
+                                || col_name_lc == "time"
+                                || col_name_lc == "code"
+                                || col_name_lc == "p95"
+                                || col_name_lc == "cpu";
+                            let fam =
+                                font_override.unwrap_or(if is_mono { "monospace" } else { "sans" });
+                            let weight = if bold_override || (ci == 0 && active) {
+                                600
+                            } else {
+                                400
+                            };
+                            let display_cell = truncate_for_width_measured(
+                                cell,
+                                (cw - text_left_pad - 8.0).max(16.0),
+                                12.0,
+                                weight,
+                                fam,
+                                ctx.text_measurer,
+                            );
+                            let tx = match align {
+                                TextAlign::Right => cx + cw - 10.0,
+                                TextAlign::Center => cx + cw * 0.5,
+                                TextAlign::Left => cx + text_left_pad,
+                            };
+                            let fg = cell_color
+                                .or(if is_link {
+                                    Some(pal.accent_hover)
+                                } else {
+                                    None
+                                })
+                                .or(custom_row_color)
+                                .unwrap_or(if ci == 0 || col_name_lc.contains("message") {
+                                    pal.text
+                                } else {
+                                    pal.text_muted
+                                });
+                            push_text(
+                                &mut body_cmds,
+                                &display_cell,
+                                tx,
+                                y + row_h * 0.5,
+                                12.0,
+                                weight,
+                                fg,
+                                align,
+                                None,
+                                fam,
+                            );
+                            if is_link && !display_cell.is_empty() {
+                                let lw = ctx.text_measurer.cursor_x_for_byte(
+                                    &display_cell,
+                                    display_cell.len(),
+                                    fam,
+                                    12.0,
+                                    weight,
+                                );
+                                let ux0 = match align {
+                                    TextAlign::Right => tx - lw,
+                                    TextAlign::Center => tx - lw * 0.5,
+                                    TextAlign::Left => tx,
+                                };
+                                body_cmds.push(DisplayCmd::DrawLine {
+                                    x1: ux0,
+                                    y1: y + row_h * 0.5 + 7.0,
+                                    x2: (ux0 + lw).min(cx + cw - 6.0),
+                                    y2: y + row_h * 0.5 + 7.0,
+                                    stroke: StrokeStyle {
+                                        color: fg,
+                                        width: 1.0,
+                                    },
+                                });
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                // Legacy pipe-delimited string row path (zero-clone borrow)
+                let Some(row_cow) = prop_list_item_str(ctx.props, "rows", src_idx) else {
+                    continue;
+                };
+                let row_str = row_cow.as_ref();
+                let (_, cells_str) = Self::split_row_id(row_str);
                 for (ci, raw_cell) in cells_str.split('|').take(col_count).enumerate() {
                     let cell = raw_cell.trim();
                     let cw = col_widths[ci];
@@ -4198,11 +5652,8 @@ impl WidgetPaintProvider for TableViewWidget {
             return true;
         }
         let row_h = prop_f32(ctx.props, "row").unwrap_or(26.0).max(18.0);
-        let scroll_y = ctx
-            .state
-            .get("scroll_y")
-            .and_then(TypedValue::as_f64)
-            .unwrap_or(0.0) as f32;
+        let body_h = (ctx.rect.h - header_h).max(1.0);
+        let scroll_y = Self::effective_scroll_y(ctx.props, ctx.state, row_count, row_h, body_h);
         let sort_col = ctx
             .state
             .get("sort_col")
@@ -4218,41 +5669,117 @@ impl WidgetPaintProvider for TableViewWidget {
             .unwrap_or(true);
         let ri = (((y - (ctx.rect.y + header_h) + scroll_y).max(0.0)) / row_h).floor() as usize;
         if ri < row_count {
-            let src_idx =
-                Self::sorted_indices(ctx.author_id, ctx.props, row_count, sort_col, sort_asc)
-                    .map(|p| p[ri])
-                    .unwrap_or(ri);
-            if let Some(row_cow) = prop_list_item_str(ctx.props, "rows", src_idx) {
-                let (row_id, _) = Self::split_row_id(&row_cow);
-                let id_owned = row_id.to_string();
-                ctx.state
-                    .insert("value".into(), TypedValue::String(id_owned.clone()));
-                ctx.propose_bind_write(TypedValue::String(id_owned));
-                if button == PointerButton::Right {
-                    if let Ok(act) = ActionRef::parse("context_menu") {
-                        ctx.emitted_actions.push(act);
-                    }
+            let perm =
+                Self::sorted_indices(ctx.author_id, ctx.props, row_count, sort_col, sort_asc);
+            let src_idx = perm.as_ref().map(|p| p[ri]).unwrap_or(ri);
+            let id_owned = Self::row_stable_id(ctx.props, src_idx).into_owned();
+            // Multi-select support (`C1`): Ctrl+Click toggle, Shift+Click range
+            let multi = prop_bool(ctx.props, "multi_select").unwrap_or(false);
+            let mut sel = Self::selected_ids(ctx.props, ctx.state);
+            if multi && ctx.modifiers.ctrl {
+                if let Some(pos) = sel.iter().position(|s| s == &id_owned) {
+                    sel.remove(pos);
                 } else {
-                    ctx.emit_node_action();
+                    sel.push(id_owned.clone());
                 }
-                ctx.dirty_paint = true;
-                return true;
+            } else if multi && ctx.modifiers.shift {
+                let anchor = ctx
+                    .state
+                    .get("anchor_row")
+                    .and_then(TypedValue::as_f64)
+                    .map(|v| v as usize)
+                    .unwrap_or(ri);
+                let lo = anchor.min(ri);
+                let hi = anchor.max(ri).min(row_count.saturating_sub(1));
+                sel = (lo..=hi)
+                    .map(|r| {
+                        let sidx = perm.as_ref().map(|p| p[r]).unwrap_or(r);
+                        Self::row_stable_id(ctx.props, sidx).into_owned()
+                    })
+                    .collect();
+            } else {
+                sel = vec![id_owned.clone()];
+                ctx.state
+                    .insert("anchor_row".into(), TypedValue::Int(ri as i64));
             }
+            ctx.state
+                .insert("value".into(), TypedValue::String(id_owned.clone()));
+            ctx.state.insert(
+                "selected_ids".into(),
+                TypedValue::List(sel.into_iter().map(TypedValue::String).collect()),
+            );
+            ctx.propose_bind_write(TypedValue::String(id_owned.clone()));
+
+            // Check clickable link / button cell action in structured Record rows (`C1`, `G-12`)
+            if button == PointerButton::Left && !cols.is_empty() {
+                if let Some(TypedValue::Record(rec)) = Self::row_item_at(ctx.props, src_idx) {
+                    if let Some(TypedValue::List(cells)) = rec.get("cells") {
+                        let total_h = row_count as f32 * row_h;
+                        let sb_w = if total_h > body_h { 12.0 } else { 2.0 };
+                        let col_widths =
+                            Self::compute_col_widths(&cols, ctx.props, ctx.rect.w - sb_w - 2.0);
+                        let mut acc_x = ctx.rect.x + 1.0;
+                        let mut clicked_col = None;
+                        for (ci, &cw) in col_widths.iter().enumerate() {
+                            if x >= acc_x && x <= acc_x + cw {
+                                clicked_col = Some(ci);
+                                break;
+                            }
+                            acc_x += cw;
+                        }
+                        if let Some(ci) = clicked_col {
+                            if let Some(TypedValue::Record(cr)) = cells.get(ci) {
+                                let is_clickable = rec_bool(cr, "link").unwrap_or(false)
+                                    || rec_bool(cr, "button").unwrap_or(false)
+                                    || rec_str(cr, "action").is_some();
+                                if is_clickable {
+                                    if let Some(act_str) = rec_str(cr, "action") {
+                                        if let Ok(act) = ActionRef::parse(act_str) {
+                                            ctx.emitted_actions.push(act);
+                                        }
+                                    } else {
+                                        ctx.emitted_actions.push(ActionRef {
+                                            name: "table_cell".into(),
+                                            args: vec![id_owned.clone(), ci.to_string()],
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if button == PointerButton::Right {
+                if let Some(menu_id) = prop_str(ctx.props, "context_menu").filter(|s| !s.is_empty())
+                {
+                    ctx.open_context_menu = Some((menu_id.to_string(), x, y));
+                }
+                ctx.emitted_actions.push(ActionRef {
+                    name: "context_menu".into(),
+                    args: vec![id_owned],
+                });
+            } else {
+                ctx.emit_node_action();
+            }
+            ctx.dirty_paint = true;
+            return true;
         }
         false
     }
 
     fn on_wheel(&self, ctx: &mut WidgetEventCtx<'_>, _dx: f32, dy: f32) -> bool {
-        let cur = ctx
-            .state
-            .get("scroll_y")
-            .and_then(TypedValue::as_f64)
-            .unwrap_or(0.0);
         let rows_len = prop_list_len(ctx.props, "rows");
-        let row_h = prop_f32(ctx.props, "row").unwrap_or(26.0).max(18.0) as f64;
-        let max_s = ((rows_len as f64 * row_h) - (ctx.rect.h as f64 - 28.0)).max(0.0);
+        let row_h = prop_f32(ctx.props, "row").unwrap_or(26.0).max(18.0);
+        let body_h = (ctx.rect.h - 28.0).max(1.0);
+        let cur = Self::effective_scroll_y(ctx.props, ctx.state, rows_len, row_h, body_h) as f64;
+        let max_s = ((rows_len as f64 * row_h as f64) - body_h as f64).max(0.0);
         let next = (cur - dy as f64).clamp(0.0, max_s);
         ctx.state.insert("scroll_y".into(), TypedValue::Float(next));
+        ctx.state.insert(
+            "user_scrolled_up".into(),
+            TypedValue::Bool(next < max_s - 2.0),
+        );
         ctx.dirty_paint = true;
         true
     }
@@ -4701,10 +6228,381 @@ impl WidgetPaintProvider for PropertyGridWidget {
 }
 
 // ============================================================================
-// 13. MenuBar & ContextMenu
+// 13. MenuBar & ContextMenu (Nested Submenus, Separators, Shortcuts, Checkmarks, Disabled — C7/G-47)
 // ============================================================================
 
+#[derive(Debug, Clone)]
+struct MenuItemSpec {
+    label: String,
+    action: Option<String>,
+    shortcut: Option<String>,
+    checked: Option<bool>,
+    disabled: bool,
+    separator: bool,
+    children: Vec<MenuItemSpec>,
+}
+
+impl MenuItemSpec {
+    fn from_typed_value(v: &TypedValue) -> Self {
+        match v {
+            TypedValue::Record(rec) => {
+                let separator = rec_bool(rec, "separator").unwrap_or(false)
+                    || rec_str(rec, "label").is_some_and(|l| l == "---");
+                let label = rec_str(rec, "label")
+                    .or_else(|| rec_str(rec, "text"))
+                    .unwrap_or("")
+                    .to_string();
+                let children = match rec.get("children").or_else(|| rec.get("items")) {
+                    Some(TypedValue::List(list)) => {
+                        list.iter().map(Self::from_typed_value).collect()
+                    }
+                    _ => Vec::new(),
+                };
+                Self {
+                    label,
+                    action: rec_str(rec, "action").map(str::to_string),
+                    shortcut: rec_str(rec, "shortcut").map(str::to_string),
+                    checked: rec_bool(rec, "checked"),
+                    disabled: rec_bool(rec, "disabled").unwrap_or(false),
+                    separator,
+                    children,
+                }
+            }
+            other => {
+                let s = other.as_str().unwrap_or("").trim();
+                Self::from_shorthand(s)
+            }
+        }
+    }
+
+    fn from_shorthand(s: &str) -> Self {
+        if s == "---" || s == "-" {
+            return Self {
+                label: String::new(),
+                action: None,
+                shortcut: None,
+                checked: None,
+                disabled: false,
+                separator: true,
+                children: Vec::new(),
+            };
+        }
+        let mut label = s.to_string();
+        let mut action = None;
+        let mut shortcut = None;
+        let mut checked = None;
+        let mut disabled = false;
+        if s.contains(';') {
+            let mut parts = s.split(';');
+            label = parts.next().unwrap_or("").trim().to_string();
+            for kv in parts {
+                if let Some((k, val)) = kv.split_once('=') {
+                    match k.trim() {
+                        "action" => action = Some(val.trim().to_string()),
+                        "shortcut" => shortcut = Some(val.trim().to_string()),
+                        "checked" => checked = Some(val.trim() == "true"),
+                        "disabled" => disabled = val.trim() == "true",
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Self {
+            label,
+            action,
+            shortcut,
+            checked,
+            disabled,
+            separator: false,
+            children: Vec::new(),
+        }
+    }
+
+    fn row_height(&self) -> f32 {
+        if self.separator {
+            9.0
+        } else {
+            26.0
+        }
+    }
+}
+
+fn parse_menu_items(props: &IndexMap<String, TypedValue>) -> Vec<MenuItemSpec> {
+    if let Some(TypedValue::List(list)) = props.get("menu_items") {
+        return list.iter().map(MenuItemSpec::from_typed_value).collect();
+    }
+    match props.get("options") {
+        Some(TypedValue::List(list)) => list.iter().map(MenuItemSpec::from_typed_value).collect(),
+        Some(TypedValue::String(s)) if !s.is_empty() => s
+            .split('|')
+            .map(|p| MenuItemSpec::from_shorthand(p.trim()))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn menu_panel_size(items: &[MenuItemSpec], measurer: &dyn TextMeasurer) -> (f32, f32) {
+    let mut max_w = 168.0f32;
+    let mut total_h = 8.0f32;
+    for it in items {
+        total_h += it.row_height();
+        if !it.separator {
+            let lw = measurer.cursor_x_for_byte(&it.label, it.label.len(), "sans", 12.5, 400);
+            let sw = it
+                .shortcut
+                .as_deref()
+                .map(|s| measurer.cursor_x_for_byte(s, s.len(), "monospace", 11.0, 400) + 18.0)
+                .unwrap_or(0.0);
+            let sub_w = if it.children.is_empty() { 0.0 } else { 16.0 };
+            max_w = max_w.max(lw + sw + sub_w + 46.0);
+        }
+    }
+    (max_w.min(340.0), total_h.max(24.0))
+}
+
+fn clamp_menu_rect(x: f32, y: f32, w: f32, h: f32, vp_w: f32, vp_h: f32) -> Rect {
+    let cx = if x + w > vp_w {
+        (vp_w - w - 4.0).max(4.0)
+    } else {
+        x.max(4.0)
+    };
+    let cy = if y + h > vp_h {
+        (vp_h - h - 4.0).max(4.0)
+    } else {
+        y.max(4.0)
+    };
+    Rect::new(cx, cy, w, h)
+}
+
+fn parse_hovered_path(state: &IndexMap<String, TypedValue>) -> Vec<usize> {
+    state
+        .get("hovered_path")
+        .and_then(TypedValue::as_str)
+        .map(|s| {
+            s.split(',')
+                .filter_map(|p| p.trim().parse::<usize>().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn format_hovered_path(path: &[usize]) -> String {
+    path.iter()
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Compute cascaded menu panel rects `(panel_rect, items_slice_indices)` for a root menu + open submenus.
+fn collect_open_menu_panels<'a>(
+    root_items: &'a [MenuItemSpec],
+    root_origin: (f32, f32),
+    hovered_path: &[usize],
+    vp_w: f32,
+    vp_h: f32,
+    measurer: &dyn TextMeasurer,
+) -> Vec<(Rect, &'a [MenuItemSpec], Option<usize>)> {
+    let mut panels = Vec::new();
+    if root_items.is_empty() {
+        return panels;
+    }
+    let (rw, rh) = menu_panel_size(root_items, measurer);
+    let mut cur_rect = clamp_menu_rect(root_origin.0, root_origin.1, rw, rh, vp_w, vp_h);
+    let mut cur_items = root_items;
+    for depth in 0..=hovered_path.len() {
+        let hov = hovered_path.get(depth).copied();
+        panels.push((cur_rect, cur_items, hov));
+        let Some(hidx) = hov else { break };
+        let Some(item) = cur_items.get(hidx) else {
+            break;
+        };
+        if item.children.is_empty() || item.disabled {
+            break;
+        }
+        let mut item_y = cur_rect.y + 4.0;
+        for prev in &cur_items[..hidx] {
+            item_y += prev.row_height();
+        }
+        let (sw, sh) = menu_panel_size(&item.children, measurer);
+        let sub_x = if cur_rect.right() + sw <= vp_w {
+            cur_rect.right() - 2.0
+        } else {
+            (cur_rect.x - sw + 2.0).max(4.0)
+        };
+        cur_rect = clamp_menu_rect(sub_x, item_y - 4.0, sw, sh, vp_w, vp_h);
+        cur_items = &item.children;
+    }
+    panels
+}
+
+fn draw_menu_panel(
+    panel_rect: Rect,
+    items: &[MenuItemSpec],
+    hovered_idx: Option<usize>,
+    pal: &WidgetPalette,
+    out: &mut Vec<DisplayCmd>,
+) {
+    push_rect(
+        out,
+        panel_rect,
+        6.0,
+        Some(PaintFill::Solid(pal.surface)),
+        Some(StrokeStyle {
+            color: pal.border_strong,
+            width: 1.0,
+        }),
+        Some(DropShadow {
+            blur: 14.0,
+            color: Color::rgba(0, 0, 0, 165),
+            offset_x: 0.0,
+            offset_y: 6.0,
+        }),
+    );
+    let mut y = panel_rect.y + 4.0;
+    for (idx, it) in items.iter().enumerate() {
+        let rh = it.row_height();
+        if it.separator {
+            out.push(DisplayCmd::DrawLine {
+                x1: panel_rect.x + 8.0,
+                y1: y + rh * 0.5,
+                x2: panel_rect.right() - 8.0,
+                y2: y + rh * 0.5,
+                stroke: StrokeStyle {
+                    color: pal.border,
+                    width: 1.0,
+                },
+            });
+            y += rh;
+            continue;
+        }
+        let rr = Rect::new(panel_rect.x + 3.0, y, panel_rect.w - 6.0, rh);
+        if hovered_idx == Some(idx) && !it.disabled {
+            push_rect(
+                out,
+                rr,
+                4.0,
+                Some(PaintFill::Solid(with_alpha(pal.accent, 145))),
+                None,
+                None,
+            );
+        }
+        let fg = if it.disabled {
+            with_alpha(pal.text_muted, 130)
+        } else {
+            pal.text
+        };
+        if it.checked == Some(true) {
+            push_text(
+                out,
+                "✓",
+                rr.x + 11.0,
+                rr.y + rh * 0.5,
+                12.0,
+                700,
+                if it.disabled { fg } else { pal.accent_hover },
+                TextAlign::Center,
+                None,
+                "sans",
+            );
+        }
+        let sc_w = it
+            .shortcut
+            .as_deref()
+            .map(|s| s.chars().count() as f32 * 6.8 + 14.0)
+            .unwrap_or(0.0);
+        let sub_w = if it.children.is_empty() { 0.0 } else { 14.0 };
+        push_text(
+            out,
+            &it.label,
+            rr.x + 24.0,
+            rr.y + rh * 0.5,
+            12.5,
+            400,
+            fg,
+            TextAlign::Left,
+            Some((rr.w - 30.0 - sc_w - sub_w).max(16.0)),
+            "sans",
+        );
+        if let Some(ref sc) = it.shortcut {
+            push_text(
+                out,
+                sc,
+                rr.right() - 10.0 - sub_w,
+                rr.y + rh * 0.5,
+                11.0,
+                400,
+                if it.disabled { fg } else { pal.text_muted },
+                TextAlign::Right,
+                None,
+                "monospace",
+            );
+        }
+        if !it.children.is_empty() {
+            push_text(
+                out,
+                "▸",
+                rr.right() - 8.0,
+                rr.y + rh * 0.5,
+                11.0,
+                700,
+                pal.text_muted,
+                TextAlign::Center,
+                None,
+                "sans",
+            );
+        }
+        y += rh;
+    }
+}
+
+fn hit_menu_panels<'a>(
+    panels: &[(Rect, &'a [MenuItemSpec], Option<usize>)],
+    x: f32,
+    y: f32,
+) -> Option<(usize, usize, &'a MenuItemSpec)> {
+    // Check deepest submenu first
+    for (depth, (rect, items, _)) in panels.iter().enumerate().rev() {
+        if !rect.contains(x, y) {
+            continue;
+        }
+        let mut cy = rect.y + 4.0;
+        for (idx, it) in items.iter().enumerate() {
+            let rh = it.row_height();
+            if y >= cy && y < cy + rh {
+                return Some((depth, idx, it));
+            }
+            cy += rh;
+        }
+    }
+    None
+}
+
 struct MenuBarWidget;
+
+impl MenuBarWidget {
+    fn top_item_rect(base: Rect, items: &[MenuItemSpec], target_idx: usize) -> Option<Rect> {
+        let mut x = base.x + 8.0;
+        for (idx, item) in items.iter().enumerate() {
+            let item_w = (item.label.chars().count() as f32 * 8.0 + 20.0).max(52.0);
+            let ir = Rect::new(x, base.y + 3.0, item_w, (base.h - 6.0).max(16.0));
+            if idx == target_idx {
+                return Some(ir);
+            }
+            x += item_w + 2.0;
+        }
+        None
+    }
+
+    fn open_menu_idx(state: &IndexMap<String, TypedValue>) -> Option<usize> {
+        if state.get("menu_open") == Some(&TypedValue::Bool(false)) {
+            return None;
+        }
+        state
+            .get("open_menu")
+            .and_then(TypedValue::as_f64)
+            .map(|v| v as usize)
+    }
+}
 
 impl WidgetPaintProvider for MenuBarWidget {
     fn preferred_size(
@@ -4725,6 +6623,92 @@ impl WidgetPaintProvider for MenuBarWidget {
         _state: &IndexMap<String, TypedValue>,
     ) -> Option<&'static str> {
         Some("pointer")
+    }
+
+    fn overlay_hit_shape(
+        &self,
+        rect: Rect,
+        props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+    ) -> Option<Shape> {
+        let open_idx = Self::open_menu_idx(state)?;
+        let items = parse_menu_items(props);
+        let top = items.get(open_idx)?;
+        if top.children.is_empty() {
+            return None;
+        }
+        let ir = Self::top_item_rect(rect, &items, open_idx)?;
+        let vp_w = state
+            .get("__viewport_w")
+            .and_then(TypedValue::as_f64)
+            .unwrap_or(1280.0) as f32;
+        let vp_h = state
+            .get("__viewport_h")
+            .and_then(TypedValue::as_f64)
+            .unwrap_or(720.0) as f32;
+        let hpath = parse_hovered_path(state);
+        let panels = collect_open_menu_panels(
+            &top.children,
+            (ir.x, rect.bottom() + 1.0),
+            &hpath,
+            vp_w,
+            vp_h,
+            &FALLBACK_MEASURER,
+        );
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for (pr, _, _) in panels {
+            min_x = min_x.min(pr.x);
+            min_y = min_y.min(pr.y);
+            max_x = max_x.max(pr.right());
+            max_y = max_y.max(pr.bottom());
+        }
+        if max_x > min_x && max_y > min_y {
+            Some(Shape::rect(min_x, min_y, max_x - min_x, max_y - min_y))
+        } else {
+            None
+        }
+    }
+
+    fn emit_overlay_cmds_ctx(&self, ctx: &WidgetPaintCtx<'_>, out: &mut Vec<DisplayCmd>) {
+        let Some(open_idx) = Self::open_menu_idx(ctx.state) else {
+            return;
+        };
+        let items = parse_menu_items(ctx.props);
+        let Some(top) = items.get(open_idx) else {
+            return;
+        };
+        if top.children.is_empty() {
+            return;
+        }
+        let Some(ir) = Self::top_item_rect(ctx.rect, &items, open_idx) else {
+            return;
+        };
+        let pal = WidgetPalette::for_theme(ctx.theme);
+        let vp_w = ctx
+            .state
+            .get("__viewport_w")
+            .and_then(TypedValue::as_f64)
+            .unwrap_or(1280.0) as f32;
+        let vp_h = ctx
+            .state
+            .get("__viewport_h")
+            .and_then(TypedValue::as_f64)
+            .unwrap_or(720.0) as f32;
+        let hpath = parse_hovered_path(ctx.state);
+        let panels = collect_open_menu_panels(
+            &top.children,
+            (ir.x, ctx.rect.bottom() + 1.0),
+            &hpath,
+            vp_w,
+            vp_h,
+            ctx.text_measurer,
+        );
+        for (pr, pitems, hidx) in panels {
+            draw_menu_panel(pr, pitems, hidx, &pal, out);
+        }
     }
 
     fn emit_display_cmds(
@@ -4775,15 +6759,16 @@ impl WidgetPaintProvider for MenuBarWidget {
                 width: 1.0,
             },
         });
-        let items = prop_string_list(ctx.props, "options");
-        let active_idx = ctx
-            .state
-            .get("active_menu")
-            .and_then(TypedValue::as_f64)
-            .map(|v| v as usize);
+        let items = parse_menu_items(ctx.props);
+        let active_idx = Self::open_menu_idx(ctx.state).or_else(|| {
+            ctx.state
+                .get("active_menu")
+                .and_then(TypedValue::as_f64)
+                .map(|v| v as usize)
+        });
         let mut x = ctx.rect.x + 8.0;
         for (idx, item) in items.iter().enumerate() {
-            let item_w = (item.chars().count() as f32 * 8.0 + 20.0).max(52.0);
+            let item_w = (item.label.chars().count() as f32 * 8.0 + 20.0).max(52.0);
             let ir = Rect::new(x, ctx.rect.y + 3.0, item_w, (ctx.rect.h - 6.0).max(16.0));
             if active_idx == Some(idx) {
                 push_rect(
@@ -4797,12 +6782,16 @@ impl WidgetPaintProvider for MenuBarWidget {
             }
             push_text(
                 out,
-                item,
+                &item.label,
                 ir.x + ir.w * 0.5,
                 ir.y + ir.h * 0.5,
                 12.5,
                 500,
-                pal.text,
+                if item.disabled {
+                    pal.text_muted
+                } else {
+                    pal.text
+                },
                 TextAlign::Center,
                 None,
                 "sans",
@@ -4817,23 +6806,134 @@ impl WidgetPaintProvider for MenuBarWidget {
         kind: &str,
         button: PointerButton,
         x: f32,
-        _y: f32,
+        y: f32,
     ) -> bool {
+        let items = parse_menu_items(ctx.props);
+        let open_idx = Self::open_menu_idx(ctx.state);
+
+        if kind == "pointermove" {
+            if let Some(oidx) = open_idx {
+                // Hover-switch between top-level menus while open (`C7`)
+                if y >= ctx.rect.y && y <= ctx.rect.bottom() {
+                    let mut cur_x = ctx.rect.x + 8.0;
+                    for (idx, item) in items.iter().enumerate() {
+                        let item_w = (item.label.chars().count() as f32 * 8.0 + 20.0).max(52.0);
+                        if x >= cur_x && x <= cur_x + item_w && idx != oidx && !item.disabled {
+                            ctx.state
+                                .insert("open_menu".into(), TypedValue::Int(idx as i64));
+                            ctx.state
+                                .insert("active_menu".into(), TypedValue::Int(idx as i64));
+                            ctx.state.shift_remove("hovered_path");
+                            ctx.dirty_paint = true;
+                            return true;
+                        }
+                        cur_x += item_w + 2.0;
+                    }
+                }
+                if let (Some(top), Some(ir)) =
+                    (items.get(oidx), Self::top_item_rect(ctx.rect, &items, oidx))
+                {
+                    let hpath = parse_hovered_path(ctx.state);
+                    let panels = collect_open_menu_panels(
+                        &top.children,
+                        (ir.x, ctx.rect.bottom() + 1.0),
+                        &hpath,
+                        ctx.viewport.w,
+                        ctx.viewport.h,
+                        ctx.text_measurer,
+                    );
+                    if let Some((depth, idx, _)) = hit_menu_panels(&panels, x, y) {
+                        let mut next_path = hpath.into_iter().take(depth).collect::<Vec<_>>();
+                        next_path.push(idx);
+                        ctx.state.insert(
+                            "hovered_path".into(),
+                            TypedValue::String(format_hovered_path(&next_path)),
+                        );
+                        ctx.dirty_paint = true;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
         if button == PointerButton::Left && kind == "pointerup" && ctx.press_matched {
-            let items = prop_string_list(ctx.props, "options");
+            // Check open dropdown / nested submenu item click first
+            if let Some(oidx) = open_idx {
+                if let (Some(top), Some(ir)) =
+                    (items.get(oidx), Self::top_item_rect(ctx.rect, &items, oidx))
+                {
+                    let hpath = parse_hovered_path(ctx.state);
+                    let panels = collect_open_menu_panels(
+                        &top.children,
+                        (ir.x, ctx.rect.bottom() + 1.0),
+                        &hpath,
+                        ctx.viewport.w,
+                        ctx.viewport.h,
+                        ctx.text_measurer,
+                    );
+                    if let Some((depth, idx, item)) = hit_menu_panels(&panels, x, y) {
+                        if item.separator || item.disabled {
+                            return true;
+                        }
+                        if !item.children.is_empty() {
+                            let mut next_path = hpath.into_iter().take(depth).collect::<Vec<_>>();
+                            next_path.push(idx);
+                            ctx.state.insert(
+                                "hovered_path".into(),
+                                TypedValue::String(format_hovered_path(&next_path)),
+                            );
+                            ctx.dirty_paint = true;
+                            return true;
+                        }
+                        ctx.state.shift_remove("open_menu");
+                        ctx.state
+                            .insert("menu_open".into(), TypedValue::Bool(false));
+                        ctx.state.shift_remove("hovered_path");
+                        ctx.propose_bind_write(TypedValue::String(item.label.clone()));
+                        let act_str = item
+                            .action
+                            .clone()
+                            .unwrap_or_else(|| format!("menu:{}", item.label.to_ascii_lowercase()));
+                        if let Ok(act) = ActionRef::parse(&act_str) {
+                            ctx.emitted_actions.push(act);
+                        }
+                        ctx.emit_node_action();
+                        ctx.dirty_paint = true;
+                        return true;
+                    }
+                }
+            }
+            // Top-level bar click
             let mut cur_x = ctx.rect.x + 8.0;
             for (idx, item) in items.iter().enumerate() {
-                let item_w = (item.chars().count() as f32 * 8.0 + 20.0).max(52.0);
-                if x >= cur_x && x <= cur_x + item_w {
+                let item_w = (item.label.chars().count() as f32 * 8.0 + 20.0).max(52.0);
+                if x >= cur_x && x <= cur_x + item_w && !item.disabled {
+                    if !item.children.is_empty() {
+                        if open_idx == Some(idx) {
+                            ctx.state.shift_remove("open_menu");
+                            ctx.state
+                                .insert("menu_open".into(), TypedValue::Bool(false));
+                        } else {
+                            ctx.state
+                                .insert("open_menu".into(), TypedValue::Int(idx as i64));
+                            ctx.state.insert("menu_open".into(), TypedValue::Bool(true));
+                        }
+                        ctx.state.shift_remove("hovered_path");
+                    }
                     ctx.state
                         .insert("active_menu".into(), TypedValue::Int(idx as i64));
-                    ctx.propose_bind_write(TypedValue::String(item.clone()));
-                    if let Ok(act) =
-                        ActionRef::parse(&format!("menu:{}", item.to_ascii_lowercase()))
-                    {
-                        ctx.emitted_actions.push(act);
+                    ctx.propose_bind_write(TypedValue::String(item.label.clone()));
+                    if item.children.is_empty() {
+                        let act_str = item
+                            .action
+                            .clone()
+                            .unwrap_or_else(|| format!("menu:{}", item.label.to_ascii_lowercase()));
+                        if let Ok(act) = ActionRef::parse(&act_str) {
+                            ctx.emitted_actions.push(act);
+                        }
+                        ctx.emit_node_action();
                     }
-                    ctx.emit_node_action();
                     ctx.dirty_paint = true;
                     return true;
                 }
@@ -4846,14 +6946,59 @@ impl WidgetPaintProvider for MenuBarWidget {
 
 struct ContextMenuWidget;
 
+impl ContextMenuWidget {
+    fn is_popup_mode(
+        props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+    ) -> bool {
+        props.contains_key("open")
+            || props.contains_key("popup_x")
+            || state.contains_key("open")
+            || state.contains_key("popup_x")
+    }
+
+    fn is_open(props: &IndexMap<String, TypedValue>, state: &IndexMap<String, TypedValue>) -> bool {
+        if let Some(TypedValue::Bool(b)) = state.get("open") {
+            return *b;
+        }
+        if let Some(b) = prop_bool(props, "open") {
+            return b;
+        }
+        !Self::is_popup_mode(props, state)
+    }
+
+    fn popup_origin(
+        rect: Rect,
+        props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+    ) -> (f32, f32) {
+        let px = state
+            .get("popup_x")
+            .and_then(TypedValue::as_f64)
+            .or_else(|| props.get("popup_x").and_then(TypedValue::as_f64))
+            .map(|v| v as f32)
+            .unwrap_or(rect.x);
+        let py = state
+            .get("popup_y")
+            .and_then(TypedValue::as_f64)
+            .or_else(|| props.get("popup_y").and_then(TypedValue::as_f64))
+            .map(|v| v as f32)
+            .unwrap_or(rect.y);
+        (px, py)
+    }
+}
+
 impl WidgetPaintProvider for ContextMenuWidget {
     fn preferred_size(
         &self,
         props: &IndexMap<String, TypedValue>,
-        _state: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
     ) -> Option<(f32, f32)> {
-        let count = prop_string_list(props, "options").len().max(1);
-        Some((176.0, count as f32 * 28.0 + 10.0))
+        if Self::is_popup_mode(props, state) {
+            return Some((0.0, 0.0));
+        }
+        let items = parse_menu_items(props);
+        Some(menu_panel_size(&items, &FALLBACK_MEASURER))
     }
 
     fn is_focusable(&self) -> bool {
@@ -4870,6 +7015,76 @@ impl WidgetPaintProvider for ContextMenuWidget {
         _state: &IndexMap<String, TypedValue>,
     ) -> Option<&'static str> {
         Some("pointer")
+    }
+
+    fn overlay_hit_shape(
+        &self,
+        rect: Rect,
+        props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+    ) -> Option<Shape> {
+        if !Self::is_open(props, state) {
+            return None;
+        }
+        let items = parse_menu_items(props);
+        if items.is_empty() {
+            return None;
+        }
+        let vp_w = state
+            .get("__viewport_w")
+            .and_then(TypedValue::as_f64)
+            .unwrap_or(1280.0) as f32;
+        let vp_h = state
+            .get("__viewport_h")
+            .and_then(TypedValue::as_f64)
+            .unwrap_or(720.0) as f32;
+        let hpath = parse_hovered_path(state);
+        let origin = Self::popup_origin(rect, props, state);
+        let panels =
+            collect_open_menu_panels(&items, origin, &hpath, vp_w, vp_h, &FALLBACK_MEASURER);
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for (pr, _, _) in panels {
+            min_x = min_x.min(pr.x);
+            min_y = min_y.min(pr.y);
+            max_x = max_x.max(pr.right());
+            max_y = max_y.max(pr.bottom());
+        }
+        if max_x > min_x && max_y > min_y {
+            Some(Shape::rect(min_x, min_y, max_x - min_x, max_y - min_y))
+        } else {
+            None
+        }
+    }
+
+    fn emit_overlay_cmds_ctx(&self, ctx: &WidgetPaintCtx<'_>, out: &mut Vec<DisplayCmd>) {
+        if !Self::is_open(ctx.props, ctx.state) {
+            return;
+        }
+        let items = parse_menu_items(ctx.props);
+        if items.is_empty() {
+            return;
+        }
+        let pal = WidgetPalette::for_theme(ctx.theme);
+        let vp_w = ctx
+            .state
+            .get("__viewport_w")
+            .and_then(TypedValue::as_f64)
+            .unwrap_or(1280.0) as f32;
+        let vp_h = ctx
+            .state
+            .get("__viewport_h")
+            .and_then(TypedValue::as_f64)
+            .unwrap_or(720.0) as f32;
+        let hpath = parse_hovered_path(ctx.state);
+        let origin = Self::popup_origin(ctx.rect, ctx.props, ctx.state);
+        let panels =
+            collect_open_menu_panels(&items, origin, &hpath, vp_w, vp_h, ctx.text_measurer);
+        for (pr, pitems, hidx) in panels {
+            draw_menu_panel(pr, pitems, hidx, &pal, out);
+        }
     }
 
     fn emit_display_cmds(
@@ -4898,40 +7113,8 @@ impl WidgetPaintProvider for ContextMenuWidget {
         self.emit_display_cmds_ctx(&ctx, out);
     }
 
-    fn emit_display_cmds_ctx(&self, ctx: &WidgetPaintCtx<'_>, out: &mut Vec<DisplayCmd>) {
-        let pal = WidgetPalette::for_theme(ctx.theme);
-        push_rect(
-            out,
-            ctx.rect,
-            6.0,
-            Some(PaintFill::Solid(pal.surface)),
-            Some(StrokeStyle {
-                color: pal.border_strong,
-                width: 1.0,
-            }),
-            Some(DropShadow {
-                blur: 14.0,
-                color: Color::rgba(0, 0, 0, 160),
-                offset_x: 0.0,
-                offset_y: 6.0,
-            }),
-        );
-        let items = prop_string_list(ctx.props, "options");
-        for (idx, item) in items.iter().enumerate() {
-            let y = ctx.rect.y + 5.0 + idx as f32 * 28.0;
-            push_text(
-                out,
-                item,
-                ctx.rect.x + 14.0,
-                y + 14.0,
-                12.5,
-                400,
-                pal.text,
-                TextAlign::Left,
-                Some((ctx.rect.w - 24.0).max(8.0)),
-                "sans",
-            );
-        }
+    fn emit_display_cmds_ctx(&self, _ctx: &WidgetPaintCtx<'_>, _out: &mut Vec<DisplayCmd>) {
+        // Painted cleanly in top overlay pass (`emit_overlay_cmds_ctx`) so menus float above siblings!
     }
 
     fn on_pointer_event(
@@ -4939,17 +7122,61 @@ impl WidgetPaintProvider for ContextMenuWidget {
         ctx: &mut WidgetEventCtx<'_>,
         kind: &str,
         button: PointerButton,
-        _x: f32,
+        x: f32,
         y: f32,
     ) -> bool {
+        if !Self::is_open(ctx.props, ctx.state) {
+            return false;
+        }
+        let items = parse_menu_items(ctx.props);
+        let hpath = parse_hovered_path(ctx.state);
+        let origin = Self::popup_origin(ctx.rect, ctx.props, ctx.state);
+        let panels = collect_open_menu_panels(
+            &items,
+            origin,
+            &hpath,
+            ctx.viewport.w,
+            ctx.viewport.h,
+            ctx.text_measurer,
+        );
+        if kind == "pointermove" {
+            if let Some((depth, idx, _)) = hit_menu_panels(&panels, x, y) {
+                let mut next_path = hpath.into_iter().take(depth).collect::<Vec<_>>();
+                next_path.push(idx);
+                ctx.state.insert(
+                    "hovered_path".into(),
+                    TypedValue::String(format_hovered_path(&next_path)),
+                );
+                ctx.dirty_paint = true;
+                return true;
+            }
+            return false;
+        }
         if button == PointerButton::Left && kind == "pointerup" && ctx.press_matched {
-            let items = prop_string_list(ctx.props, "options");
-            let idx = (((y - ctx.rect.y - 5.0).max(0.0)) / 28.0).floor() as usize;
-            if let Some(chosen) = items.get(idx) {
-                ctx.propose_bind_write(TypedValue::String(chosen.clone()));
-                if let Ok(act) =
-                    ActionRef::parse(&format!("context:{}", chosen.to_ascii_lowercase()))
-                {
+            if let Some((depth, idx, chosen)) = hit_menu_panels(&panels, x, y) {
+                if chosen.separator || chosen.disabled {
+                    return true;
+                }
+                if !chosen.children.is_empty() {
+                    let mut next_path = hpath.into_iter().take(depth).collect::<Vec<_>>();
+                    next_path.push(idx);
+                    ctx.state.insert(
+                        "hovered_path".into(),
+                        TypedValue::String(format_hovered_path(&next_path)),
+                    );
+                    ctx.dirty_paint = true;
+                    return true;
+                }
+                if Self::is_popup_mode(ctx.props, ctx.state) {
+                    ctx.state.insert("open".into(), TypedValue::Bool(false));
+                }
+                ctx.state.shift_remove("hovered_path");
+                ctx.propose_bind_write(TypedValue::String(chosen.label.clone()));
+                let act_str = chosen
+                    .action
+                    .clone()
+                    .unwrap_or_else(|| format!("context:{}", chosen.label.to_ascii_lowercase()));
+                if let Ok(act) = ActionRef::parse(&act_str) {
                     ctx.emitted_actions.push(act);
                 }
                 ctx.emit_node_action();
@@ -4959,27 +7186,628 @@ impl WidgetPaintProvider for ContextMenuWidget {
         }
         kind == "pointerdown"
     }
+
+    fn on_key(&self, ctx: &mut WidgetEventCtx<'_>, key: &UiKeyEvent) -> bool {
+        if key.key == "Escape" && Self::is_open(ctx.props, ctx.state) {
+            ctx.state.insert("open".into(), TypedValue::Bool(false));
+            ctx.state.shift_remove("hovered_path");
+            ctx.dirty_paint = true;
+            return true;
+        }
+        false
+    }
 }
 
 // ============================================================================
-// 14. Dock / TabGroup / Tabs
+// 13b. Interactive DockWidget (Backed by DockController — C6/G-46)
 // ============================================================================
+
+struct DockWidget;
+
+impl DockWidget {
+    const STRIP_H: f32 = 28.0;
+
+    fn load_controller(
+        props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+    ) -> crate::DockController {
+        if let Some(TypedValue::String(js)) = state.get("dock_json") {
+            if let Ok(ctrl) = crate::DockController::from_json(js) {
+                return ctrl;
+            }
+        }
+        if let Some(js) = prop_str(props, "dock_layout").or_else(|| prop_str(props, "value")) {
+            if let Ok(ctrl) = crate::DockController::from_json(js) {
+                return ctrl;
+            }
+        }
+        crate::DockController::studio_default()
+    }
+
+    fn save_controller(
+        ctrl: &crate::DockController,
+        ctx: &mut WidgetEventCtx<'_>,
+        emit_change: bool,
+    ) {
+        if let Ok(js) = ctrl.to_json() {
+            ctx.state
+                .insert("dock_json".into(), TypedValue::String(js.clone()));
+            ctx.propose_bind_write(TypedValue::String(js));
+            if emit_change {
+                ctx.emitted_actions.push(ActionRef {
+                    name: "dock_change".into(),
+                    args: Vec::new(),
+                });
+                ctx.emit_node_action();
+            }
+            ctx.dirty_layout = true;
+            ctx.dirty_paint = true;
+        }
+    }
+
+    fn tab_width(pane_id: &str, closable: bool, measurer: &dyn TextMeasurer) -> f32 {
+        let base = measurer.cursor_x_for_byte(pane_id, pane_id.len(), "sans", 11.5, 600) + 22.0;
+        (base + if closable { 16.0 } else { 0.0 }).clamp(64.0, 170.0)
+    }
+
+    fn parse_split_path(s: &str) -> Vec<u8> {
+        if s.is_empty() {
+            return Vec::new();
+        }
+        s.split(',')
+            .filter_map(|p| p.trim().parse::<u8>().ok())
+            .collect()
+    }
+}
+
+impl WidgetPaintProvider for DockWidget {
+    fn preferred_size(
+        &self,
+        _props: &IndexMap<String, TypedValue>,
+        _state: &IndexMap<String, TypedValue>,
+    ) -> Option<(f32, f32)> {
+        Some((640.0, 400.0))
+    }
+
+    fn is_focusable(&self) -> bool {
+        true
+    }
+
+    fn accessible_role(&self) -> Option<&'static str> {
+        Some("group")
+    }
+
+    fn layout_children_override(
+        &self,
+        rect: Rect,
+        props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+        child_ids: &[String],
+    ) -> Option<IndexMap<String, Option<Rect>>> {
+        let ctrl = Self::load_controller(props, state);
+        let (groups, _) = ctrl.compute_layout_parts(rect, Self::STRIP_H);
+        let mut active_rects: IndexMap<String, Rect> = IndexMap::new();
+        for g in &groups {
+            active_rects.insert(g.active_pane.clone(), g.content_rect);
+        }
+        let mut out = IndexMap::with_capacity(child_ids.len());
+        for cid in child_ids {
+            out.insert(cid.clone(), active_rects.get(cid).copied());
+        }
+        Some(out)
+    }
+
+    fn emit_display_cmds(
+        &self,
+        rect: Rect,
+        props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+        out: &mut Vec<DisplayCmd>,
+    ) {
+        let ctx = WidgetPaintCtx {
+            author_id: "",
+            kind: "Dock",
+            rect,
+            props,
+            state,
+            hovered: false,
+            pressed: false,
+            focused: false,
+            focus_visible: false,
+            disabled: false,
+            theme: "Studio",
+            elapsed_time_s: 0.0,
+            ime_preedit: "",
+            text_measurer: &FALLBACK_MEASURER,
+        };
+        self.emit_display_cmds_ctx(&ctx, out);
+    }
+
+    fn emit_display_cmds_ctx(&self, ctx: &WidgetPaintCtx<'_>, out: &mut Vec<DisplayCmd>) {
+        let pal = WidgetPalette::for_theme(ctx.theme);
+        let ctrl = Self::load_controller(ctx.props, ctx.state);
+        let closable = prop_bool(ctx.props, "closable").unwrap_or(true);
+        let (groups, splitters) = ctrl.compute_layout_parts(ctx.rect, Self::STRIP_H);
+
+        for sp in &splitters {
+            push_rect(
+                out,
+                sp.rect,
+                0.0,
+                Some(PaintFill::Solid(pal.border)),
+                None,
+                None,
+            );
+        }
+
+        for g in &groups {
+            let is_transparent = ctrl.transparent_panes.contains(&g.active_pane);
+            // Pane outer frame (leave content transparent for 3D swapchain ViewportHole panes!)
+            if is_transparent {
+                out.push(DisplayCmd::ViewportHole {
+                    id: format!("dock_hole:{}", g.active_pane),
+                    rect: g.content_rect,
+                });
+                push_rect(
+                    out,
+                    g.group_bounds,
+                    0.0,
+                    None,
+                    Some(StrokeStyle {
+                        color: pal.border,
+                        width: 1.0,
+                    }),
+                    None,
+                );
+            } else {
+                push_rect(
+                    out,
+                    g.group_bounds,
+                    0.0,
+                    Some(PaintFill::Solid(pal.surface)),
+                    Some(StrokeStyle {
+                        color: pal.border,
+                        width: 1.0,
+                    }),
+                    None,
+                );
+            }
+            // Tab strip bar
+            push_rect(
+                out,
+                g.strip_rect,
+                0.0,
+                Some(PaintFill::Solid(pal.bg)),
+                None,
+                None,
+            );
+            out.push(DisplayCmd::DrawLine {
+                x1: g.strip_rect.x,
+                y1: g.strip_rect.bottom(),
+                x2: g.strip_rect.right(),
+                y2: g.strip_rect.bottom(),
+                stroke: StrokeStyle {
+                    color: pal.border,
+                    width: 1.0,
+                },
+            });
+
+            let mut tx = g.strip_rect.x + 3.0;
+            let overflow_reserve = 26.0;
+            let mut overflowed = false;
+            for (ti, pane_id) in g.panes.iter().enumerate() {
+                let tw = Self::tab_width(pane_id, closable, ctx.text_measurer);
+                if tx + tw > g.strip_rect.right() - overflow_reserve && ti > 0 {
+                    overflowed = true;
+                    break;
+                }
+                let tr = Rect::new(
+                    tx,
+                    g.strip_rect.y + 3.0,
+                    tw,
+                    (g.strip_rect.h - 3.0).max(16.0),
+                );
+                let is_act = ti == g.selected;
+                if is_act {
+                    push_rect(
+                        out,
+                        tr,
+                        4.0,
+                        Some(PaintFill::Solid(pal.surface)),
+                        None,
+                        None,
+                    );
+                    push_rect(
+                        out,
+                        Rect::new(tr.x + 2.0, tr.y, (tr.w - 4.0).max(4.0), 2.0),
+                        1.0,
+                        Some(PaintFill::Solid(pal.accent)),
+                        None,
+                        None,
+                    );
+                }
+                let text_w = (tr.w - if closable { 22.0 } else { 10.0 }).max(12.0);
+                push_text(
+                    out,
+                    pane_id,
+                    tr.x + 8.0,
+                    tr.y + tr.h * 0.5,
+                    11.5,
+                    if is_act { 600 } else { 400 },
+                    if is_act { pal.text } else { pal.text_muted },
+                    TextAlign::Left,
+                    Some(text_w),
+                    "sans",
+                );
+                if closable {
+                    push_text(
+                        out,
+                        "×",
+                        tr.right() - 10.0,
+                        tr.y + tr.h * 0.5,
+                        11.5,
+                        700,
+                        pal.text_muted,
+                        TextAlign::Center,
+                        None,
+                        "sans",
+                    );
+                }
+                tx += tw + 2.0;
+            }
+            if overflowed {
+                let ov_r = Rect::new(
+                    g.strip_rect.right() - 24.0,
+                    g.strip_rect.y + 4.0,
+                    20.0,
+                    (g.strip_rect.h - 8.0).max(14.0),
+                );
+                push_rect(
+                    out,
+                    ov_r,
+                    3.0,
+                    Some(PaintFill::Solid(pal.surface_alt)),
+                    None,
+                    None,
+                );
+                push_text(
+                    out,
+                    "…",
+                    ov_r.x + ov_r.w * 0.5,
+                    ov_r.y + ov_r.h * 0.5,
+                    12.0,
+                    700,
+                    pal.text,
+                    TextAlign::Center,
+                    None,
+                    "sans",
+                );
+            }
+        }
+    }
+
+    fn emit_overlay_cmds_ctx(&self, ctx: &WidgetPaintCtx<'_>, out: &mut Vec<DisplayCmd>) {
+        if let (Some(hl_x), Some(hl_y), Some(hl_w), Some(hl_h)) = (
+            ctx.state.get("dock_hl_x").and_then(TypedValue::as_f64),
+            ctx.state.get("dock_hl_y").and_then(TypedValue::as_f64),
+            ctx.state.get("dock_hl_w").and_then(TypedValue::as_f64),
+            ctx.state.get("dock_hl_h").and_then(TypedValue::as_f64),
+        ) {
+            let pal = WidgetPalette::for_theme(ctx.theme);
+            push_rect(
+                out,
+                Rect::new(hl_x as f32, hl_y as f32, hl_w as f32, hl_h as f32),
+                4.0,
+                Some(PaintFill::Solid(with_alpha(pal.accent, 64))),
+                Some(StrokeStyle {
+                    color: pal.accent_hover,
+                    width: 2.0,
+                }),
+                None,
+            );
+        }
+    }
+
+    fn overlay_hit_shape(
+        &self,
+        _rect: Rect,
+        _props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+    ) -> Option<Shape> {
+        if state.contains_key("dock_hl_x") {
+            Some(Shape::rect(0.0, 0.0, 0.0, 0.0))
+        } else {
+            None
+        }
+    }
+
+    fn on_pointer_event(
+        &self,
+        ctx: &mut WidgetEventCtx<'_>,
+        kind: &str,
+        button: PointerButton,
+        x: f32,
+        y: f32,
+    ) -> bool {
+        let mut ctrl = Self::load_controller(ctx.props, ctx.state);
+        let closable = prop_bool(ctx.props, "closable").unwrap_or(true);
+        let (groups, splitters) = ctrl.compute_layout_parts(ctx.rect, Self::STRIP_H);
+
+        match kind {
+            "pointerdown" if button == PointerButton::Left => {
+                // 1. Check splitters first (with generous 4px grab margin)
+                for sp in &splitters {
+                    let hit = Rect::new(
+                        sp.rect.x - 2.0,
+                        sp.rect.y - 2.0,
+                        sp.rect.w + 4.0,
+                        sp.rect.h + 4.0,
+                    );
+                    if hit.contains(x, y) {
+                        let path_str = sp
+                            .path
+                            .iter()
+                            .map(|b| b.to_string())
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        ctx.state
+                            .insert("drag_split_path".into(), TypedValue::String(path_str));
+                        ctx.request_capture = Some(true);
+                        ctx.dirty_paint = true;
+                        return true;
+                    }
+                }
+                // 2. Check tab strips (select / close / start tab drag)
+                for g in &groups {
+                    if !g.strip_rect.contains(x, y) {
+                        continue;
+                    }
+                    let mut tx = g.strip_rect.x + 3.0;
+                    for pane_id in &g.panes {
+                        let tw = Self::tab_width(pane_id, closable, ctx.text_measurer);
+                        if x >= tx && x <= tx + tw {
+                            if closable && x >= tx + tw - 18.0 {
+                                ctx.state.insert(
+                                    "pending_close_pane".into(),
+                                    TypedValue::String(pane_id.clone()),
+                                );
+                                return true;
+                            }
+                            if ctrl.select_tab(pane_id) {
+                                Self::save_controller(&ctrl, ctx, false);
+                                ctx.emitted_actions.push(ActionRef {
+                                    name: "dock_select".into(),
+                                    args: vec![pane_id.clone()],
+                                });
+                            }
+                            ctx.state
+                                .insert("drag_pane".into(), TypedValue::String(pane_id.clone()));
+                            ctx.state
+                                .insert("drag_pane_x0".into(), TypedValue::Float(x as f64));
+                            ctx.state
+                                .insert("drag_pane_y0".into(), TypedValue::Float(y as f64));
+                            ctx.request_capture = Some(true);
+                            return true;
+                        }
+                        tx += tw + 2.0;
+                    }
+                }
+                false
+            }
+            "pointermove" => {
+                if let Some(path_str) = ctx
+                    .state
+                    .get("drag_split_path")
+                    .and_then(TypedValue::as_str)
+                    .map(str::to_string)
+                {
+                    let sp_path = Self::parse_split_path(&path_str);
+                    if let Some(sp) = splitters.iter().find(|s| s.path == sp_path) {
+                        let ratio = match sp.axis {
+                            crate::SplitAxis::Horizontal => {
+                                (x - sp.parent_bounds.x) / sp.parent_bounds.w.max(1.0)
+                            }
+                            crate::SplitAxis::Vertical => {
+                                (y - sp.parent_bounds.y) / sp.parent_bounds.h.max(1.0)
+                            }
+                        };
+                        if ctrl.set_split_ratio_at_path(&sp_path, ratio) {
+                            Self::save_controller(&ctrl, ctx, false);
+                        }
+                    }
+                    return true;
+                }
+                if let Some(pane_id) = ctx
+                    .state
+                    .get("drag_pane")
+                    .and_then(TypedValue::as_str)
+                    .map(str::to_string)
+                {
+                    let x0 = ctx
+                        .state
+                        .get("drag_pane_x0")
+                        .and_then(TypedValue::as_f64)
+                        .unwrap_or(x as f64) as f32;
+                    let y0 = ctx
+                        .state
+                        .get("drag_pane_y0")
+                        .and_then(TypedValue::as_f64)
+                        .unwrap_or(y as f64) as f32;
+                    if (x - x0).hypot(y - y0) >= 6.0 {
+                        if let Some((target, zone, hl)) =
+                            ctrl.hit_drop_zone(x, y, ctx.rect, Self::STRIP_H)
+                        {
+                            if target != pane_id {
+                                ctx.state
+                                    .insert("dock_target".into(), TypedValue::String(target));
+                                ctx.state.insert(
+                                    "dock_zone".into(),
+                                    TypedValue::String(format!("{zone:?}")),
+                                );
+                                ctx.state
+                                    .insert("dock_hl_x".into(), TypedValue::Float(hl.x as f64));
+                                ctx.state
+                                    .insert("dock_hl_y".into(), TypedValue::Float(hl.y as f64));
+                                ctx.state
+                                    .insert("dock_hl_w".into(), TypedValue::Float(hl.w as f64));
+                                ctx.state
+                                    .insert("dock_hl_h".into(), TypedValue::Float(hl.h as f64));
+                                ctx.dirty_paint = true;
+                                return true;
+                            }
+                        }
+                    }
+                }
+                false
+            }
+            "pointerup" => {
+                ctx.request_capture = Some(false);
+                if ctx.state.shift_remove("drag_split_path").is_some() {
+                    Self::save_controller(&ctrl, ctx, true);
+                    return true;
+                }
+                if let Some(close_id) = ctx
+                    .state
+                    .shift_remove("pending_close_pane")
+                    .and_then(|v| v.as_str().map(str::to_string))
+                {
+                    if ctrl.close_pane(&close_id).unwrap_or(false) {
+                        Self::save_controller(&ctrl, ctx, true);
+                        ctx.emitted_actions.push(ActionRef {
+                            name: "dock_close".into(),
+                            args: vec![close_id],
+                        });
+                    }
+                    return true;
+                }
+                let drag_pane = ctx
+                    .state
+                    .shift_remove("drag_pane")
+                    .and_then(|v| v.as_str().map(str::to_string));
+                let target_pane = ctx
+                    .state
+                    .shift_remove("dock_target")
+                    .and_then(|v| v.as_str().map(str::to_string));
+                let zone_str = ctx
+                    .state
+                    .shift_remove("dock_zone")
+                    .and_then(|v| v.as_str().map(str::to_string));
+                ctx.state.shift_remove("dock_hl_x");
+                ctx.state.shift_remove("dock_hl_y");
+                ctx.state.shift_remove("dock_hl_w");
+                ctx.state.shift_remove("dock_hl_h");
+                if let (Some(pid), Some(tid), Some(zstr)) = (drag_pane, target_pane, zone_str) {
+                    let zone = match zstr.as_str() {
+                        "Left" => crate::DropZone::Left,
+                        "Right" => crate::DropZone::Right,
+                        "Top" => crate::DropZone::Top,
+                        "Bottom" => crate::DropZone::Bottom,
+                        _ => crate::DropZone::CenterTab,
+                    };
+                    if ctrl.dock_pane(&pid, &tid, zone).is_ok() {
+                        Self::save_controller(&ctrl, ctx, true);
+                        return true;
+                    }
+                }
+                ctx.dirty_paint = true;
+                false
+            }
+            "pointercancel" => {
+                ctx.request_capture = Some(false);
+                ctx.state.shift_remove("drag_split_path");
+                ctx.state.shift_remove("drag_pane");
+                ctx.state.shift_remove("dock_target");
+                ctx.state.shift_remove("dock_zone");
+                ctx.state.shift_remove("dock_hl_x");
+                ctx.state.shift_remove("dock_hl_y");
+                ctx.state.shift_remove("dock_hl_w");
+                ctx.state.shift_remove("dock_hl_h");
+                ctx.dirty_paint = true;
+                false
+            }
+            _ => false,
+        }
+    }
+}
+
+// ============================================================================
+// 14. TabGroup / Tabs (Icons, Texture UV+Tint, Badges, Closable Tabs — N10)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct TabSpec {
+    id: String,
+    label: String,
+    icon: Option<String>,
+    icon_texture: Option<u32>,
+    icon_uv: Rect,
+    icon_tint: Color,
+    badge: Option<String>,
+    closable: bool,
+}
 
 struct TabGroupWidget;
 
 impl TabGroupWidget {
-    fn tab_list(props: &IndexMap<String, TypedValue>) -> Vec<String> {
-        let t = prop_string_list(props, "tabs");
-        if !t.is_empty() {
-            return t;
+    fn tab_specs(props: &IndexMap<String, TypedValue>) -> Vec<TabSpec> {
+        let raw_val = props.get("tabs").or_else(|| props.get("options"));
+        match raw_val {
+            Some(TypedValue::List(items)) => items
+                .iter()
+                .map(|it| match it {
+                    TypedValue::Record(rec) => {
+                        let label = rec_str(rec, "label")
+                            .or_else(|| rec_str(rec, "text"))
+                            .unwrap_or("")
+                            .to_string();
+                        let id = rec_str(rec, "id").unwrap_or(&label).to_string();
+                        TabSpec {
+                            id,
+                            label,
+                            icon: rec_str(rec, "icon").map(str::to_string),
+                            icon_texture: rec_u32(rec, "icon_texture"),
+                            icon_uv: parse_uv_value(rec.get("icon_uv")),
+                            icon_tint: rec_color(rec, "icon_tint").unwrap_or(Color::WHITE),
+                            badge: rec_str(rec, "badge").map(str::to_string),
+                            closable: rec_bool(rec, "closable").unwrap_or(false),
+                        }
+                    }
+                    other => {
+                        let s = other.as_str().unwrap_or("").to_string();
+                        Self::parse_tab_str(&s)
+                    }
+                })
+                .collect(),
+            Some(TypedValue::String(s)) if !s.is_empty() => s
+                .split('|')
+                .map(|p| Self::parse_tab_str(p.trim()))
+                .collect(),
+            _ => Vec::new(),
         }
-        prop_string_list(props, "options")
+    }
+
+    fn parse_tab_str(raw: &str) -> TabSpec {
+        let (id, label) = if let Some((i, l)) = raw.split_once("::") {
+            (i.trim().to_string(), l.trim().to_string())
+        } else {
+            (raw.to_string(), raw.to_string())
+        };
+        TabSpec {
+            id,
+            label,
+            icon: None,
+            icon_texture: None,
+            icon_uv: Rect::new(0.0, 0.0, 1.0, 1.0),
+            icon_tint: Color::WHITE,
+            badge: None,
+            closable: false,
+        }
     }
 
     fn active_tab(
         props: &IndexMap<String, TypedValue>,
         state: &IndexMap<String, TypedValue>,
-        tabs: &[String],
+        tabs: &[TabSpec],
     ) -> String {
         if let Some(TypedValue::String(s)) = props
             .get("active_tab")
@@ -4991,7 +7819,22 @@ impl TabGroupWidget {
                 return s.clone();
             }
         }
-        tabs.first().cloned().unwrap_or_default()
+        tabs.first().map(|t| t.id.clone()).unwrap_or_default()
+    }
+
+    fn tab_width(tab: &TabSpec, measurer: &dyn TextMeasurer) -> f32 {
+        let mut w =
+            measurer.cursor_x_for_byte(&tab.label, tab.label.len(), "sans", 12.0, 600) + 26.0;
+        if tab.icon_texture.is_some() || tab.icon.is_some() {
+            w += 18.0;
+        }
+        if let Some(ref b) = tab.badge {
+            w += (b.chars().count() as f32 * 6.5 + 14.0).max(20.0);
+        }
+        if tab.closable {
+            w += 16.0;
+        }
+        w.max(74.0)
     }
 }
 
@@ -5048,7 +7891,7 @@ impl WidgetPaintProvider for TabGroupWidget {
 
     fn emit_display_cmds_ctx(&self, ctx: &WidgetPaintCtx<'_>, out: &mut Vec<DisplayCmd>) {
         let pal = WidgetPalette::for_theme(ctx.theme);
-        let tabs = Self::tab_list(ctx.props);
+        let tabs = Self::tab_specs(ctx.props);
         let active = Self::active_tab(ctx.props, ctx.state, &tabs);
         let strip_h = 30.0f32.min(ctx.rect.h);
 
@@ -5081,12 +7924,8 @@ impl WidgetPaintProvider for TabGroupWidget {
 
         let mut x = ctx.rect.x + 4.0;
         for tab in &tabs {
-            let tw = (ctx
-                .text_measurer
-                .cursor_x_for_byte(tab, tab.len(), "sans", 12.0, 600)
-                + 28.0)
-                .max(74.0);
-            let is_act = *tab == active;
+            let tw = Self::tab_width(tab, ctx.text_measurer);
+            let is_act = tab.id == active || tab.label == active;
             let tr = Rect::new(x, ctx.rect.y + 3.0, tw, (strip_h - 3.0).max(16.0));
             if is_act {
                 push_rect(
@@ -5106,18 +7945,102 @@ impl WidgetPaintProvider for TabGroupWidget {
                     None,
                 );
             }
-            push_text(
-                out,
-                tab,
-                tr.x + tr.w * 0.5,
-                tr.y + tr.h * 0.5,
-                12.0,
-                if is_act { 600 } else { 400 },
-                if is_act { pal.text } else { pal.text_muted },
-                TextAlign::Center,
-                Some((tr.w - 8.0).max(8.0)),
-                "sans",
-            );
+            let has_extras = tab.icon_texture.is_some()
+                || tab.icon.is_some()
+                || tab.badge.is_some()
+                || tab.closable;
+            if has_extras {
+                let mut cx = tr.x + 8.0;
+                if tab.icon_texture.is_some() || tab.icon.is_some() {
+                    let isz = 14.0;
+                    emit_icon_cmd(
+                        out,
+                        Rect::new(cx, tr.y + (tr.h - isz) * 0.5, isz, isz),
+                        tab.icon_texture,
+                        tab.icon_uv,
+                        if tab.icon_texture.is_some() {
+                            tab.icon_tint
+                        } else if is_act {
+                            pal.accent_hover
+                        } else {
+                            pal.text_muted
+                        },
+                        tab.icon.as_deref(),
+                        11.0,
+                    );
+                    cx += isz + 5.0;
+                }
+                let right_res = if tab.closable { 18.0 } else { 6.0 }
+                    + tab
+                        .badge
+                        .as_ref()
+                        .map(|b| (b.chars().count() as f32 * 6.5 + 14.0).max(20.0))
+                        .unwrap_or(0.0);
+                push_text(
+                    out,
+                    &tab.label,
+                    cx,
+                    tr.y + tr.h * 0.5,
+                    12.0,
+                    if is_act { 600 } else { 400 },
+                    if is_act { pal.text } else { pal.text_muted },
+                    TextAlign::Left,
+                    Some((tr.right() - cx - right_res).max(8.0)),
+                    "sans",
+                );
+                if let Some(ref b) = tab.badge {
+                    let bw = (b.chars().count() as f32 * 6.5 + 10.0).max(18.0);
+                    let bx = tr.right() - bw - if tab.closable { 20.0 } else { 6.0 };
+                    let br = Rect::new(bx, tr.y + (tr.h - 15.0) * 0.5, bw, 15.0);
+                    push_rect(
+                        out,
+                        br,
+                        7.5,
+                        Some(PaintFill::Solid(with_alpha(pal.accent, 70))),
+                        None,
+                        None,
+                    );
+                    push_text(
+                        out,
+                        b,
+                        br.x + br.w * 0.5,
+                        br.y + br.h * 0.5,
+                        10.0,
+                        700,
+                        pal.accent_hover,
+                        TextAlign::Center,
+                        None,
+                        "monospace",
+                    );
+                }
+                if tab.closable {
+                    push_text(
+                        out,
+                        "×",
+                        tr.right() - 10.0,
+                        tr.y + tr.h * 0.5,
+                        12.0,
+                        700,
+                        pal.text_muted,
+                        TextAlign::Center,
+                        None,
+                        "sans",
+                    );
+                }
+            } else {
+                push_text(
+                    out,
+                    &tab.label,
+                    tr.x + tr.w * 0.5,
+                    tr.y + tr.h * 0.5,
+                    12.0,
+                    if is_act { 600 } else { 400 },
+                    if is_act { pal.text } else { pal.text_muted },
+                    TextAlign::Center,
+                    Some((tr.w - 8.0).max(8.0)),
+                    "sans",
+                );
+            }
             x += tw + 2.0;
         }
     }
@@ -5135,20 +8058,24 @@ impl WidgetPaintProvider for TabGroupWidget {
             && ctx.press_matched
             && y <= ctx.rect.y + 32.0
         {
-            let tabs = Self::tab_list(ctx.props);
+            let tabs = Self::tab_specs(ctx.props);
             let mut cur_x = ctx.rect.x + 4.0;
             for tab in &tabs {
-                let tw = (ctx
-                    .text_measurer
-                    .cursor_x_for_byte(tab, tab.len(), "sans", 12.0, 600)
-                    + 28.0)
-                    .max(74.0);
+                let tw = Self::tab_width(tab, ctx.text_measurer);
                 if x >= cur_x && x <= cur_x + tw {
+                    if tab.closable && x >= cur_x + tw - 18.0 {
+                        ctx.emitted_actions.push(ActionRef {
+                            name: "tab_close".into(),
+                            args: vec![tab.id.clone()],
+                        });
+                        ctx.dirty_paint = true;
+                        return true;
+                    }
                     ctx.state
-                        .insert("active_tab".into(), TypedValue::String(tab.clone()));
+                        .insert("active_tab".into(), TypedValue::String(tab.id.clone()));
                     ctx.state
-                        .insert("value".into(), TypedValue::String(tab.clone()));
-                    ctx.propose_bind_write(TypedValue::String(tab.clone()));
+                        .insert("value".into(), TypedValue::String(tab.id.clone()));
+                    ctx.propose_bind_write(TypedValue::String(tab.id.clone()));
                     ctx.emit_node_action();
                     ctx.dirty_paint = true;
                     return true;
@@ -5396,6 +8323,535 @@ impl WidgetPaintProvider for DialogWidget {
             return true;
         }
         false
+    }
+}
+
+// ============================================================================
+// 16b. Anchored Popup (Click-Outside & Esc Dismiss, Viewport-Clamped — N9)
+// ============================================================================
+
+struct PopupWidget;
+
+impl PopupWidget {
+    fn is_open(props: &IndexMap<String, TypedValue>, state: &IndexMap<String, TypedValue>) -> bool {
+        if let Some(TypedValue::Bool(b)) = state.get("open") {
+            return *b;
+        }
+        if let Some(b) = prop_bool(props, "open") {
+            return b;
+        }
+        if let Some(TypedValue::Bool(b)) = props.get("value") {
+            return *b;
+        }
+        true
+    }
+
+    fn popup_rect(
+        rect: Rect,
+        props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+    ) -> Rect {
+        let vp_w = state
+            .get("__viewport_w")
+            .and_then(TypedValue::as_f64)
+            .unwrap_or(1280.0) as f32;
+        let vp_h = state
+            .get("__viewport_h")
+            .and_then(TypedValue::as_f64)
+            .unwrap_or(720.0) as f32;
+        let pw = prop_f32(props, "width")
+            .unwrap_or(rect.w.max(220.0))
+            .max(120.0);
+        let ph = prop_f32(props, "height")
+            .unwrap_or(rect.h.max(120.0))
+            .max(40.0);
+        if let (Some(ax), Some(ay), Some(aw), Some(ah)) = (
+            state.get("__anchor_x").and_then(TypedValue::as_f64),
+            state.get("__anchor_y").and_then(TypedValue::as_f64),
+            state.get("__anchor_w").and_then(TypedValue::as_f64),
+            state.get("__anchor_h").and_then(TypedValue::as_f64),
+        ) {
+            let ax = ax as f32;
+            let ay = ay as f32;
+            let _aw = aw as f32;
+            let ah = ah as f32;
+            let below_y = ay + ah + 4.0;
+            let py = if below_y + ph <= vp_h {
+                below_y
+            } else {
+                (ay - ph - 4.0).max(4.0)
+            };
+            let px = ax.min((vp_w - pw - 4.0).max(4.0)).max(4.0);
+            return Rect::new(px, py, pw, ph);
+        }
+        if let (Some(px), Some(py)) = (
+            state
+                .get("popup_x")
+                .and_then(TypedValue::as_f64)
+                .or_else(|| props.get("popup_x").and_then(TypedValue::as_f64)),
+            state
+                .get("popup_y")
+                .and_then(TypedValue::as_f64)
+                .or_else(|| props.get("popup_y").and_then(TypedValue::as_f64)),
+        ) {
+            return clamp_menu_rect(px as f32, py as f32, pw, ph, vp_w, vp_h);
+        }
+        clamp_menu_rect(rect.x, rect.y, pw, ph, vp_w, vp_h)
+    }
+}
+
+impl WidgetPaintProvider for PopupWidget {
+    fn is_focusable(&self) -> bool {
+        true
+    }
+
+    fn accessible_role(&self) -> Option<&'static str> {
+        Some("dialog")
+    }
+
+    fn hit_shape_with_state(
+        &self,
+        rect: Rect,
+        props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+    ) -> Shape {
+        if !Self::is_open(props, state) {
+            return Shape::rect(0.0, 0.0, 0.0, 0.0);
+        }
+        let pr = Self::popup_rect(rect, props, state);
+        Shape::rounded_rect(pr.x, pr.y, pr.w, pr.h, 6.0)
+    }
+
+    fn layout_children_override(
+        &self,
+        rect: Rect,
+        props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+        child_ids: &[String],
+    ) -> Option<IndexMap<String, Option<Rect>>> {
+        let mut out = IndexMap::with_capacity(child_ids.len());
+        if !Self::is_open(props, state) {
+            for cid in child_ids {
+                out.insert(cid.clone(), None);
+            }
+            return Some(out);
+        }
+        let pr = Self::popup_rect(rect, props, state);
+        let pad = prop_f32(props, "padding").unwrap_or(8.0);
+        let inner = Rect::new(
+            pr.x + pad,
+            pr.y + pad,
+            (pr.w - pad * 2.0).max(16.0),
+            (pr.h - pad * 2.0).max(16.0),
+        );
+        let n = child_ids.len().max(1) as f32;
+        let each_h = (inner.h / n).max(16.0);
+        for (i, cid) in child_ids.iter().enumerate() {
+            out.insert(
+                cid.clone(),
+                Some(Rect::new(
+                    inner.x,
+                    inner.y + i as f32 * each_h,
+                    inner.w,
+                    each_h,
+                )),
+            );
+        }
+        Some(out)
+    }
+
+    fn emit_display_cmds(
+        &self,
+        rect: Rect,
+        props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+        out: &mut Vec<DisplayCmd>,
+    ) {
+        let ctx = WidgetPaintCtx {
+            author_id: "",
+            kind: "Popup",
+            rect,
+            props,
+            state,
+            hovered: false,
+            pressed: false,
+            focused: false,
+            focus_visible: false,
+            disabled: false,
+            theme: "Studio",
+            elapsed_time_s: 0.0,
+            ime_preedit: "",
+            text_measurer: &FALLBACK_MEASURER,
+        };
+        self.emit_display_cmds_ctx(&ctx, out);
+    }
+
+    fn emit_display_cmds_ctx(&self, ctx: &WidgetPaintCtx<'_>, out: &mut Vec<DisplayCmd>) {
+        if !Self::is_open(ctx.props, ctx.state) {
+            return;
+        }
+        let pal = WidgetPalette::for_theme(ctx.theme);
+        let pr = Self::popup_rect(ctx.rect, ctx.props, ctx.state);
+        push_rect(
+            out,
+            pr,
+            prop_f32(ctx.props, "radius").unwrap_or(6.0),
+            Some(PaintFill::Solid(
+                prop_color(ctx.props, "background").unwrap_or(pal.surface),
+            )),
+            Some(StrokeStyle {
+                color: pal.border_strong,
+                width: 1.0,
+            }),
+            Some(DropShadow {
+                blur: 16.0,
+                color: Color::rgba(0, 0, 0, 165),
+                offset_x: 0.0,
+                offset_y: 6.0,
+            }),
+        );
+    }
+
+    fn on_key(&self, ctx: &mut WidgetEventCtx<'_>, key: &UiKeyEvent) -> bool {
+        if key.key == "Escape" && Self::is_open(ctx.props, ctx.state) {
+            ctx.state.insert("open".into(), TypedValue::Bool(false));
+            ctx.propose_bind_write(TypedValue::Bool(false));
+            ctx.emit_node_action();
+            ctx.dirty_layout = true;
+            ctx.dirty_paint = true;
+            return true;
+        }
+        false
+    }
+}
+
+// ============================================================================
+// 16c. FloatingWindow (Movable Titlebar, Resizable Corner/Edges, Closable — N5)
+// ============================================================================
+
+struct FloatingWindowWidget;
+
+impl FloatingWindowWidget {
+    const TITLE_H: f32 = 30.0;
+    const GRIP: f32 = 12.0;
+}
+
+impl WidgetPaintProvider for FloatingWindowWidget {
+    fn preferred_size(
+        &self,
+        _props: &IndexMap<String, TypedValue>,
+        _state: &IndexMap<String, TypedValue>,
+    ) -> Option<(f32, f32)> {
+        Some((320.0, 240.0))
+    }
+
+    fn is_focusable(&self) -> bool {
+        true
+    }
+
+    fn accessible_role(&self) -> Option<&'static str> {
+        Some("window")
+    }
+
+    fn layout_children_override(
+        &self,
+        rect: Rect,
+        props: &IndexMap<String, TypedValue>,
+        _state: &IndexMap<String, TypedValue>,
+        child_ids: &[String],
+    ) -> Option<IndexMap<String, Option<Rect>>> {
+        let pad = prop_f32(props, "padding").unwrap_or(8.0);
+        let body = Rect::new(
+            rect.x + pad,
+            rect.y + Self::TITLE_H + pad,
+            (rect.w - pad * 2.0).max(16.0),
+            (rect.h - Self::TITLE_H - pad * 2.0).max(16.0),
+        );
+        let mut out = IndexMap::with_capacity(child_ids.len());
+        let n = child_ids.len().max(1) as f32;
+        let each_h = (body.h / n).max(16.0);
+        for (i, cid) in child_ids.iter().enumerate() {
+            out.insert(
+                cid.clone(),
+                Some(Rect::new(
+                    body.x,
+                    body.y + i as f32 * each_h,
+                    body.w,
+                    each_h,
+                )),
+            );
+        }
+        Some(out)
+    }
+
+    fn emit_display_cmds(
+        &self,
+        rect: Rect,
+        props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+        out: &mut Vec<DisplayCmd>,
+    ) {
+        let ctx = WidgetPaintCtx {
+            author_id: "",
+            kind: "FloatingWindow",
+            rect,
+            props,
+            state,
+            hovered: false,
+            pressed: false,
+            focused: false,
+            focus_visible: false,
+            disabled: false,
+            theme: "Studio",
+            elapsed_time_s: 0.0,
+            ime_preedit: "",
+            text_measurer: &FALLBACK_MEASURER,
+        };
+        self.emit_display_cmds_ctx(&ctx, out);
+    }
+
+    fn emit_display_cmds_ctx(&self, ctx: &WidgetPaintCtx<'_>, out: &mut Vec<DisplayCmd>) {
+        let pal = WidgetPalette::for_theme(ctx.theme);
+        let closable = prop_bool(ctx.props, "closable").unwrap_or(true);
+        let resizable = prop_bool(ctx.props, "resizable").unwrap_or(true);
+        push_rect(
+            out,
+            ctx.rect,
+            6.0,
+            Some(PaintFill::Solid(
+                prop_color(ctx.props, "background").unwrap_or(pal.surface),
+            )),
+            Some(StrokeStyle {
+                color: if ctx.focused {
+                    pal.accent
+                } else {
+                    pal.border_strong
+                },
+                width: 1.0,
+            }),
+            Some(DropShadow {
+                blur: 18.0,
+                color: Color::rgba(0, 0, 0, 175),
+                offset_x: 0.0,
+                offset_y: 8.0,
+            }),
+        );
+        // Titlebar
+        push_rect(
+            out,
+            Rect::new(
+                ctx.rect.x + 1.0,
+                ctx.rect.y + 1.0,
+                (ctx.rect.w - 2.0).max(1.0),
+                Self::TITLE_H,
+            ),
+            5.0,
+            Some(PaintFill::Solid(pal.surface_alt)),
+            None,
+            None,
+        );
+        out.push(DisplayCmd::DrawLine {
+            x1: ctx.rect.x,
+            y1: ctx.rect.y + Self::TITLE_H,
+            x2: ctx.rect.right(),
+            y2: ctx.rect.y + Self::TITLE_H,
+            stroke: StrokeStyle {
+                color: pal.border,
+                width: 1.0,
+            },
+        });
+        let title = prop_str(ctx.props, "text").unwrap_or("Window");
+        push_text(
+            out,
+            title,
+            ctx.rect.x + 12.0,
+            ctx.rect.y + Self::TITLE_H * 0.5,
+            12.5,
+            600,
+            pal.text,
+            TextAlign::Left,
+            Some((ctx.rect.w - 44.0).max(16.0)),
+            "sans",
+        );
+        if closable {
+            push_text(
+                out,
+                "×",
+                ctx.rect.right() - 16.0,
+                ctx.rect.y + Self::TITLE_H * 0.5,
+                14.0,
+                700,
+                pal.text_muted,
+                TextAlign::Center,
+                None,
+                "sans",
+            );
+        }
+        // Bottom-right resize grip indicator
+        if resizable {
+            out.push(DisplayCmd::DrawLine {
+                x1: ctx.rect.right() - 10.0,
+                y1: ctx.rect.bottom() - 3.0,
+                x2: ctx.rect.right() - 3.0,
+                y2: ctx.rect.bottom() - 10.0,
+                stroke: StrokeStyle {
+                    color: pal.border_strong,
+                    width: 1.2,
+                },
+            });
+            out.push(DisplayCmd::DrawLine {
+                x1: ctx.rect.right() - 6.0,
+                y1: ctx.rect.bottom() - 3.0,
+                x2: ctx.rect.right() - 3.0,
+                y2: ctx.rect.bottom() - 6.0,
+                stroke: StrokeStyle {
+                    color: pal.border_strong,
+                    width: 1.2,
+                },
+            });
+        }
+    }
+
+    fn on_pointer_event(
+        &self,
+        ctx: &mut WidgetEventCtx<'_>,
+        kind: &str,
+        button: PointerButton,
+        x: f32,
+        y: f32,
+    ) -> bool {
+        let closable = prop_bool(ctx.props, "closable").unwrap_or(true);
+        let resizable = prop_bool(ctx.props, "resizable").unwrap_or(true);
+        match kind {
+            "pointerdown" if button == PointerButton::Left => {
+                // Close button
+                if closable && x >= ctx.rect.right() - 28.0 && y <= ctx.rect.y + Self::TITLE_H {
+                    ctx.state
+                        .insert("pending_close".into(), TypedValue::Bool(true));
+                    return true;
+                }
+                // Resize corner
+                if resizable
+                    && x >= ctx.rect.right() - Self::GRIP
+                    && y >= ctx.rect.bottom() - Self::GRIP
+                {
+                    ctx.state
+                        .insert("win_drag_mode".into(), TypedValue::String("resize".into()));
+                    ctx.state
+                        .insert("win_drag_x0".into(), TypedValue::Float(x as f64));
+                    ctx.state
+                        .insert("win_drag_y0".into(), TypedValue::Float(y as f64));
+                    ctx.state
+                        .insert("win_orig_w".into(), TypedValue::Float(ctx.rect.w as f64));
+                    ctx.state
+                        .insert("win_orig_h".into(), TypedValue::Float(ctx.rect.h as f64));
+                    ctx.request_capture = Some(true);
+                    return true;
+                }
+                // Titlebar move drag
+                if y <= ctx.rect.y + Self::TITLE_H {
+                    ctx.state
+                        .insert("win_drag_mode".into(), TypedValue::String("move".into()));
+                    ctx.state
+                        .insert("win_drag_x0".into(), TypedValue::Float(x as f64));
+                    ctx.state
+                        .insert("win_drag_y0".into(), TypedValue::Float(y as f64));
+                    ctx.state
+                        .insert("win_orig_x".into(), TypedValue::Float(ctx.rect.x as f64));
+                    ctx.state
+                        .insert("win_orig_y".into(), TypedValue::Float(ctx.rect.y as f64));
+                    ctx.request_capture = Some(true);
+                    return true;
+                }
+                false
+            }
+            "pointermove" => {
+                let Some(mode) = ctx
+                    .state
+                    .get("win_drag_mode")
+                    .and_then(TypedValue::as_str)
+                    .map(str::to_string)
+                else {
+                    return false;
+                };
+                let x0 = ctx
+                    .state
+                    .get("win_drag_x0")
+                    .and_then(TypedValue::as_f64)
+                    .unwrap_or(x as f64) as f32;
+                let y0 = ctx
+                    .state
+                    .get("win_drag_y0")
+                    .and_then(TypedValue::as_f64)
+                    .unwrap_or(y as f64) as f32;
+                if mode == "move" {
+                    let ox = ctx
+                        .state
+                        .get("win_orig_x")
+                        .and_then(TypedValue::as_f64)
+                        .unwrap_or(ctx.rect.x as f64) as f32;
+                    let oy = ctx
+                        .state
+                        .get("win_orig_y")
+                        .and_then(TypedValue::as_f64)
+                        .unwrap_or(ctx.rect.y as f64) as f32;
+                    let nx = (ox + (x - x0)).clamp(0.0, (ctx.viewport.w - ctx.rect.w).max(0.0));
+                    let ny = (oy + (y - y0)).clamp(0.0, (ctx.viewport.h - Self::TITLE_H).max(0.0));
+                    ctx.state
+                        .insert("__win_x".into(), TypedValue::Float(nx as f64));
+                    ctx.state
+                        .insert("__win_y".into(), TypedValue::Float(ny as f64));
+                    ctx.dirty_layout = true;
+                    return true;
+                }
+                if mode == "resize" {
+                    let ow = ctx
+                        .state
+                        .get("win_orig_w")
+                        .and_then(TypedValue::as_f64)
+                        .unwrap_or(ctx.rect.w as f64) as f32;
+                    let oh = ctx
+                        .state
+                        .get("win_orig_h")
+                        .and_then(TypedValue::as_f64)
+                        .unwrap_or(ctx.rect.h as f64) as f32;
+                    let nw = (ow + (x - x0)).clamp(140.0, (ctx.viewport.w - ctx.rect.x).max(140.0));
+                    let nh = (oh + (y - y0)).clamp(80.0, (ctx.viewport.h - ctx.rect.y).max(80.0));
+                    ctx.state
+                        .insert("__win_w".into(), TypedValue::Float(nw as f64));
+                    ctx.state
+                        .insert("__win_h".into(), TypedValue::Float(nh as f64));
+                    ctx.dirty_layout = true;
+                    return true;
+                }
+                false
+            }
+            "pointerup" => {
+                ctx.request_capture = Some(false);
+                if ctx.state.shift_remove("pending_close").is_some() {
+                    ctx.propose_bind_write(TypedValue::Bool(false));
+                    ctx.emitted_actions.push(ActionRef {
+                        name: "window_close".into(),
+                        args: vec![ctx.author_id.to_string()],
+                    });
+                    ctx.emit_node_action();
+                    ctx.dirty_layout = true;
+                    return true;
+                }
+                if ctx.state.shift_remove("win_drag_mode").is_some() {
+                    ctx.dirty_paint = true;
+                    return true;
+                }
+                false
+            }
+            "pointercancel" => {
+                ctx.request_capture = Some(false);
+                ctx.state.shift_remove("win_drag_mode");
+                ctx.state.shift_remove("pending_close");
+                false
+            }
+            _ => false,
+        }
     }
 }
 
