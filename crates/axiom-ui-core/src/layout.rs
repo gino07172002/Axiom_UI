@@ -44,8 +44,8 @@ impl Constraints {
 
     pub fn clamp(self, w: f32, h: f32) -> (f32, f32) {
         (
-            w.clamp(self.min_w, self.max_w),
-            h.clamp(self.min_h, self.max_h),
+            w.clamp(self.min_w, self.max_w.max(self.min_w)),
+            h.clamp(self.min_h, self.max_h.max(self.min_h)),
         )
     }
 }
@@ -499,7 +499,7 @@ fn resolve_dim(len: Length, avail: f32, min_v: f32, max_v: f32) -> Option<f32> {
         Length::Rem(r) => Some(r * 16.0),
         _ => None,
     }?;
-    Some(resolved.clamp(min_v, max_v))
+    Some(resolved.clamp(min_v, max_v.max(min_v)))
 }
 
 fn measure_node(

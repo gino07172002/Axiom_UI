@@ -38,11 +38,39 @@ impl Default for ExecutionBudget {
 }
 
 /// Explicit permission boundary for executing authoring IR `BehaviorCmd`s (`BEH-02`, `P1.7`).
+///
+/// Use `"*"` in `allowed_emit_actions` / `allowed_state_writes` (or the helper methods below) to
+/// authorize wildcard commands when a host installs a catch-all command dispatcher (`G-70`).
 #[derive(Debug, Clone, Default)]
 pub struct CommandPermissions {
     pub allowed_state_writes: IndexSet<String>,
     pub allowed_emit_actions: IndexSet<String>,
     pub allow_capture_control: bool,
+}
+
+impl CommandPermissions {
+    pub fn allow_emit(&mut self, action: impl Into<String>) -> &mut Self {
+        self.allowed_emit_actions.insert(action.into());
+        self
+    }
+
+    pub fn allow_all_emits(&mut self) -> &mut Self {
+        self.allowed_emit_actions.insert("*".into());
+        self
+    }
+
+    pub fn allows_emit(&self, action: &str) -> bool {
+        self.allowed_emit_actions.contains("*") || self.allowed_emit_actions.contains(action)
+    }
+
+    pub fn allow_state_write(&mut self, target: impl Into<String>) -> &mut Self {
+        self.allowed_state_writes.insert(target.into());
+        self
+    }
+
+    pub fn allows_state_write(&self, target: &str) -> bool {
+        self.allowed_state_writes.contains("*") || self.allowed_state_writes.contains(target)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -76,7 +104,7 @@ pub fn execute_authoring_commands(
     for cmd in cmds {
         match cmd {
             BehaviorCmd::Set { target, expr } => {
-                if !permissions.allowed_state_writes.contains(target) {
+                if !permissions.allows_state_write(target) {
                     return Err(UiError::code(
                         "permission_denied",
                         format!("command write to '{target}' is not permitted"),
@@ -98,7 +126,7 @@ pub fn execute_authoring_commands(
                 draft_state.insert(target.clone(), val);
             }
             BehaviorCmd::Emit { action } => {
-                if !permissions.allowed_emit_actions.contains(&action.name) {
+                if !permissions.allows_emit(&action.name) {
                     return Err(UiError::code(
                         "permission_denied",
                         format!("emitting action '{}' is not permitted", action.name),

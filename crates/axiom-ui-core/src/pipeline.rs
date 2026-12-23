@@ -936,7 +936,10 @@ impl UnifiedUiEngine {
     }
 
     /// Advance animations, evaluate reactive bindings, resolve cascade with incremental dirty tracking,
-    /// skip layout when only paint/composite changed, and return a validated `DisplayList` (`P1.1`, `M8.1`).
+    /// skip layout when only paint/composite changed, and return a cloned validated `DisplayList` (`P1.1`, `M8.1`).
+    ///
+    /// Prefer [`Self::resolve_frame_ref`] when rendering directly to avoid cloning the cached
+    /// `DisplayList` on unchanged frames (`G-69`).
     pub fn resolve_frame(
         &mut self,
         viewport: Rect,
@@ -945,6 +948,28 @@ impl UnifiedUiEngine {
         color_profile: ColorProfile,
         measurer: &dyn TextMeasurer,
     ) -> Result<DisplayList, UiError> {
+        self.resolve_frame_ref(
+            viewport,
+            ui_unscaled_dt_ms,
+            game_sim_dt_ms,
+            color_profile,
+            measurer,
+        )
+        .cloned()
+    }
+
+    /// Zero-clone frame resolver returning a borrow of the internally cached `DisplayList` (`G-69`).
+    ///
+    /// On idle frames (no dirty layout/paint, bindings, animation, viewport, or pseudo-state changes)
+    /// this performs zero evaluations, zero layout, zero paint, and zero `DisplayList` clones.
+    pub fn resolve_frame_ref(
+        &mut self,
+        viewport: Rect,
+        ui_unscaled_dt_ms: f64,
+        game_sim_dt_ms: f64,
+        color_profile: ColorProfile,
+        measurer: &dyn TextMeasurer,
+    ) -> Result<&DisplayList, UiError> {
         self.counters.total_frames += 1;
 
         let anim_was_active = self.animations.active_count() > 0;
@@ -971,7 +996,7 @@ impl UnifiedUiEngine {
             || self.instances.focus != self.last_focus
             || self.focus_visible != self.last_focus_visible;
 
-        // Idle fast-path: ZERO evaluate_all, ZERO resolve, ZERO layout, ZERO paint!
+        // Idle fast-path: ZERO evaluate_all, ZERO resolve, ZERO layout, ZERO paint, ZERO clone (`G-69`)!
         if !self.dirty_layout
             && !self.dirty_paint
             && !vp_changed
@@ -984,7 +1009,7 @@ impl UnifiedUiEngine {
         {
             if let Some(ref cached) = self.cached_display_list {
                 self.counters.cache_hit_frames += 1;
-                return Ok(cached.clone());
+                return Ok(cached);
             }
         }
 
@@ -1144,8 +1169,7 @@ impl UnifiedUiEngine {
         if overrides_changed {
             self.last_overrides = self.instance_overrides.clone();
         }
-        self.cached_display_list = Some(dl.clone());
-        Ok(dl)
+        Ok(&*self.cached_display_list.insert(dl))
     }
 
     /// Backwards-compatible coordinate-only pointer event entry point (left button, `now_ms = 0`).

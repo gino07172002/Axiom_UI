@@ -1787,19 +1787,26 @@ fn build_session_control_buttons(ctx: &LowerCtx<'_>) -> Vec<SessionBtnSpec> {
     btns
 }
 
+/// Default button label font size shared by session-bar measurement and `draw_button_visual_state` (`G-67`).
+const DEFAULT_BUTTON_FONT_SIZE: f32 = 14.0;
+const SESSION_STATUS_FONT_SIZE: f32 = 13.0;
+
 fn measure_session_bar(btns: &[SessionBtnSpec], max_w: f32, ctx: &LowerCtx<'_>) -> (f32, f32) {
     let scale = ctx.scale;
-    let size = 13.0 * scale;
-    let pad_x = 8.0 * scale;
+    // Match `draw_button_visual_state`'s default font size (`14.0 * scale`, weight 600) and exceed its
+    // horizontal inset (`12.0 * scale`) so CJK/bilingual labels like `"SAVE / 存檔"` never wrap (`G-67`).
+    let btn_font_size = DEFAULT_BUTTON_FONT_SIZE * scale;
+    let status_font_size = SESSION_STATUS_FONT_SIZE * scale;
+    let pad_x = 10.0 * scale;
     let btn_h = 26.0 * scale;
     let gap = 6.0 * scale;
     let mut row_w = 0.0f32;
     let mut max_row_w = 0.0f32;
     let mut rows = 1usize;
     for b in btns {
-        let (tw, _) = ctx
-            .measurer
-            .measure_text_weighted(&b.label, "sans-serif", size, 600, None);
+        let (tw, _) =
+            ctx.measurer
+                .measure_text_weighted(&b.label, "sans-serif", btn_font_size, 600, None);
         let bw = (tw + pad_x * 2.0).max(40.0 * scale);
         let need = if row_w > 0.0 { row_w + gap + bw } else { bw };
         if row_w > 0.0 && need > max_w {
@@ -1812,9 +1819,13 @@ fn measure_session_bar(btns: &[SessionBtnSpec], max_w: f32, ctx: &LowerCtx<'_>) 
     }
     if let Some(ref status) = ctx.opts.session_status_text {
         if !status.is_empty() {
-            let (sw, _) = ctx
-                .measurer
-                .measure_text_weighted(status, "sans-serif", size, 600, None);
+            let (sw, _) = ctx.measurer.measure_text_weighted(
+                status,
+                "sans-serif",
+                status_font_size,
+                600,
+                None,
+            );
             let bw = sw + pad_x * 2.0;
             let need = if row_w > 0.0 { row_w + gap + bw } else { bw };
             if row_w > 0.0 && need > max_w {
@@ -1841,16 +1852,17 @@ fn draw_session_bar(
     obs: &mut LayoutObservation,
 ) -> f32 {
     let scale = ctx.scale;
-    let size = 13.0 * scale;
-    let pad_x = 8.0 * scale;
+    let btn_font_size = DEFAULT_BUTTON_FONT_SIZE * scale;
+    let status_font_size = SESSION_STATUS_FONT_SIZE * scale;
+    let pad_x = 10.0 * scale;
     let btn_h = 26.0 * scale;
     let gap = 6.0 * scale;
     let mut cx = x0;
     let mut cy = y0;
     for b in btns {
-        let (tw, _) = ctx
-            .measurer
-            .measure_text_weighted(&b.label, "sans-serif", size, 600, None);
+        let (tw, _) =
+            ctx.measurer
+                .measure_text_weighted(&b.label, "sans-serif", btn_font_size, 600, None);
         let bw = (tw + pad_x * 2.0).max(40.0 * scale);
         if cx > x0 && (cx - x0) + bw > max_w {
             cx = x0;
@@ -1889,9 +1901,13 @@ fn draw_session_bar(
     }
     if let Some(ref status) = ctx.opts.session_status_text {
         if !status.is_empty() {
-            let (sw, _) = ctx
-                .measurer
-                .measure_text_weighted(status, "sans-serif", size, 600, None);
+            let (sw, _) = ctx.measurer.measure_text_weighted(
+                status,
+                "sans-serif",
+                status_font_size,
+                600,
+                None,
+            );
             let bw = (sw + pad_x * 2.0).min(max_w);
             if cx > x0 && (cx - x0) + bw > max_w {
                 cx = x0;
@@ -1913,11 +1929,11 @@ fn draw_session_bar(
                 text: status.clone(),
                 x: r.x + pad_x,
                 y: r.y + r.h * 0.5,
-                size,
+                size: status_font_size,
                 weight: 600,
                 color: Color::rgba(232, 238, 248, 255),
                 align: TextAlign::Left,
-                max_width: Some((r.w - pad_x * 2.0).max(size)),
+                max_width: Some((r.w - pad_x * 2.0 + 2.0 * scale).max(status_font_size)),
                 glyphs: Vec::new(),
             });
         }
@@ -3181,7 +3197,7 @@ fn draw_button_visual_state(
                 antialias: true,
             });
         }
-        let size = bc.size.unwrap_or(14.0) * scale;
+        let size = bc.size.unwrap_or(DEFAULT_BUTTON_FONT_SIZE) * scale;
         let font_family = bc.font.as_deref().unwrap_or("sans-serif").to_string();
         let text_col = look.text.map(rgba_color).unwrap_or_else(|| {
             if state.enabled {
@@ -3225,7 +3241,7 @@ fn draw_button_visual_state(
                 antialias: true,
             });
         }
-        let size = 14.0 * scale;
+        let size = DEFAULT_BUTTON_FONT_SIZE * scale;
         let text_col = if !state.enabled {
             Color::rgba(138, 146, 158, 195)
         } else if state.selected {

@@ -57,14 +57,14 @@ pub use axiom_ui_authoring::{
 };
 pub use axiom_ui_core::{
     ActionRef, ActiveDrag, Affine2D, AxisMapping, BlendMode, Catalog, Color, ColorProfile,
-    Constraints, CoreAccessibleNode, CustomLayoutAlgorithm, DisplayCmd, DisplayList, DragDropEvent,
-    DragPayload, DropShadow, FileDialogRequest, FillRule, FilterOp, FrameInputOutcome,
-    GradientStop, HeuristicTextMeasurer, Insets, KeyModifiers, LayoutNode, LayoutRegistry,
-    LayoutStyle, Length, LinearGradient, MeshVertex, NodeKindSpec, PaintFill, PointerButton,
-    PropValue, Rect, ResourceHandle, Shape, SkinDef, SkinSlotDef, SourceSpan, StrokeStyle,
-    TextAlign, TextMeasurer, TypedValue, UiError, UiHitResult, UiKeyEvent, UnifiedFrameCounters,
-    UnifiedUiEngine, ValueType, WidgetEventCtx, WidgetPaintCtx, WidgetPaintProvider,
-    WidgetPaintRegistry, SCHEMA_VERSION,
+    CommandPermissions, Constraints, CoreAccessibleNode, CustomLayoutAlgorithm, DisplayCmd,
+    DisplayList, DragDropEvent, DragPayload, DropShadow, FileDialogRequest, FillRule, FilterOp,
+    FrameInputOutcome, GradientStop, HeuristicTextMeasurer, Insets, KeyModifiers, LayoutNode,
+    LayoutRegistry, LayoutStyle, Length, LinearGradient, MeshVertex, NodeKindSpec, PaintFill,
+    PointerButton, PropValue, Rect, ResourceHandle, Shape, SkinDef, SkinSlotDef, SourceSpan,
+    StrokeStyle, TextAlign, TextMeasurer, TypedValue, UiError, UiHitResult, UiKeyEvent,
+    UnifiedFrameCounters, UnifiedUiEngine, ValueType, WidgetEventCtx, WidgetPaintCtx,
+    WidgetPaintProvider, WidgetPaintRegistry, SCHEMA_VERSION,
 };
 #[cfg(feature = "desktop")]
 pub use axiom_ui_platform::{
@@ -562,6 +562,7 @@ pub struct App {
     initial_state: IndexMap<String, TypedValue>,
     writable_types: IndexMap<String, Option<ValueType>>,
     commands: IndexMap<String, CommandHandler>,
+    permissions: CommandPermissions,
     on_state_change: Option<StateChangeHandler>,
     on_tick: Option<TickHandler>,
     tick_interval_ms: Option<f64>,
@@ -594,6 +595,7 @@ impl App {
             initial_state: IndexMap::new(),
             writable_types: IndexMap::new(),
             commands: IndexMap::new(),
+            permissions: CommandPermissions::default(),
             on_state_change: None,
             on_tick: None,
             tick_interval_ms: None,
@@ -741,12 +743,44 @@ impl App {
         self
     }
 
-    /// Register an action handler invoked when AUL emits `-> name` (use `"*"` as wildcard catch-all).
+    /// Register an action handler invoked when AUL emits `-> name` or `on <event>: emit name`
+    /// (use `"*"` as wildcard catch-all; registered names are automatically permitted in
+    /// `CommandPermissions`, `G-70`).
     pub fn command<F>(mut self, name: impl Into<String>, handler: F) -> Self
     where
         F: FnMut(&mut CommandCtx<'_>) + 'static,
     {
         self.commands.insert(name.into(), Box::new(handler));
+        self
+    }
+
+    /// Explicitly authorize an authored `on <event>: emit <action>` command (`G-70`).
+    pub fn allow_emit(mut self, action: impl Into<String>) -> Self {
+        self.permissions.allow_emit(action);
+        self
+    }
+
+    /// Authorize all authored `on <event>: emit <action>` commands (`G-70`).
+    pub fn allow_all_emits(mut self) -> Self {
+        self.permissions.allow_all_emits();
+        self
+    }
+
+    /// Explicitly authorize an authored `on <event>: set <target> = <expr>` state write (`G-70`).
+    pub fn allow_state_write(mut self, target: impl Into<String>) -> Self {
+        self.permissions.allow_state_write(target);
+        self
+    }
+
+    /// Authorize authored `request_capture` / `release_capture` behavior commands (`G-70`).
+    pub fn allow_capture_control(mut self, allow: bool) -> Self {
+        self.permissions.allow_capture_control = allow;
+        self
+    }
+
+    /// Replace the initial `CommandPermissions` applied to the session's `UnifiedUiEngine` (`G-70`).
+    pub fn permissions(mut self, permissions: CommandPermissions) -> Self {
+        self.permissions = permissions;
         self
     }
 
@@ -850,6 +884,14 @@ impl App {
 
         for skin in self.skins {
             engine.register_skin(skin);
+        }
+
+        // Apply configured `CommandPermissions` and auto-authorize all registered `.command(...)`
+        // names (including `"*"` wildcard catch-all) so authored `on <event>: emit <cmd>` handlers
+        // are accepted without manual boilerplate while unpermitted emits remain blocked (`G-70`).
+        engine.permissions = self.permissions;
+        for cmd_name in self.commands.keys() {
+            engine.permissions.allow_emit(cmd_name.clone());
         }
 
         // Auto-authorize all `<->` bindings in the compiled AUL, preserving explicit typed rules!
@@ -1123,6 +1165,7 @@ impl UiSession {
             .expect("create secondary window UnifiedUiEngine");
             eng.set_text_measurer(Arc::clone(&self.fonts) as Arc<dyn TextMeasurer>);
             eng.skins = self.engine.skins.clone();
+            eng.permissions = self.engine.permissions.clone();
             let mut bind_paths = Vec::new();
             collect_bind_paths(&eng.template.root, &mut bind_paths);
             for bp in bind_paths {
@@ -1228,14 +1271,41 @@ impl UiSession {
         self.engine_for_surface(surface_id).active_tooltip()
     }
 
-    /// Resolve a validated `DisplayList` for a specific window surface `(surface_id, logical_w, logical_h)` (`M8.5`).
-    pub fn resolve_surface_display_list(
-        &mut self,
-        surface_id: u64,
-        logical_w: f32,
-        logical_h: f32,
-        dt_ms: f64,
-    ) -> Result<DisplayList> {
+    /// Explicitly authorize an authored `on <event>: emit <action>` command on all surfaces (`G-70`).
+    pub fn allow_emit(&mut self, action: impl Into<String>) {
+        let name = action.into();
+        self.engine.permissions.allow_emit(name.clone());
+        for eng in self.secondary_engines.values_mut() {
+            eng.permissions.allow_emit(name.clone());
+        }
+    }
+
+    /// Authorize all authored `on <event>: emit <action>` commands on all surfaces (`G-70`).
+    pub fn allow_all_emits(&mut self) {
+        self.engine.permissions.allow_all_emits();
+        for eng in self.secondary_engines.values_mut() {
+            eng.permissions.allow_all_emits();
+        }
+    }
+
+    /// Explicitly authorize an authored `on <event>: set <target> = <expr>` write on all surfaces (`G-70`).
+    pub fn allow_state_write(&mut self, target: impl Into<String>) {
+        let name = target.into();
+        self.engine.permissions.allow_state_write(name.clone());
+        for eng in self.secondary_engines.values_mut() {
+            eng.permissions.allow_state_write(name.clone());
+        }
+    }
+
+    /// Replace `CommandPermissions` on all surfaces (`G-70`).
+    pub fn set_permissions(&mut self, permissions: CommandPermissions) {
+        self.engine.permissions = permissions.clone();
+        for eng in self.secondary_engines.values_mut() {
+            eng.permissions = permissions.clone();
+        }
+    }
+
+    fn step_surface_tick(&mut self, surface_id: u64, dt_ms: f64) {
         if surface_id <= 1 && dt_ms > 0.0 {
             self.now_ms = self.now_ms.saturating_add(dt_ms.round() as u64);
             if !self.tick_paused && self.on_tick.is_some() {
@@ -1263,10 +1333,21 @@ impl UiSession {
                 }
             }
         }
+    }
+
+    /// Zero-clone display-list resolver for a specific window surface `(surface_id, logical_w, logical_h)` (`G-69`).
+    pub fn resolve_surface_display_list_ref(
+        &mut self,
+        surface_id: u64,
+        logical_w: f32,
+        logical_h: f32,
+        dt_ms: f64,
+    ) -> Result<&DisplayList> {
+        self.step_surface_tick(surface_id, dt_ms);
         let color_profile = self.color_profile;
         let fonts = Arc::clone(&self.fonts);
         let eng = self.ensure_surface_engine(surface_id);
-        eng.resolve_frame(
+        eng.resolve_frame_ref(
             Rect::new(0.0, 0.0, logical_w.max(1.0), logical_h.max(1.0)),
             dt_ms,
             dt_ms,
@@ -1274,6 +1355,28 @@ impl UiSession {
             fonts.as_ref(),
         )
         .map_err(|e| anyhow!("resolve_frame failed on surface {surface_id}: {e}"))
+    }
+
+    /// Zero-clone display-list resolver for the primary window viewport `(w, h)` (`G-69`).
+    pub fn resolve_display_list_ref(
+        &mut self,
+        logical_w: f32,
+        logical_h: f32,
+        dt_ms: f64,
+    ) -> Result<&DisplayList> {
+        self.resolve_surface_display_list_ref(1, logical_w, logical_h, dt_ms)
+    }
+
+    /// Resolve a validated `DisplayList` for a specific window surface `(surface_id, logical_w, logical_h)` (`M8.5`).
+    pub fn resolve_surface_display_list(
+        &mut self,
+        surface_id: u64,
+        logical_w: f32,
+        logical_h: f32,
+        dt_ms: f64,
+    ) -> Result<DisplayList> {
+        self.resolve_surface_display_list_ref(surface_id, logical_w, logical_h, dt_ms)
+            .cloned()
     }
 
     /// Resolve a validated `DisplayList` for primary window logical viewport `(w, h)` advancing clocks by `dt_ms`.
@@ -1331,8 +1434,20 @@ impl UiSession {
         timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'a>>,
     ) -> Result<GpuFrameStats> {
         let [logical_w, logical_h] = viewport.logical_size;
-        let dl = self.resolve_display_list(logical_w, logical_h, dt_ms)?;
+        self.step_surface_tick(1, dt_ms);
         self.ensure_embedded_renderer(device, queue, format);
+        let color_profile = self.color_profile;
+        let fonts = self.fonts.as_ref();
+        let dl = self
+            .engine
+            .resolve_frame_ref(
+                Rect::new(0.0, 0.0, logical_w.max(1.0), logical_h.max(1.0)),
+                dt_ms,
+                dt_ms,
+                color_profile,
+                fonts,
+            )
+            .map_err(|e| anyhow!("resolve_frame failed on surface 1: {e}"))?;
         let renderer = self.embedded_renderer.as_mut().unwrap();
         renderer
             .encode_to_view(
@@ -1342,8 +1457,8 @@ impl UiSession {
                 target_view,
                 backdrop_texture,
                 viewport,
-                &dl,
-                self.fonts.as_ref(),
+                dl,
+                fonts,
                 clear_color,
                 timestamp_writes,
             )
@@ -1364,19 +1479,23 @@ impl UiSession {
         clear_color: Option<Color>,
     ) -> Result<GpuFrameStats> {
         let [logical_w, logical_h] = viewport.logical_size;
-        let dl = self.resolve_display_list(logical_w, logical_h, dt_ms)?;
+        self.step_surface_tick(1, dt_ms);
         self.ensure_embedded_renderer(device, queue, format);
+        let color_profile = self.color_profile;
+        let fonts = self.fonts.as_ref();
+        let dl = self
+            .engine
+            .resolve_frame_ref(
+                Rect::new(0.0, 0.0, logical_w.max(1.0), logical_h.max(1.0)),
+                dt_ms,
+                dt_ms,
+                color_profile,
+                fonts,
+            )
+            .map_err(|e| anyhow!("resolve_frame failed on surface 1: {e}"))?;
         let renderer = self.embedded_renderer.as_mut().unwrap();
         renderer
-            .render_to_texture(
-                device,
-                queue,
-                target,
-                viewport,
-                &dl,
-                self.fonts.as_ref(),
-                clear_color,
-            )
+            .render_to_texture(device, queue, target, viewport, dl, fonts, clear_color)
             .map_err(|e| anyhow!("wgpu render_to_texture failed: {e}"))
     }
 

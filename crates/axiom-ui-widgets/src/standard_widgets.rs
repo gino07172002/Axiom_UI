@@ -3039,14 +3039,17 @@ impl WidgetPaintProvider for TextAreaWidget {
             children: code_cmds,
         });
 
-        // Vertical scrollbar thumb when content overflows
+        // Vertical scrollbar thumb when content overflows (`G-68`: safe on short viewports)
         let content_h = visual_lines.len() as f32 * line_h + 16.0;
-        if content_h > ctx.rect.h {
-            let thumb_h = (ctx.rect.h * (ctx.rect.h / content_h)).clamp(24.0, ctx.rect.h - 8.0);
+        let v_track_h = (ctx.rect.h - 8.0).max(0.0);
+        if content_h > ctx.rect.h && v_track_h > 2.0 {
+            let min_thumb = 24.0_f32.min(v_track_h);
+            let thumb_h =
+                (v_track_h * (ctx.rect.h / content_h.max(1.0))).clamp(min_thumb, v_track_h);
             let max_scroll = (content_h - ctx.rect.h).max(1.0);
             let ty = ctx.rect.y
                 + 4.0
-                + (scroll_y / max_scroll).clamp(0.0, 1.0) * (ctx.rect.h - thumb_h - 8.0);
+                + (scroll_y / max_scroll).clamp(0.0, 1.0) * (v_track_h - thumb_h).max(0.0);
             push_rect(
                 &mut inner,
                 Rect::new(ctx.rect.right() - 8.0, ty, 6.0, thumb_h),
@@ -3056,14 +3059,16 @@ impl WidgetPaintProvider for TextAreaWidget {
                 None,
             );
         }
-        // Horizontal scrollbar thumb when !wrap and lines exceed content width (`C9`)
-        let code_view_w = (ctx.rect.w - gutter_w - 20.0).max(32.0);
-        if !wrap && max_line_w > code_view_w {
+        // Horizontal scrollbar thumb when !wrap and lines exceed content width (`C9`, `G-68`)
+        let code_view_w = (ctx.rect.w - gutter_w - 20.0).max(1.0);
+        let h_track_w = (ctx.rect.w - gutter_w - 16.0).max(0.0);
+        if !wrap && max_line_w > code_view_w && h_track_w > 2.0 {
             let track_x = ctx.rect.x + gutter_w + 4.0;
-            let track_w = (ctx.rect.w - gutter_w - 16.0).max(24.0);
-            let thumb_w = (track_w * (code_view_w / max_line_w)).clamp(24.0, track_w);
+            let min_thumb = 24.0_f32.min(h_track_w);
+            let thumb_w =
+                (h_track_w * (code_view_w / max_line_w.max(1.0))).clamp(min_thumb, h_track_w);
             let max_sx = (max_line_w - code_view_w + 24.0).max(1.0);
-            let tx = track_x + (scroll_x / max_sx).clamp(0.0, 1.0) * (track_w - thumb_w);
+            let tx = track_x + (scroll_x / max_sx).clamp(0.0, 1.0) * (h_track_w - thumb_w).max(0.0);
             push_rect(
                 &mut inner,
                 Rect::new(tx, ctx.rect.bottom() - 8.0, thumb_w, 5.5),
@@ -3997,66 +4002,72 @@ impl WidgetPaintProvider for ScrollViewWidget {
             .unwrap_or(0.0) as f32;
         let corner_pad = if show_v && show_h { 10.0 } else { 2.0 };
         if show_v || scroll_y > 0.5 {
-            let track_h = (ctx.rect.h - corner_pad - 4.0).max(16.0);
-            let track_x = ctx.rect.right() - 9.0;
-            push_rect(
-                out,
-                Rect::new(track_x, ctx.rect.y + 2.0, 7.0, track_h),
-                3.5,
-                Some(PaintFill::Solid(with_alpha(pal.bg, 120))),
-                None,
-                None,
-            );
-            let thumb_h =
-                (track_h * (ctx.rect.h / content_h.max(ctx.rect.h).max(1.0))).clamp(22.0, track_h);
-            let frac = if max_sy > 0.5 {
-                (scroll_y / max_sy).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let thumb_y = ctx.rect.y + 2.0 + frac * (track_h - thumb_h);
-            push_rect(
-                out,
-                Rect::new(track_x + 1.0, thumb_y, 5.0, thumb_h),
-                2.5,
-                Some(PaintFill::Solid(with_alpha(
-                    pal.border_strong,
-                    if ctx.hovered || ctx.pressed { 230 } else { 175 },
-                ))),
-                None,
-                None,
-            );
+            let track_h = (ctx.rect.h - corner_pad - 4.0).max(0.0);
+            if track_h > 2.0 {
+                let track_x = ctx.rect.right() - 9.0;
+                push_rect(
+                    out,
+                    Rect::new(track_x, ctx.rect.y + 2.0, 7.0, track_h),
+                    3.5,
+                    Some(PaintFill::Solid(with_alpha(pal.bg, 120))),
+                    None,
+                    None,
+                );
+                let min_thumb = 22.0_f32.min(track_h);
+                let thumb_h = (track_h * (ctx.rect.h / content_h.max(ctx.rect.h).max(1.0)))
+                    .clamp(min_thumb, track_h);
+                let frac = if max_sy > 0.5 {
+                    (scroll_y / max_sy).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let thumb_y = ctx.rect.y + 2.0 + frac * (track_h - thumb_h).max(0.0);
+                push_rect(
+                    out,
+                    Rect::new(track_x + 1.0, thumb_y, 5.0, thumb_h),
+                    2.5,
+                    Some(PaintFill::Solid(with_alpha(
+                        pal.border_strong,
+                        if ctx.hovered || ctx.pressed { 230 } else { 175 },
+                    ))),
+                    None,
+                    None,
+                );
+            }
         }
         if show_h || scroll_x > 0.5 {
-            let track_w = (ctx.rect.w - corner_pad - 4.0).max(16.0);
-            let track_y = ctx.rect.bottom() - 9.0;
-            push_rect(
-                out,
-                Rect::new(ctx.rect.x + 2.0, track_y, track_w, 7.0),
-                3.5,
-                Some(PaintFill::Solid(with_alpha(pal.bg, 120))),
-                None,
-                None,
-            );
-            let thumb_w =
-                (track_w * (ctx.rect.w / content_w.max(ctx.rect.w).max(1.0))).clamp(22.0, track_w);
-            let frac = if max_sx > 0.5 {
-                (scroll_x / max_sx).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let thumb_x = ctx.rect.x + 2.0 + frac * (track_w - thumb_w);
-            push_rect(
-                out,
-                Rect::new(thumb_x, track_y + 1.0, thumb_w, 5.0),
-                2.5,
-                Some(PaintFill::Solid(with_alpha(
-                    pal.border_strong,
-                    if ctx.hovered || ctx.pressed { 230 } else { 175 },
-                ))),
-                None,
-                None,
-            );
+            let track_w = (ctx.rect.w - corner_pad - 4.0).max(0.0);
+            if track_w > 2.0 {
+                let track_y = ctx.rect.bottom() - 9.0;
+                push_rect(
+                    out,
+                    Rect::new(ctx.rect.x + 2.0, track_y, track_w, 7.0),
+                    3.5,
+                    Some(PaintFill::Solid(with_alpha(pal.bg, 120))),
+                    None,
+                    None,
+                );
+                let min_thumb = 22.0_f32.min(track_w);
+                let thumb_w = (track_w * (ctx.rect.w / content_w.max(ctx.rect.w).max(1.0)))
+                    .clamp(min_thumb, track_w);
+                let frac = if max_sx > 0.5 {
+                    (scroll_x / max_sx).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let thumb_x = ctx.rect.x + 2.0 + frac * (track_w - thumb_w).max(0.0);
+                push_rect(
+                    out,
+                    Rect::new(thumb_x, track_y + 1.0, thumb_w, 5.0),
+                    2.5,
+                    Some(PaintFill::Solid(with_alpha(
+                        pal.border_strong,
+                        if ctx.hovered || ctx.pressed { 230 } else { 175 },
+                    ))),
+                    None,
+                    None,
+                );
+            }
         }
     }
 
@@ -6162,7 +6173,8 @@ impl WidgetPaintProvider for TableViewWidget {
         }
 
         // Virtual scrollbar track + wider grabbable thumb (`M8.5`)
-        if total_h > body_h {
+        let v_track_h = (body_h - 8.0).max(0.0);
+        if total_h > body_h && v_track_h > 2.0 {
             let track_x = ctx.rect.right() - 10.0;
             push_rect(
                 &mut body_cmds,
@@ -6172,9 +6184,11 @@ impl WidgetPaintProvider for TableViewWidget {
                 None,
                 None,
             );
-            let thumb_h = (body_h * (body_h / total_h)).clamp(24.0, body_h - 8.0);
+            let min_thumb = 24.0_f32.min(v_track_h);
+            let thumb_h = (v_track_h * (body_h / total_h.max(1.0))).clamp(min_thumb, v_track_h);
             let max_s = (total_h - body_h).max(1.0);
-            let ty = body_y + 4.0 + (scroll_y / max_s).clamp(0.0, 1.0) * (body_h - thumb_h - 8.0);
+            let ty =
+                body_y + 4.0 + (scroll_y / max_s).clamp(0.0, 1.0) * (v_track_h - thumb_h).max(0.0);
             push_rect(
                 &mut body_cmds,
                 Rect::new(track_x + 1.5, ty, 6.0, thumb_h),
