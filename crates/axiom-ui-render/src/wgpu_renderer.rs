@@ -3473,12 +3473,9 @@ impl AxiomWgpuRenderer {
             stats,
         )?;
 
-        // View-only pure-opacity Layer fast composite (no backdrop texture copy required — `B3`, `A5`)
-        if parent_tex.is_none()
-            && blend == BlendMode::SourceOver
-            && mask.is_none()
-            && filters.is_empty()
-        {
+        // Pure-opacity SourceOver Layer fast composite: never requires backdrop `COPY_SRC`
+        // texture copy and never clips translated/sliding children to unshifted layout bounds (`B3`, `A5`, `G-63`).
+        if blend == BlendMode::SourceOver && mask.is_none() && filters.is_empty() {
             if scissor[2] > 0 && scissor[3] > 0 {
                 let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("axiom_ui_layer_direct_bg"),

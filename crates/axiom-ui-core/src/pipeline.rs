@@ -274,6 +274,17 @@ pub trait WidgetPaintProvider: Send + Sync {
         None
     }
 
+    /// `TextMeasurer`-aware preferred size hook so widgets (e.g. `Button`, `Badge`, `Link`)
+    /// size tightly to real shaped font widths instead of character-count estimates (`G-65`, `M10d`).
+    fn preferred_size_measured(
+        &self,
+        props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+        _measurer: &dyn TextMeasurer,
+    ) -> Option<(f32, f32)> {
+        self.preferred_size(props, state)
+    }
+
     /// Whether this widget participates in keyboard focus & `Tab` traversal.
     fn is_focusable(&self) -> bool {
         false
@@ -1045,7 +1056,7 @@ impl UnifiedUiEngine {
         };
 
         if layout_props_changed {
-            let layout_root = self.build_layout_node(&self.active_root, &mut Vec::new());
+            let layout_root = self.build_layout_node(&self.active_root, &mut Vec::new(), measurer);
             self.layout = compute_layout(&layout_root, viewport, &self.layout_registry, measurer)?;
             self.counters.layout_passes += 1;
         }
@@ -2978,7 +2989,12 @@ impl UnifiedUiEngine {
         Ok(())
     }
 
-    fn build_layout_node(&self, node: &IrNode, path: &mut Vec<usize>) -> LayoutNode {
+    fn build_layout_node(
+        &self,
+        node: &IrNode,
+        path: &mut Vec<usize>,
+        measurer: &dyn TextMeasurer,
+    ) -> LayoutNode {
         let inst_id = instance_id_for(&self.template.document_id, node, path);
         let props = self.resolved_props.get(&inst_id);
         let state = self.instances.state(&inst_id);
@@ -3000,6 +3016,22 @@ impl UnifiedUiEngine {
         let mut text = None;
         if let Some(p) = props {
             apply_resolved_props_to_layout_style(p, &mut style, &mut text);
+        }
+        let text_weight = props
+            .and_then(|p| p.get("weight"))
+            .and_then(TypedValue::as_f64)
+            .map(|w| w.clamp(100.0, 900.0) as u16)
+            .unwrap_or(400);
+        // Generic leaf text nodes (e.g. `Text`) must include the same horizontal inset used when
+        // painting so auto-width `Text` in `Stack`/`Row` never spuriously wraps (`G-64`).
+        // Authoring `pad=0` sets `padding` explicitly to 0 and keeps text flush with the left edge.
+        if node.children.is_empty()
+            && text.is_some()
+            && !self.widget_registry.contains(&node.kind)
+            && props.is_none_or(|p| !p.contains_key("padding"))
+        {
+            style.padding.left = 8.0;
+            style.padding.right = 8.0;
         }
         // Also honor FloatingWindow runtime geometry overrides from instance state (`N5`)
         if let Some(st) = state {
@@ -3040,16 +3072,15 @@ impl UnifiedUiEngine {
         }
 
         let empty = IndexMap::new();
-        let intrinsic_size = self
-            .widget_registry
-            .get(&node.kind)
-            .and_then(|prov| prov.preferred_size(props.unwrap_or(&empty), state.unwrap_or(&empty)));
+        let intrinsic_size = self.widget_registry.get(&node.kind).and_then(|prov| {
+            prov.preferred_size_measured(props.unwrap_or(&empty), state.unwrap_or(&empty), measurer)
+        });
 
         let mut children = Vec::with_capacity(node.children.len());
         if style.visible && !collapsible_collapsed {
             for (i, c) in node.children.iter().enumerate() {
                 path.push(i);
-                children.push(self.build_layout_node(c, path));
+                children.push(self.build_layout_node(c, path, measurer));
                 path.pop();
             }
         }
@@ -3058,6 +3089,7 @@ impl UnifiedUiEngine {
             style,
             intrinsic_size,
             text,
+            text_weight,
             children,
         }
     }
@@ -3537,16 +3569,29 @@ impl UnifiedUiEngine {
                             Some("right") => TextAlign::Right,
                             _ => TextAlign::Left,
                         };
-                        let text_x = match align {
-                            TextAlign::Center => rect.x + rect.w * 0.5,
-                            TextAlign::Right => rect.x + rect.w - 8.0,
-                            TextAlign::Left => rect.x + 8.0,
+                        let (pad_l, pad_r) = match props.get("padding") {
+                            Some(TypedValue::Insets(ins)) => (ins.left, ins.right),
+                            Some(TypedValue::Length(Length::Px(px))) => (*px, *px),
+                            Some(TypedValue::Float(f)) => (*f as f32, *f as f32),
+                            _ => (8.0, 8.0),
                         };
-                        let max_w = (rect.w - 16.0).max(8.0);
+                        let text_x = match align {
+                            TextAlign::Center => rect.x + pad_l + (rect.w - pad_l - pad_r) * 0.5,
+                            TextAlign::Right => rect.x + rect.w - pad_r,
+                            TextAlign::Left => rect.x + pad_l,
+                        };
+                        let max_w = (rect.w - pad_l - pad_r).max(1.0);
                         let truncate =
                             matches!(props.get("truncate"), Some(TypedValue::Bool(true)));
                         let rendered_text = if truncate {
-                            truncate_text_ellipsis(label, max_w, &font_family, size, measurer)
+                            truncate_text_ellipsis(
+                                label,
+                                max_w,
+                                &font_family,
+                                size,
+                                weight,
+                                measurer,
+                            )
                         } else {
                             label.clone()
                         };
@@ -3933,7 +3978,7 @@ impl UnifiedUiEngine {
                             if let Some(opt_sub) = map.get(&cid.author_id) {
                                 match opt_sub {
                                     Some(sub_rect) => {
-                                        let sub_ln = self.build_layout_node(ch, path);
+                                        let sub_ln = self.build_layout_node(ch, path, measurer);
                                         let sub_out = compute_layout(
                                             &sub_ln,
                                             *sub_rect,
@@ -4424,18 +4469,30 @@ fn truncate_text_ellipsis(
     max_w: f32,
     family: &str,
     size: f32,
+    weight: u16,
     measurer: &dyn TextMeasurer,
 ) -> String {
-    if text.is_empty() || measurer.measure_text(text, family, size, None).0 <= max_w {
+    if text.is_empty()
+        || measurer
+            .measure_text_weighted(text, family, size, weight, None)
+            .0
+            <= max_w
+    {
         return text.to_string();
     }
     let ell = "…";
-    let ell_w = measurer.measure_text(ell, family, size, None).0;
+    let ell_w = measurer
+        .measure_text_weighted(ell, family, size, weight, None)
+        .0;
     let budget = (max_w - ell_w).max(0.0);
     let mut end = 0usize;
     for (idx, ch) in text.char_indices() {
         let next = idx + ch.len_utf8();
-        if measurer.measure_text(&text[..next], family, size, None).0 > budget {
+        if measurer
+            .measure_text_weighted(&text[..next], family, size, weight, None)
+            .0
+            > budget
+        {
             break;
         }
         end = next;

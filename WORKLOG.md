@@ -316,3 +316,22 @@ Toolchain: `rustc 1.99.1` / `cargo 1.99.1` (Windows GNU / MinGW64, caches pinned
 - **Verification Results:**
   - `.\scripts\check-deps.ps1` (7/7 crates, 0 forbidden), `cargo fmt --all` clean, `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings in both `D:\Axiom_UI` and `D:\Axiom_UI_Samples`), `cargo clippy -p axiom-ui --no-default-features -- -D warnings` (0 warnings).
   - `cargo test --workspace` (**66/66** main tests including `m10c_adapter_g55` 1/1 + `m10c_polish_and_mesh` 6/6 with hardware GPU + CPU-ref `DrawMesh` parity + **5/5** external sample tests = **71/71 PASS**), live `standalone_app --smoke 3` (PASS). Tagged **`v0.10.0-m10c`**.
+
+---
+
+## M10d — Engine Integration Feedback Fixes (`G-56`, `G-58`–`G-66`, `G-26`, Tag `v0.10.0-m10d`, 2026-12-23)
+
+- **Scope:** Closed every single live-integration gap discovered when the Axiom Game Engine upgraded to `v0.10.0-m10c` (`E0` `G-62`, `E1` `G-58`, `E1b` `G-64`, `E2` `G-56`, `E3` `G-59`, `E4` `G-60`/`G-26`, `E5` `G-61`, plus `G-63`, `G-65`, `G-66`).
+- **Core, Renderer, Widgets & Adapter Fixes:**
+  - `G-62` (E0 Crash): Clamped scrollable bottom-panel thumb minimum height to `(22.0 * scale).min(scroll_vp.h)` and guarded zero-height viewports so windows down to `1280×1` lay out without panicking.
+  - `G-58` (E1) + `G-61` (E5): Added `TextMeasurer::measure_text_weighted` (with real `Weight(weight)` in `FontSystem`, `+0.5 px` safety margin before `.ceil()`, and bounded 4,096-entry `measure_cache` automatically invalidated on font hot-reload) and wired matching draw weights across `layout.rs` (`LayoutNode::text_weight`) and `lowering.rs`.
+  - `G-64` (E1b): Unified generic `Text` horizontal padding between `build_layout_node` and `emit_node_paint_and_hit` (default `8 px` left/right included in layout width; explicit `pad=0` aligns text flush to `rect.x`), preventing auto-width `Text` in `Stack`/`Row` from spuriously wrapping.
+  - `G-65`: Added `WidgetPaintProvider::preferred_size_measured` and wired real `measure_text_weighted` widths into `Button`, `Badge`, `Link`, and `Checkbox`/`Toggle`, replacing inflated character-count estimates and the 76 px minimum button floor.
+  - `G-66`: Upgraded `ProgressWidget` to render explicit `color` / `bar_color` as `PaintFill::Solid` (or explicit `LinearGradient`), track `background`, and optional centered `text` label (`text_color`, `font`, `weight`, `text_align`).
+  - `G-56` (E2): `eval_condition_with_params` now compares `Scalar::Int` vs `Scalar::Int` with exact 64-bit `i64` arithmetic instead of lossy `f64` beyond `2^53`.
+  - `G-59` (E3): Lowered unplaced bottom document panels *below* root panels (matching egui `TopBottomPanel::bottom` vs floating `Area`), and ensured the topmost open modal page ALWAYS renders last on top even when non-modal pages appear after it in `open_pages`.
+  - `G-60` & `G-26` (E4): Added `LoweringOptions::session_status_text`, preserved authored locale casing (including single-locale documents), added non-modal + slider entries to `obs.focus_order`, added `focus_next`, `slider_step`, `scroll_bottom_to_focus`, and `focus_commands` lookup for offscreen scrolled choices.
+  - `G-63`: Extended pure-opacity `SourceOver` `DisplayCmd::Layer` fast direct compositing to `render_to_texture` (no `COPY_SRC` texture copy required) and omitted tight layout bounds on effect layers so fading + sliding widgets are never clipped.
+- **Verification Results:**
+  - `.\scripts\check-deps.ps1` (7/7 crates, 0 forbidden), `cargo fmt --all` clean, `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings in both `D:\Axiom_UI` and `D:\Axiom_UI_Samples`), `cargo clippy -p axiom-ui --no-default-features -- -D warnings` (0 warnings).
+  - `cargo test --workspace` (**75/75** main tests including `m10d_engine_feedback` 5/5 + `m10d_text_button_progress_and_layer` 4/4 + **5/5** external sample tests = **80/80 PASS**), live `standalone_app --smoke 3` (PASS). Tagged **`v0.10.0-m10d`**.

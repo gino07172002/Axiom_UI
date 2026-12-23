@@ -546,10 +546,22 @@ impl WidgetPaintProvider for ButtonWidget {
     fn preferred_size(
         &self,
         props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+    ) -> Option<(f32, f32)> {
+        self.preferred_size_measured(props, state, &FALLBACK_MEASURER)
+    }
+
+    fn preferred_size_measured(
+        &self,
+        props: &IndexMap<String, TypedValue>,
         _state: &IndexMap<String, TypedValue>,
+        measurer: &dyn TextMeasurer,
     ) -> Option<(f32, f32)> {
         let label = prop_str(props, "text").unwrap_or("Button");
         let size = prop_f32(props, "font").unwrap_or(13.0);
+        let weight = prop_f32(props, "weight").unwrap_or(600.0) as u16;
+        let font_family = prop_str(props, "font_family").unwrap_or("sans");
+        let pad_x = prop_f32(props, "padding").unwrap_or(10.0);
         let has_icon = prop_u32(props, "icon_texture").is_some()
             || prop_str(props, "icon").is_some_and(|s| !s.is_empty());
         let icon_extra = if has_icon {
@@ -557,12 +569,16 @@ impl WidgetPaintProvider for ButtonWidget {
         } else {
             0.0
         };
-        let est_w = if label.is_empty() && has_icon {
-            icon_extra.max(30.0)
+        let (w, h) = if label.is_empty() && has_icon {
+            (icon_extra.max(30.0), 30.0)
         } else {
-            (label.chars().count() as f32 * size * 0.62 + 28.0 + icon_extra).max(76.0)
+            let (tw, th) = measurer.measure_text_weighted(label, font_family, size, weight, None);
+            (
+                (tw + pad_x * 2.0 + icon_extra).max(32.0),
+                (th + 10.0).max(28.0),
+            )
         };
-        Some((est_w, 30.0))
+        Some((w, h))
     }
 
     fn is_focusable(&self) -> bool {
@@ -811,12 +827,29 @@ impl WidgetPaintProvider for CheckboxWidget {
     fn preferred_size(
         &self,
         props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+    ) -> Option<(f32, f32)> {
+        self.preferred_size_measured(props, state, &FALLBACK_MEASURER)
+    }
+
+    fn preferred_size_measured(
+        &self,
+        props: &IndexMap<String, TypedValue>,
         _state: &IndexMap<String, TypedValue>,
+        measurer: &dyn TextMeasurer,
     ) -> Option<(f32, f32)> {
         let label = prop_label(props);
+        let size = prop_f32(props, "font").unwrap_or(13.0);
         let extra = if self.as_switch { 48.0 } else { 28.0 };
-        let w = extra + label.chars().count() as f32 * 8.0 + 8.0;
-        Some((w.max(extra), 26.0))
+        let tw = if label.is_empty() {
+            0.0
+        } else {
+            measurer
+                .measure_text_weighted(label, "sans", size, 400, None)
+                .0
+                + 8.0
+        };
+        Some(((extra + tw).max(extra), 26.0))
     }
 
     fn is_focusable(&self) -> bool {
@@ -9565,42 +9598,94 @@ impl WidgetPaintProvider for ProgressWidget {
         let val = prop_f32(ctx.props, "value").unwrap_or(0.0);
         let frac = ((val - min) / (max - min).max(1e-4)).clamp(0.0, 1.0);
         let rad = prop_f32(ctx.props, "radius").unwrap_or(ctx.rect.h * 0.5);
+        let track_fill = match ctx.props.get("background") {
+            Some(TypedValue::Color(c)) => PaintFill::Solid(*c),
+            Some(TypedValue::Gradient(g)) => PaintFill::LinearGradient {
+                rect: ctx.rect,
+                gradient: g.clone(),
+            },
+            _ => PaintFill::Solid(pal.input_bg),
+        };
         push_rect(
             out,
             ctx.rect,
             rad,
-            Some(PaintFill::Solid(pal.input_bg)),
+            Some(track_fill),
             Some(StrokeStyle {
-                color: pal.border,
+                color: prop_color(ctx.props, "border")
+                    .or_else(|| prop_color(ctx.props, "border_color"))
+                    .unwrap_or(pal.border),
                 width: 1.0,
             }),
             None,
         );
         let fw = ctx.rect.w * frac;
         if fw > 1.0 {
-            let fill_col = prop_color(ctx.props, "color").unwrap_or(pal.accent);
-            push_rect(
-                out,
-                Rect::new(ctx.rect.x, ctx.rect.y, fw, ctx.rect.h),
-                rad,
-                Some(PaintFill::LinearGradient {
+            // Explicit `bar_color` or `color` renders as a solid color (or explicit gradient);
+            // default (unspecified) retains the theme accent gradient (`G-66`).
+            let bar_fill = match ctx
+                .props
+                .get("bar_color")
+                .or_else(|| ctx.props.get("color"))
+            {
+                Some(TypedValue::Color(c)) => PaintFill::Solid(*c),
+                Some(TypedValue::Gradient(g)) => PaintFill::LinearGradient {
+                    rect: ctx.rect,
+                    gradient: g.clone(),
+                },
+                _ => PaintFill::LinearGradient {
                     rect: ctx.rect,
                     gradient: LinearGradient {
                         angle_deg: 0.0,
                         stops: vec![
                             GradientStop {
                                 offset: 0.0,
-                                color: fill_col,
+                                color: pal.accent,
                             },
                             GradientStop {
                                 offset: 1.0,
-                                color: brighten(fill_col, 24),
+                                color: brighten(pal.accent, 24),
                             },
                         ],
                     },
-                }),
+                },
+            };
+            push_rect(
+                out,
+                Rect::new(ctx.rect.x, ctx.rect.y, fw, ctx.rect.h),
+                rad,
+                Some(bar_fill),
                 None,
                 None,
+            );
+        }
+        // Optional label text rendered inside the progress bar (`G-66`)
+        if let Some(lbl) = prop_str(ctx.props, "text").filter(|s| !s.is_empty()) {
+            let size = prop_f32(ctx.props, "font").unwrap_or((ctx.rect.h * 0.62).clamp(10.0, 14.0));
+            let weight = prop_f32(ctx.props, "weight").unwrap_or(600.0) as u16;
+            let font_family = prop_str(ctx.props, "font_family").unwrap_or("sans");
+            let text_col = prop_color(ctx.props, "text_color").unwrap_or(Color::WHITE);
+            let align = match prop_str(ctx.props, "text_align") {
+                Some("left") => TextAlign::Left,
+                Some("right") => TextAlign::Right,
+                _ => TextAlign::Center,
+            };
+            let tx = match align {
+                TextAlign::Left => ctx.rect.x + 6.0,
+                TextAlign::Right => ctx.rect.right() - 6.0,
+                TextAlign::Center => ctx.rect.x + ctx.rect.w * 0.5,
+            };
+            push_text(
+                out,
+                lbl,
+                tx,
+                ctx.rect.y + ctx.rect.h * 0.5,
+                size,
+                weight,
+                text_col,
+                align,
+                Some((ctx.rect.w - 8.0).max(12.0)),
+                font_family,
             );
         }
     }
@@ -9612,10 +9697,23 @@ impl WidgetPaintProvider for BadgeWidget {
     fn preferred_size(
         &self,
         props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+    ) -> Option<(f32, f32)> {
+        self.preferred_size_measured(props, state, &FALLBACK_MEASURER)
+    }
+
+    fn preferred_size_measured(
+        &self,
+        props: &IndexMap<String, TypedValue>,
         _state: &IndexMap<String, TypedValue>,
+        measurer: &dyn TextMeasurer,
     ) -> Option<(f32, f32)> {
         let lbl = prop_str(props, "text").unwrap_or("OK");
-        Some(((lbl.chars().count() as f32 * 7.2 + 18.0).max(36.0), 22.0))
+        let size = prop_f32(props, "font").unwrap_or(11.0);
+        let tw = measurer
+            .measure_text_weighted(lbl, "sans", size, 600, None)
+            .0;
+        Some(((tw + 16.0).max(28.0), 22.0))
     }
 
     fn emit_display_cmds(
@@ -11675,12 +11773,23 @@ impl WidgetPaintProvider for LinkWidget {
     fn preferred_size(
         &self,
         props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+    ) -> Option<(f32, f32)> {
+        self.preferred_size_measured(props, state, &FALLBACK_MEASURER)
+    }
+
+    fn preferred_size_measured(
+        &self,
+        props: &IndexMap<String, TypedValue>,
         _state: &IndexMap<String, TypedValue>,
+        measurer: &dyn TextMeasurer,
     ) -> Option<(f32, f32)> {
         let label = prop_label(props);
         let size = prop_f32(props, "font").unwrap_or(13.0);
-        let w = (label.chars().count() as f32 * size * 0.58 + 8.0).max(24.0);
-        Some((w, (size * 1.5).max(20.0)))
+        let tw = measurer
+            .measure_text_weighted(label, "sans", size, 500, None)
+            .0;
+        Some(((tw + 4.0).max(20.0), (size * 1.5).max(20.0)))
     }
 
     fn is_focusable(&self) -> bool {

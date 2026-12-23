@@ -45,11 +45,23 @@ pub struct ShapedLine {
     pub ascent: f32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct MeasureCacheKey {
+    family: String,
+    size_bits: u32,
+    weight: u16,
+    max_w_bits: Option<u32>,
+    text: String,
+}
+
+const MAX_MEASURE_CACHE_ENTRIES: usize = 4096;
+
 struct CosmicState {
     fs: CosmicFontSystem,
     swash: SwashCache,
     font_id_map: HashMap<cosmic_text::fontdb::ID, usize>,
     raster_cache: HashMap<CacheKey, RasterizedGlyph>,
+    measure_cache: HashMap<MeasureCacheKey, (f32, f32)>,
     family_aliases: HashMap<String, String>,
     /// Tracks fontdb face IDs loaded per logical family key so hot-reloading a family replaces
     /// prior faces cleanly instead of accumulating stale duplicates (`A8`, `G-54`).
@@ -67,6 +79,7 @@ impl CosmicState {
             swash: SwashCache::new(),
             font_id_map: HashMap::new(),
             raster_cache: HashMap::new(),
+            measure_cache: HashMap::new(),
             family_aliases: HashMap::new(),
             family_face_ids: HashMap::new(),
             generation: 1,
@@ -220,6 +233,7 @@ impl FontSystem {
                 swash: SwashCache::new(),
                 font_id_map: HashMap::new(),
                 raster_cache: HashMap::new(),
+                measure_cache: HashMap::new(),
                 family_aliases: HashMap::new(),
                 family_face_ids: HashMap::new(),
                 generation: 1,
@@ -251,6 +265,7 @@ impl FontSystem {
         eng.family_aliases.remove(family);
         if removed > 0 {
             eng.raster_cache.clear();
+            eng.measure_cache.clear();
             eng.swash = SwashCache::new();
             eng.generation = eng.generation.wrapping_add(1);
         }
@@ -268,6 +283,7 @@ impl FontSystem {
         if let Ok(mut eng) = self.state.lock() {
             eng.family_aliases.insert(alias.into(), real_family.into());
             eng.raster_cache.clear();
+            eng.measure_cache.clear();
             eng.generation = eng.generation.wrapping_add(1);
         }
     }
@@ -323,8 +339,9 @@ impl FontSystem {
                 eng.family_aliases.insert(family.to_string(), real_name);
             }
         }
-        // Flush cached glyph rasters and bump generation so GPU atlases refresh on hot reload!
+        // Flush cached glyph rasters and text measurements so hot reload refreshes immediately!
         eng.raster_cache.clear();
+        eng.measure_cache.clear();
         eng.swash = SwashCache::new();
         eng.generation = eng.generation.wrapping_add(1);
         eng.loaded_sources += 1;
@@ -402,6 +419,14 @@ impl FontSystem {
         self.state
             .lock()
             .map(|g| g.loaded_sources.max(g.fs.db().faces().count()))
+            .unwrap_or(0)
+    }
+
+    /// Number of cached text measurement entries (`G-61`).
+    pub fn measure_cache_len(&self) -> usize {
+        self.state
+            .lock()
+            .map(|g| g.measure_cache.len())
             .unwrap_or(0)
     }
 
@@ -846,38 +871,64 @@ impl TextMeasurer for FontSystem {
         font_size: f32,
         max_width: Option<f32>,
     ) -> (f32, f32) {
+        self.measure_text_weighted(text, font_family, font_size, 400, max_width)
+    }
+
+    fn measure_text_weighted(
+        &self,
+        text: &str,
+        font_family: &str,
+        font_size: f32,
+        weight: u16,
+        max_width: Option<f32>,
+    ) -> (f32, f32) {
         let px_size = font_size.max(1.0);
         let line_height = (px_size * 1.32).ceil().max(px_size + 2.0);
         if text.is_empty() {
             return (0.0, line_height);
         }
         let Ok(mut eng) = self.state.lock() else {
-            return axiom_ui_core::HeuristicTextMeasurer.measure_text(
+            return axiom_ui_core::HeuristicTextMeasurer.measure_text_weighted(
                 text,
                 font_family,
                 font_size,
+                weight,
                 max_width,
             );
         };
         if eng.fs.db().faces().next().is_none() {
-            return axiom_ui_core::HeuristicTextMeasurer.measure_text(
+            return axiom_ui_core::HeuristicTextMeasurer.measure_text_weighted(
                 text,
                 font_family,
                 font_size,
+                weight,
                 max_width,
             );
         }
+
+        let norm_max_w = max_width.map(|w| w.max(px_size));
+        let cache_key = MeasureCacheKey {
+            family: font_family.to_string(),
+            size_bits: (px_size * 100.0).round() as u32,
+            weight,
+            max_w_bits: norm_max_w.map(|w| (w * 10.0).round() as u32),
+            text: text.to_string(),
+        };
+        if let Some(&cached) = eng.measure_cache.get(&cache_key) {
+            return cached;
+        }
+
         let resolved = eng.family_aliases.get(font_family).cloned();
         let fam = map_family(resolved.as_deref().unwrap_or(font_family));
-        let attrs = Attrs::new().family(fam).weight(Weight(400));
+        let attrs = Attrs::new().family(fam).weight(Weight(weight));
         let metrics = Metrics::new(px_size, line_height);
         let mut buffer = CosmicBuffer::new(&mut eng.fs, metrics);
-        buffer.set_wrap(if max_width.is_some() {
+        buffer.set_wrap(if norm_max_w.is_some() {
             Wrap::WordOrGlyph
         } else {
             Wrap::None
         });
-        buffer.set_size(max_width.map(|w| w.max(px_size)), None);
+        buffer.set_size(norm_max_w, None);
         buffer.set_text(text, &attrs, Shaping::Advanced, None);
         buffer.shape_until_scroll(&mut eng.fs, false);
 
@@ -887,7 +938,17 @@ impl TextMeasurer for FontSystem {
             max_line_w = max_line_w.max(run.line_w);
             last_bottom = last_bottom.max(run.line_top + run.line_height);
         }
-        (max_line_w.ceil(), last_bottom.max(line_height).ceil())
+        // Add +0.5 px before ceil so measured width always fits the identical cosmic-text shape
+        // pass without spuriously wrapping the last character (`G-58`, `G-64`).
+        let result = (
+            (max_line_w + 0.5).ceil(),
+            last_bottom.max(line_height).ceil(),
+        );
+        if eng.measure_cache.len() >= MAX_MEASURE_CACHE_ENTRIES {
+            eng.measure_cache.clear();
+        }
+        eng.measure_cache.insert(cache_key, result);
+        result
     }
 
     fn cursor_x_for_byte(

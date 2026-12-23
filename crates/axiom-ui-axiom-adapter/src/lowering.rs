@@ -147,6 +147,9 @@ pub struct LoweringOptions<'a> {
     pub strict_locale_fallback: bool,
     /// Render `doc.session_controls` (Save / Load / Locale bar) automatically (`A7`, `G-23`).
     pub draw_session_controls: bool,
+    /// Optional host status/banner text rendered alongside the `session_controls` bar
+    /// (e.g. `"PAUSED / 按 RUN 繼續"` or developer mode badge — `G-60`).
+    pub session_status_text: Option<String>,
     /// Render default centered-bottom interaction prompt pill when no `{kind: prompt}` widget is bound (`A7`, `G-23`).
     pub draw_default_prompt: bool,
     /// Optional gameplay fault text shown in red (`A7`).
@@ -181,6 +184,7 @@ impl Default for LoweringOptions<'_> {
             pre_localized_text: false,
             strict_locale_fallback: false,
             draw_session_controls: true,
+            session_status_text: None,
             draw_default_prompt: true,
             fault: None,
             last_output: None,
@@ -294,6 +298,10 @@ pub struct ObservedScrollRegion {
     pub content_height: f32,
     pub scroll_y: f32,
     pub max_scroll_y: f32,
+    /// Content-space `[top_y, bottom_y]` offsets (relative to scroll content origin) for every
+    /// focusable item inside this scroll region, enabling `scroll_bottom_to_focus` (`G-60`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub focus_spans: BTreeMap<String, [f32; 2]>,
 }
 
 /// Exact wire-format match for Axiom Engine's `observe.ui_layout` projection
@@ -316,6 +324,9 @@ pub struct LayoutObservation {
     /// Scroll metadata for the bottom document panel when content exceeds 87% viewport height (`A11`, `G-50`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bottom_scroll: Option<ObservedScrollRegion>,
+    /// Command lookup for focusable targets even when scrolled outside the visible viewport (`G-60`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub focus_commands: BTreeMap<String, RuntimeCommand>,
 }
 
 impl LayoutObservation {
@@ -386,8 +397,9 @@ impl LayoutObservation {
         None
     }
 
-    /// Navigate modal keyboard focus by `delta` (`+1` Down/Right/Tab, `-1` Up/Left — `A9`, `G-26`).
-    pub fn modal_focus_next(&self, current: Option<&str>, delta: i32) -> Option<String> {
+    /// Navigate keyboard focus by `delta` (`+1` Down/Right/Tab, `-1` Up/Left — `A9`, `G-26`).
+    /// Covers modal pages when a modal is open, AND non-modal HUD buttons/choices/sliders otherwise.
+    pub fn focus_next(&self, current: Option<&str>, delta: i32) -> Option<String> {
         let n = self.focus_order.len() as i32;
         if n == 0 {
             return None;
@@ -405,28 +417,69 @@ impl LayoutObservation {
         Some(self.focus_order[next_idx].clone())
     }
 
-    /// Resolve the `RuntimeCommand` associated with a hit or focused target ID (`A4`, `A9`).
+    /// Backwards-compatible alias for `focus_next` (`A9`, `G-26`).
+    pub fn modal_focus_next(&self, current: Option<&str>, delta: i32) -> Option<String> {
+        self.focus_next(current, delta)
+    }
+
+    /// Adjust a focused slider by `delta_steps` (`+1` Right/Up, `-1` Left/Down) using its authored
+    /// `min`, `max`, `step`, and `integer` rules (`G-26`).
+    pub fn slider_step(
+        &self,
+        widget_id: &str,
+        current_value: f64,
+        delta_steps: i32,
+    ) -> Option<f64> {
+        let target = self.hit_targets.iter().rev().find(|t| {
+            t.widget_id == widget_id && t.enabled && matches!(t.kind, HitTargetKind::Slider { .. })
+        })?;
+        if let HitTargetKind::Slider {
+            min,
+            max,
+            step,
+            integer,
+            ..
+        } = target.kind
+        {
+            let inc =
+                step.filter(|s| *s > 0.0)
+                    .unwrap_or(if integer { 1.0 } else { (max - min) * 0.05 });
+            let raw = current_value + inc * delta_steps as f64;
+            return Some(snap_slider_value(raw, min, max, step, integer));
+        }
+        None
+    }
+
+    /// Resolve the `RuntimeCommand` associated with a hit or focused target ID (`A4`, `A9`, `G-60`).
+    /// Works even when a focused choice is scrolled outside the visible bottom viewport!
     pub fn command_for_target(&self, target_id: &str) -> Option<RuntimeCommand> {
-        let t = self
+        if let Some(t) = self
             .hit_targets
             .iter()
             .rev()
-            .find(|h| h.id == target_id && h.enabled)?;
-        match &t.kind {
-            HitTargetKind::Button { command } => Some(command.clone()),
-            HitTargetKind::Choice {
-                choice_id, node_id, ..
-            } => Some(RuntimeCommand::Choose {
-                node: node_id.clone(),
-                choice: choice_id.clone(),
-            }),
-            HitTargetKind::SessionControl { command, action } => {
-                Some(command.clone().unwrap_or_else(|| RuntimeCommand::Host {
-                    action: action.clone(),
-                }))
+            .find(|h| h.id == target_id && h.enabled)
+        {
+            match &t.kind {
+                HitTargetKind::Button { command } => return Some(command.clone()),
+                HitTargetKind::Choice {
+                    choice_id, node_id, ..
+                } => {
+                    return Some(RuntimeCommand::Choose {
+                        node: node_id.clone(),
+                        choice: choice_id.clone(),
+                    });
+                }
+                HitTargetKind::SessionControl { command, action } => {
+                    return Some(command.clone().unwrap_or_else(|| RuntimeCommand::Host {
+                        action: action.clone(),
+                    }));
+                }
+                HitTargetKind::Slider { .. } | HitTargetKind::Panel | HitTargetKind::ModalScrim => {
+                    return None
+                }
             }
-            HitTargetKind::Slider { .. } | HitTargetKind::Panel | HitTargetKind::ModalScrim => None,
         }
+        self.focus_commands.get(target_id).cloned()
     }
 
     /// Compute the next clamped bottom-panel `scroll_y` from a wheel delta (`dy > 0` scrolls up,
@@ -434,6 +487,21 @@ impl LayoutObservation {
     pub fn scroll_bottom_by(&self, current_scroll_y: f32, wheel_delta_y: f32) -> Option<f32> {
         let sr = self.bottom_scroll.as_ref()?;
         Some((current_scroll_y - wheel_delta_y).clamp(0.0, sr.max_scroll_y))
+    }
+
+    /// Compute the `bottom_scroll_y` needed to bring a focused choice/button inside the scrollable
+    /// bottom panel into view (`G-60`). Returns `None` if not in the bottom scroll region.
+    pub fn scroll_bottom_to_focus(&self, current_scroll_y: f32, target_id: &str) -> Option<f32> {
+        let sr = self.bottom_scroll.as_ref()?;
+        let &[top, bot] = sr.focus_spans.get(target_id)?;
+        let vp_h = sr.viewport_rect[3].max(1.0);
+        let mut next = current_scroll_y.clamp(0.0, sr.max_scroll_y);
+        if top < next {
+            next = top;
+        } else if bot > next + vp_h {
+            next = bot - vp_h;
+        }
+        Some(next.clamp(0.0, sr.max_scroll_y))
     }
 }
 
@@ -566,10 +634,15 @@ fn eval_condition_with_params(
             eval_operand(left, snapshot, anim_params) == eval_operand(right, snapshot, anim_params)
         }
         Condition::Ge { left, right } => {
-            let l = eval_operand(left, snapshot, anim_params).and_then(|s| s.as_f64());
-            let r = eval_operand(right, snapshot, anim_params).and_then(|s| s.as_f64());
+            let l = eval_operand(left, snapshot, anim_params);
+            let r = eval_operand(right, snapshot, anim_params);
             match (l, r) {
-                (Some(a), Some(b)) => a >= b,
+                // Exact 64-bit integer comparison preserves precision beyond 2^53 (`G-56`).
+                (Some(Scalar::Int(a)), Some(Scalar::Int(b))) => a >= b,
+                (Some(a), Some(b)) => match (a.as_f64(), b.as_f64()) {
+                    (Some(fa), Some(fb)) => fa >= fb,
+                    _ => false,
+                },
                 _ => false,
             }
         }
@@ -1133,6 +1206,7 @@ fn lower_compiled(
         hit_targets: Vec::new(),
         focus_order: Vec::new(),
         bottom_scroll: None,
+        focus_commands: BTreeMap::new(),
     };
 
     let base_ctx = LowerCtx {
@@ -1151,45 +1225,8 @@ fn lower_compiled(
         is_bottom_doc: false,
     };
 
-    // 1. Base HUD root panels + non-modal open page panels sorted together by z (`A12`, `G-55`).
-    // Non-modal pages hidden beneath a topmost modal page are skipped; modal pages (and any pages
-    // stacked above the topmost modal) still render in section 5 on top of base panels & regions.
-    let mut base_roots: Vec<(i16, usize, usize, &UiPanel)> = expanded
-        .panels
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| {
-            !compiled.child_panels.contains(&p.id) && !compiled.page_owned_panels.contains(&p.id)
-        })
-        .map(|(idx, p)| (p.z.unwrap_or(0), 0usize, idx, p))
-        .collect();
-    let mut drawn_non_modal_pages: BTreeSet<usize> = BTreeSet::new();
-    for (page_idx, page_id) in snapshot.open_pages.iter().enumerate() {
-        if let Some(modal_idx) = top_modal_idx {
-            if page_idx >= modal_idx {
-                continue;
-            }
-            // Pages below the top modal are hidden (`A3`, `bound_ui.rs:1443-1468`)
-            continue;
-        }
-        if let Some(page) = expanded.pages.get(page_id) {
-            if !page.modal {
-                drawn_non_modal_pages.insert(page_idx);
-                for (panel_idx, pid) in page.panels.iter().enumerate() {
-                    if let Some(panel) = panel_map.get(pid.as_str()) {
-                        base_roots.push((panel.z.unwrap_or(0), page_idx + 1, panel_idx, *panel));
-                    }
-                }
-            }
-        }
-    }
-    base_roots.sort_by_key(|(z, group, idx, _)| (*z, *group, *idx));
-
-    for (_, _, _, panel) in base_roots {
-        render_root_panel(panel, &base_ctx, &mut dl, &mut obs);
-    }
-
-    // 2. Legacy v1 regions & unplaced bottom document panel
+    // Partition unplaced widgets & legacy v1 regions up front so the unplaced bottom document panel
+    // draws BELOW root panels, matching egui's `TopBottomPanel::bottom` vs floating `Area` (`G-59`).
     let mut region_groups: BTreeMap<Region, Vec<&Widget>> = BTreeMap::new();
     let mut unplaced: Vec<&Widget> = Vec::new();
     for w in &expanded.widgets {
@@ -1210,6 +1247,98 @@ fn lower_compiled(
     let show_session_controls = expanded.session_controls && opts.draw_session_controls;
     let session_in_top_right = show_session_controls && !draw_bottom_doc;
 
+    // 1. Unplaced widgets -> full-width bottom document panel (underneath root panels — `G-59`)
+    if draw_bottom_doc {
+        let visible_unplaced: Vec<String> = unplaced
+            .iter()
+            .filter(|w| base_ctx.widget_visible(w))
+            .map(|w| w.id().to_string())
+            .collect();
+        let has_extras = show_session_controls
+            || opts.session_status_text.is_some()
+            || opts.fault.is_some()
+            || opts.last_output.is_some();
+        if !visible_unplaced.is_empty() || has_extras {
+            let bottom_ctx = LowerCtx {
+                is_bottom_doc: true,
+                ..base_ctx
+            };
+            let full_w_ref =
+                ((viewport[0] - opts.safe_inset.horizontal()) / scale - 16.0).max(160.0);
+            let synthetic = UiPanel {
+                id: "legacy_bottom_panel".into(),
+                anchor: Region::Bottom,
+                offset: [0.0, -8.0],
+                width: Some(DocLength::Px(full_w_ref)),
+                height: None,
+                layout: if expanded.flow {
+                    PanelLayout::Wrap
+                } else {
+                    PanelLayout::Column
+                },
+                columns: None,
+                gap: Some(8.0),
+                z: None,
+                style: None,
+                children: visible_unplaced,
+            };
+            let rect = layout_and_draw_panel(
+                &synthetic,
+                None,
+                Some(full_w_ref * scale),
+                show_session_controls,
+                true,
+                true,
+                &bottom_ctx,
+                &mut dl,
+                &mut obs,
+            );
+            if let Some(rect) = rect {
+                obs.regions.push(ObservedRegion {
+                    region: "document".into(),
+                    rect: round_rect(rect),
+                });
+            }
+        }
+    }
+
+    // 2. Base HUD root panels + visible non-modal open page panels sorted together by z (`A12`, `G-55`, `G-59`).
+    // Any non-modal page opened AFTER the topmost modal page also renders below the modal page (matching egui).
+    let mut base_roots: Vec<(i16, usize, usize, &UiPanel)> = expanded
+        .panels
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| {
+            !compiled.child_panels.contains(&p.id) && !compiled.page_owned_panels.contains(&p.id)
+        })
+        .map(|(idx, p)| (p.z.unwrap_or(0), 0usize, idx, p))
+        .collect();
+    let mut drawn_non_modal_pages: BTreeSet<usize> = BTreeSet::new();
+    for (page_idx, page_id) in snapshot.open_pages.iter().enumerate() {
+        if let Some(modal_idx) = top_modal_idx {
+            if page_idx <= modal_idx {
+                // Pages below the top modal are hidden (`A3`, `bound_ui.rs:1443-1468`)
+                continue;
+            }
+        }
+        if let Some(page) = expanded.pages.get(page_id) {
+            if !page.modal {
+                drawn_non_modal_pages.insert(page_idx);
+                for (panel_idx, pid) in page.panels.iter().enumerate() {
+                    if let Some(panel) = panel_map.get(pid.as_str()) {
+                        base_roots.push((panel.z.unwrap_or(0), page_idx + 1, panel_idx, *panel));
+                    }
+                }
+            }
+        }
+    }
+    base_roots.sort_by_key(|(z, group, idx, _)| (*z, *group, *idx));
+
+    for (_, _, _, panel) in base_roots {
+        render_root_panel(panel, &base_ctx, &mut dl, &mut obs);
+    }
+
+    // 3. Legacy v1 anchored regions (and floating fault when no bottom doc panel exists)
     let all_regions = [
         Region::TopLeft,
         Region::Top,
@@ -1259,60 +1388,10 @@ fn lower_compiled(
             });
         }
     }
-
-    // 3. Unplaced widgets -> full-width bottom document panel (`A2`, `A7`, `bound_ui.rs:359-384`)
-    if draw_bottom_doc {
-        let visible_unplaced: Vec<String> = unplaced
-            .iter()
-            .filter(|w| base_ctx.widget_visible(w))
-            .map(|w| w.id().to_string())
-            .collect();
-        let has_extras =
-            show_session_controls || opts.fault.is_some() || opts.last_output.is_some();
-        if !visible_unplaced.is_empty() || has_extras {
-            let bottom_ctx = LowerCtx {
-                is_bottom_doc: true,
-                ..base_ctx
-            };
-            let full_w_ref =
-                ((viewport[0] - opts.safe_inset.horizontal()) / scale - 16.0).max(160.0);
-            let synthetic = UiPanel {
-                id: "legacy_bottom_panel".into(),
-                anchor: Region::Bottom,
-                offset: [0.0, -8.0],
-                width: Some(DocLength::Px(full_w_ref)),
-                height: None,
-                layout: if expanded.flow {
-                    PanelLayout::Wrap
-                } else {
-                    PanelLayout::Column
-                },
-                columns: None,
-                gap: Some(8.0),
-                z: None,
-                style: None,
-                children: visible_unplaced,
-            };
-            let rect = layout_and_draw_panel(
-                &synthetic,
-                None,
-                Some(full_w_ref * scale),
-                show_session_controls,
-                true,
-                true,
-                &bottom_ctx,
-                &mut dl,
-                &mut obs,
-            );
-            if let Some(rect) = rect {
-                obs.regions.push(ObservedRegion {
-                    region: "document".into(),
-                    rect: round_rect(rect),
-                });
-            }
+    if !draw_bottom_doc {
+        if let Some(ref fault) = opts.fault {
+            draw_floating_fault(fault, &base_ctx, &mut dl);
         }
-    } else if let Some(ref fault) = opts.fault {
-        draw_floating_fault(fault, &base_ctx, &mut dl);
     }
 
     // 4. Default interaction prompt when no `{kind: prompt}` widget is authored (`A7`, `G-23`)
@@ -1329,19 +1408,10 @@ fn lower_compiled(
         }
     }
 
-    // 5. Open modal pages (and any pages stacked above top modal) in stack order (`A3`, `A12`, `G-55`)
-    for (page_idx, page_id) in snapshot.open_pages.iter().enumerate() {
-        if drawn_non_modal_pages.contains(&page_idx) {
-            continue;
-        }
-        if let Some(modal_idx) = top_modal_idx {
-            if page_idx < modal_idx {
-                continue;
-            }
-        }
-        if let Some(page) = expanded.pages.get(page_id) {
-            let is_top_modal = top_modal_idx == Some(page_idx);
-            if page.modal {
+    // 5. Topmost open modal page ALWAYS renders last on top of everything (`A3`, `G-59`)
+    if let Some(modal_idx) = top_modal_idx {
+        if let Some(page_id) = snapshot.open_pages.get(modal_idx) {
+            if let Some(page) = expanded.pages.get(page_id) {
                 let full_rect = Rect::new(0.0, 0.0, viewport[0], viewport[1]);
                 dl.push(DisplayCmd::DrawGeometry {
                     shape: shape_rect(full_rect, 0.0),
@@ -1358,23 +1428,24 @@ fn lower_compiled(
                     enabled: true,
                     kind: HitTargetKind::ModalScrim,
                 });
-            }
-            let page_ctx = LowerCtx {
-                in_modal: is_top_modal,
-                ..base_ctx
-            };
-            let mut page_panels: Vec<(usize, &UiPanel)> = page
-                .panels
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, pid)| panel_map.get(pid.as_str()).map(|p| (idx, *p)))
-                .collect();
-            page_panels.sort_by_key(|(idx, p)| (p.z.unwrap_or(0), *idx));
-            for (_, panel) in page_panels {
-                render_root_panel(panel, &page_ctx, &mut dl, &mut obs);
+                let page_ctx = LowerCtx {
+                    in_modal: true,
+                    ..base_ctx
+                };
+                let mut page_panels: Vec<(usize, &UiPanel)> = page
+                    .panels
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, pid)| panel_map.get(pid.as_str()).map(|p| (idx, *p)))
+                    .collect();
+                page_panels.sort_by_key(|(idx, p)| (p.z.unwrap_or(0), *idx));
+                for (_, panel) in page_panels {
+                    render_root_panel(panel, &page_ctx, &mut dl, &mut obs);
+                }
             }
         }
     }
+    let _ = drawn_non_modal_pages;
 
     // 6. Full-screen ScreenFade curtain + optional caption (`N1`, `bound_ui.rs:389-426`)
     draw_screen_fade(&base_ctx, &mut dl);
@@ -1481,9 +1552,9 @@ fn draw_screen_fade(ctx: &LowerCtx<'_>, dl: &mut DisplayList) {
             .unwrap_or("sans-serif")
             .to_string();
         let max_w = ctx.viewport[0] * 0.9;
-        let (_, measured_h) = ctx
-            .measurer
-            .measure_text(&cap, &font_family, size, Some(max_w));
+        let (_, measured_h) =
+            ctx.measurer
+                .measure_text_weighted(&cap, &font_family, size, 700, Some(max_w));
         let cx = ctx.viewport[0] * 0.5;
         let cy = (ctx.viewport[1] - measured_h) * 0.5 + size * 0.65;
         if let Some(shadow) = tc.and_then(|t| t.shadow) {
@@ -1523,7 +1594,7 @@ fn draw_floating_fault(fault: &str, ctx: &LowerCtx<'_>, dl: &mut DisplayList) {
     let max_w = (ctx.viewport[0] * 0.6).max(120.0);
     let (tw, th) = ctx
         .measurer
-        .measure_text(fault, "sans-serif", size, Some(max_w));
+        .measure_text_weighted(fault, "sans-serif", size, 500, Some(max_w));
     let rect = Rect::new(
         12.0 * ctx.scale + ctx.opts.safe_inset.left,
         ctx.viewport[1] - ctx.opts.safe_inset.bottom - th - pad * 2.0 - 12.0 * ctx.scale,
@@ -1576,7 +1647,7 @@ fn draw_default_prompt_pill(text: &str, ctx: &LowerCtx<'_>, dl: &mut DisplayList
     let max_w = (ctx.viewport[0] * 0.7).max(160.0);
     let (tw, th) = ctx
         .measurer
-        .measure_text(text, &font_family, size, Some(max_w));
+        .measure_text_weighted(text, &font_family, size, 600, Some(max_w));
     let w = tw + pad_x * 2.0;
     let h = th + pad_y * 2.0;
     let rect = Rect::new(
@@ -1692,7 +1763,7 @@ fn build_session_control_buttons(ctx: &LowerCtx<'_>) -> Vec<SessionBtnSpec> {
             selected: false,
         },
     ];
-    if ctx.doc.catalogs.len() > 1 {
+    if !ctx.doc.catalogs.is_empty() {
         let active_loc = if ctx.snapshot.locale.is_empty() {
             ctx.doc.locale.as_str()
         } else {
@@ -1703,7 +1774,8 @@ fn build_session_control_buttons(ctx: &LowerCtx<'_>) -> Vec<SessionBtnSpec> {
             let is_sel = loc == active_loc || ctx.opts.selected.contains(&id);
             btns.push(SessionBtnSpec {
                 id,
-                label: loc.to_uppercase(),
+                // Preserve authored locale label casing (e.g. `zh-TW`, `en` — `G-60`).
+                label: loc.clone(),
                 action: format!("locale:{loc}"),
                 command: Some(RuntimeCommand::Locale {
                     locale: loc.clone(),
@@ -1727,7 +1799,7 @@ fn measure_session_bar(btns: &[SessionBtnSpec], max_w: f32, ctx: &LowerCtx<'_>) 
     for b in btns {
         let (tw, _) = ctx
             .measurer
-            .measure_text(&b.label, "sans-serif", size, None);
+            .measure_text_weighted(&b.label, "sans-serif", size, 600, None);
         let bw = (tw + pad_x * 2.0).max(40.0 * scale);
         let need = if row_w > 0.0 { row_w + gap + bw } else { bw };
         if row_w > 0.0 && need > max_w {
@@ -1736,6 +1808,22 @@ fn measure_session_bar(btns: &[SessionBtnSpec], max_w: f32, ctx: &LowerCtx<'_>) 
             rows += 1;
         } else {
             row_w = need;
+        }
+    }
+    if let Some(ref status) = ctx.opts.session_status_text {
+        if !status.is_empty() {
+            let (sw, _) = ctx
+                .measurer
+                .measure_text_weighted(status, "sans-serif", size, 600, None);
+            let bw = sw + pad_x * 2.0;
+            let need = if row_w > 0.0 { row_w + gap + bw } else { bw };
+            if row_w > 0.0 && need > max_w {
+                max_row_w = max_row_w.max(row_w);
+                row_w = bw;
+                rows += 1;
+            } else {
+                row_w = need;
+            }
         }
     }
     max_row_w = max_row_w.max(row_w);
@@ -1762,7 +1850,7 @@ fn draw_session_bar(
     for b in btns {
         let (tw, _) = ctx
             .measurer
-            .measure_text(&b.label, "sans-serif", size, None);
+            .measure_text_weighted(&b.label, "sans-serif", size, 600, None);
         let bw = (tw + pad_x * 2.0).max(40.0 * scale);
         if cx > x0 && (cx - x0) + bw > max_w {
             cx = x0;
@@ -1798,6 +1886,41 @@ fn draw_session_bar(
             },
         });
         cx += bw + gap;
+    }
+    if let Some(ref status) = ctx.opts.session_status_text {
+        if !status.is_empty() {
+            let (sw, _) = ctx
+                .measurer
+                .measure_text_weighted(status, "sans-serif", size, 600, None);
+            let bw = (sw + pad_x * 2.0).min(max_w);
+            if cx > x0 && (cx - x0) + bw > max_w {
+                cx = x0;
+                cy += btn_h + gap;
+            }
+            let r = Rect::new(cx, cy, bw, btn_h);
+            dl.push(DisplayCmd::DrawGeometry {
+                shape: shape_rect(r, 4.0 * scale),
+                fill: Some(PaintFill::Solid(Color::rgba(32, 42, 60, 210))),
+                stroke: Some(StrokeStyle {
+                    color: Color::rgba(92, 124, 168, 180),
+                    width: 1.0,
+                }),
+                shadow: None,
+                antialias: true,
+            });
+            dl.push(DisplayCmd::DrawGlyphRun {
+                font_family: "sans-serif".into(),
+                text: status.clone(),
+                x: r.x + pad_x,
+                y: r.y + r.h * 0.5,
+                size,
+                weight: 600,
+                color: Color::rgba(232, 238, 248, 255),
+                align: TextAlign::Left,
+                max_width: Some((r.w - pad_x * 2.0).max(size)),
+                glyphs: Vec::new(),
+            });
+        }
     }
     (cy - y0) + btn_h
 }
@@ -1880,16 +2003,24 @@ fn layout_and_draw_panel(
     }
     if include_bottom_footer {
         if let Some(ref fault) = ctx.opts.fault {
-            let (fw, fh) =
-                ctx.measurer
-                    .measure_text(fault, "sans-serif", 13.0 * scale, Some(inner_max_w));
+            let (fw, fh) = ctx.measurer.measure_text_weighted(
+                fault,
+                "sans-serif",
+                13.0 * scale,
+                500,
+                Some(inner_max_w),
+            );
             content_w = content_w.max(fw);
             content_h += if content_h > 0.0 { gap + fh } else { fh };
         }
         if let Some(ref out_msg) = ctx.opts.last_output {
-            let (ow, oh) =
-                ctx.measurer
-                    .measure_text(out_msg, "sans-serif", 12.0 * scale, Some(inner_max_w));
+            let (ow, oh) = ctx.measurer.measure_text_weighted(
+                out_msg,
+                "sans-serif",
+                12.0 * scale,
+                400,
+                Some(inner_max_w),
+            );
             content_w = content_w.max(ow);
             content_h += if content_h > 0.0 { gap + oh } else { oh };
         }
@@ -1900,9 +2031,9 @@ fn layout_and_draw_panel(
         total_w = total_w.min(mw);
     }
     let mut total_h = explicit_h.unwrap_or(content_h + pad * 2.0);
-    let max_bottom_h = (ctx.viewport[1] - ctx.opts.safe_inset.vertical()).max(40.0) * 0.87;
+    let max_bottom_h = ((ctx.viewport[1] - ctx.opts.safe_inset.vertical()).max(1.0)) * 0.87;
     if ctx.is_bottom_doc {
-        total_h = total_h.min(max_bottom_h);
+        total_h = total_h.min(max_bottom_h).max(1.0);
     }
 
     let rect = forced_rect.unwrap_or_else(|| {
@@ -1964,9 +2095,16 @@ fn layout_and_draw_panel(
         (rect.h - pad * 2.0).max(1.0),
     );
 
-    // Optional session controls bar stays pinned at top of bottom panel (`A7`, `A11`)
+    // Optional session controls bar stays pinned at top of bottom panel (`A7`, `A11`, `G-60`)
     let mut session_bar_consumed = 0.0f32;
-    if !session_btns.is_empty() {
+    if !session_btns.is_empty()
+        || (include_session_controls
+            && ctx
+                .opts
+                .session_status_text
+                .as_deref()
+                .is_some_and(|s| !s.is_empty()))
+    {
         let bar_h = draw_session_bar(&session_btns, inner.x, inner.y, inner.w, ctx, dl, obs);
         session_bar_consumed = bar_h + gap;
         inner.y += session_bar_consumed;
@@ -1995,6 +2133,7 @@ fn layout_and_draw_panel(
             content_height: body_content_h,
             scroll_y: clamped_scroll_y,
             max_scroll_y,
+            focus_spans: BTreeMap::new(),
         });
     }
 
@@ -2073,53 +2212,95 @@ fn layout_and_draw_panel(
         let actual_content_h = (footer_end_y - inner.y).max(body_content_h);
         let actual_max_scroll = (actual_content_h - scroll_vp.h).max(0.0);
         let eff_scroll = ctx.opts.bottom_scroll_y.clamp(0.0, actual_max_scroll);
+
+        // Record content-space spans & focus commands for ALL interactive targets before clipping
+        // offscreen pointer hit rects so keyboard Tab/Arrows + scroll_bottom_to_focus work (`G-60`).
+        let mut focus_spans: BTreeMap<String, [f32; 2]> = BTreeMap::new();
+        for ht in &obs.hit_targets[hit_start..] {
+            if ht.interactive && ht.enabled {
+                let rel_top = (ht.rect[1] - scroll_vp.y).max(0.0);
+                let rel_bot = (ht.rect[1] + ht.rect[3] - scroll_vp.y).max(rel_top);
+                focus_spans.insert(ht.id.clone(), [rel_top, rel_bot]);
+                match &ht.kind {
+                    HitTargetKind::Button { command } => {
+                        obs.focus_commands.insert(ht.id.clone(), command.clone());
+                    }
+                    HitTargetKind::Choice {
+                        choice_id, node_id, ..
+                    } => {
+                        obs.focus_commands.insert(
+                            ht.id.clone(),
+                            RuntimeCommand::Choose {
+                                node: node_id.clone(),
+                                choice: choice_id.clone(),
+                            },
+                        );
+                    }
+                    HitTargetKind::SessionControl { command, action } => {
+                        obs.focus_commands.insert(
+                            ht.id.clone(),
+                            command.clone().unwrap_or_else(|| RuntimeCommand::Host {
+                                action: action.clone(),
+                            }),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         obs.bottom_scroll = Some(ObservedScrollRegion {
             viewport_rect: round_rect(scroll_vp),
             content_height: actual_content_h,
             scroll_y: eff_scroll,
             max_scroll_y: actual_max_scroll,
+            focus_spans,
         });
 
         let body_cmds: Vec<DisplayCmd> = dl.commands.drain(cmd_start..).collect();
-        let translated = if eff_scroll > 0.001 {
-            vec![DisplayCmd::Group {
-                matrix: Affine2D::translate(0.0, -eff_scroll),
-                children: body_cmds,
-            }]
-        } else {
-            body_cmds
-        };
-        dl.push(DisplayCmd::Clip {
-            shape: shape_rect(scroll_vp, 0.0),
-            rule: axiom_ui_core::FillRule::EvenOdd,
-            children: translated,
-        });
+        if scroll_vp.w > 0.5 && scroll_vp.h > 0.5 {
+            let translated = if eff_scroll > 0.001 {
+                vec![DisplayCmd::Group {
+                    matrix: Affine2D::translate(0.0, -eff_scroll),
+                    children: body_cmds,
+                }]
+            } else {
+                body_cmds
+            };
+            dl.push(DisplayCmd::Clip {
+                shape: shape_rect(scroll_vp, 0.0),
+                rule: axiom_ui_core::FillRule::EvenOdd,
+                children: translated,
+            });
 
-        // Draw scrollbar track & thumb
-        let track_w = 6.0 * scale;
-        let track_x = scroll_vp.right() - track_w;
-        dl.push(DisplayCmd::DrawGeometry {
-            shape: shape_rect(Rect::new(track_x, scroll_vp.y, track_w, scroll_vp.h), 3.0),
-            fill: Some(PaintFill::Solid(Color::rgba(255, 255, 255, 24))),
-            stroke: None,
-            shadow: None,
-            antialias: true,
-        });
-        let thumb_h = (scroll_vp.h * (scroll_vp.h / actual_content_h.max(1.0)))
-            .clamp(22.0 * scale, scroll_vp.h);
-        let frac = if actual_max_scroll > 0.001 {
-            (eff_scroll / actual_max_scroll).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let thumb_y = scroll_vp.y + frac * (scroll_vp.h - thumb_h);
-        dl.push(DisplayCmd::DrawGeometry {
-            shape: shape_rect(Rect::new(track_x, thumb_y, track_w, thumb_h), 3.0),
-            fill: Some(PaintFill::Solid(Color::rgba(160, 180, 210, 190))),
-            stroke: None,
-            shadow: None,
-            antialias: true,
-        });
+            // Draw scrollbar track & thumb — clamp minimum thumb height safely for very short
+            // windows (`1280×1`..`1280×87`) so `.clamp(min, max)` NEVER panics (`G-62`).
+            let track_w = (6.0 * scale).min(scroll_vp.w);
+            let track_x = scroll_vp.right() - track_w;
+            dl.push(DisplayCmd::DrawGeometry {
+                shape: shape_rect(Rect::new(track_x, scroll_vp.y, track_w, scroll_vp.h), 3.0),
+                fill: Some(PaintFill::Solid(Color::rgba(255, 255, 255, 24))),
+                stroke: None,
+                shadow: None,
+                antialias: true,
+            });
+            let min_thumb = (22.0 * scale).min(scroll_vp.h);
+            let thumb_h = (scroll_vp.h * (scroll_vp.h / actual_content_h.max(1.0)))
+                .clamp(min_thumb, scroll_vp.h);
+            let frac = if actual_max_scroll > 0.001 {
+                (eff_scroll / actual_max_scroll).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let thumb_y = scroll_vp.y + frac * (scroll_vp.h - thumb_h);
+            dl.push(DisplayCmd::DrawGeometry {
+                shape: shape_rect(Rect::new(track_x, thumb_y, track_w, thumb_h), 3.0),
+                fill: Some(PaintFill::Solid(Color::rgba(160, 180, 210, 190))),
+                stroke: None,
+                shadow: None,
+                antialias: true,
+            });
+        }
 
         // Shift observed widgets, panels & hit targets by `-eff_scroll` and clip hit targets to viewport
         if eff_scroll > 0.001 {
@@ -2417,7 +2598,8 @@ fn draw_child(
             }
             if needs_layer && !cmds.is_empty() {
                 cmds = vec![DisplayCmd::Layer {
-                    bounds: Some(rect),
+                    // Omit tight layout bounds so translated/sliding fading widgets are never clipped (`G-63`).
+                    bounds: None,
                     opacity: ov.alpha.clamp(0.0, 1.0),
                     blend: BlendMode::SourceOver,
                     mask: None,
@@ -2540,7 +2722,7 @@ fn draw_widget(
                 selected: ctx.opts.selected.contains(id),
             };
             draw_button_visual_state(rect, &label, class_name, state, ctx, dl);
-            if ctx.in_modal && enabled {
+            if (ctx.in_modal || !ctx.modal_blocked) && enabled {
                 obs.focus_order.push(id.clone());
             }
             obs.hit_targets.push(HitTarget {
@@ -2577,6 +2759,9 @@ fn draw_widget(
                     selected: ctx.opts.selected.contains(&target_id),
                 };
                 draw_button_visual_state(brect, &label, class_name, state, ctx, dl);
+                if (ctx.in_modal || !ctx.modal_blocked) && enabled {
+                    obs.focus_order.push(target_id.clone());
+                }
                 obs.hit_targets.push(HitTarget {
                     id: target_id,
                     widget_id: id.clone(),
@@ -2914,12 +3099,23 @@ fn draw_widget(
                     Color::rgba(170, 178, 188, 220)
                 })),
                 stroke: Some(StrokeStyle {
-                    color: Color::rgba(24, 32, 44, 255),
-                    width: 1.5,
+                    color: if enabled && ctx.opts.focused.as_deref() == Some(id.as_str()) {
+                        Color::rgba(112, 200, 255, 255)
+                    } else {
+                        Color::rgba(24, 32, 44, 255)
+                    },
+                    width: if enabled && ctx.opts.focused.as_deref() == Some(id.as_str()) {
+                        2.5
+                    } else {
+                        1.5
+                    },
                 }),
                 shadow: None,
                 antialias: true,
             });
+            if (ctx.in_modal || !ctx.modal_blocked) && enabled {
+                obs.focus_order.push(id.clone());
+            }
             obs.hit_targets.push(HitTarget {
                 id: id.clone(),
                 widget_id: id.clone(),
@@ -3336,9 +3532,18 @@ fn measure_child(ch: &str, max_w: f32, compact: bool, ctx: &LowerCtx<'_>) -> (f3
                     .unwrap_or_else(|| preset_font_size(ctx.doc.styles.get(id), binding))
                     * scale;
                 let font_family = tc.and_then(|t| t.font.as_deref()).unwrap_or("sans-serif");
-                let (tw, th) =
-                    ctx.measurer
-                        .measure_text(&text, font_family, size, Some(max_w.max(size)));
+                let weight = if ctx.doc.styles.get(id).is_some_and(preset_is_strong) {
+                    700
+                } else {
+                    500
+                };
+                let (tw, th) = ctx.measurer.measure_text_weighted(
+                    &text,
+                    font_family,
+                    size,
+                    weight,
+                    Some(max_w.max(size)),
+                );
                 (tw.min(max_w).max(size * 0.5), th.max(size * 1.32))
             }
             Widget::Button { text, .. } => {
@@ -3347,7 +3552,9 @@ fn measure_child(ch: &str, max_w: f32, compact: bool, ctx: &LowerCtx<'_>) -> (f3
                 let size = bc.and_then(|b| b.size).unwrap_or(14.0) * scale;
                 let pad = bc.and_then(|b| b.padding).unwrap_or(8.0) * scale;
                 let font_family = bc.and_then(|b| b.font.as_deref()).unwrap_or("sans-serif");
-                let (tw, th) = ctx.measurer.measure_text(&label, font_family, size, None);
+                let (tw, th) =
+                    ctx.measurer
+                        .measure_text_weighted(&label, font_family, size, 600, None);
                 let min_w = if compact { 0.0 } else { 220.0 * scale };
                 let bw = (tw + pad * 2.4).max(min_w).min(max_w);
                 let bh = (th + pad * 1.5).max(32.0 * scale);

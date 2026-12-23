@@ -97,6 +97,7 @@ impl IncrementalScene {
                         style: n.style.clone(),
                         intrinsic_size: n.intrinsic_size,
                         text: n.text.clone(),
+                        text_weight: n.text_weight,
                         children: Vec::new(),
                     },
                     props: IndexMap::new(),
@@ -292,6 +293,7 @@ impl IncrementalScene {
             style,
             intrinsic_size: n.layout.intrinsic_size,
             text,
+            text_weight: n.layout.text_weight,
             children: n
                 .children
                 .iter()

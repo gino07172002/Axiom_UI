@@ -166,6 +166,19 @@ pub trait TextMeasurer: Send + Sync {
         max_width: Option<f32>,
     ) -> (f32, f32);
 
+    /// Measure text using an explicit font weight (`400` regular, `600` semibold, `700` bold) so
+    /// layout & wrapping match rendered glyph widths (`G-58`, `M10d`).
+    fn measure_text_weighted(
+        &self,
+        text: &str,
+        font_family: &str,
+        font_size: f32,
+        _weight: u16,
+        max_width: Option<f32>,
+    ) -> (f32, f32) {
+        self.measure_text(text, font_family, font_size, max_width)
+    }
+
     /// Compute logical caret X offset for a UTF-8 byte offset on a single line (`M8.5`).
     fn cursor_x_for_byte(
         &self,
@@ -262,6 +275,19 @@ impl TextMeasurer for HeuristicTextMeasurer {
         max_line_w = max_line_w.max(line_w);
         (max_line_w.ceil(), (lines as f32 * font_size * 1.35).ceil())
     }
+    fn measure_text_weighted(
+        &self,
+        text: &str,
+        font_family: &str,
+        font_size: f32,
+        weight: u16,
+        max_width: Option<f32>,
+    ) -> (f32, f32) {
+        let scale = if weight >= 600 { 1.06 } else { 1.0 };
+        let (w, h) = self.measure_text(text, font_family, font_size * scale, max_width);
+        let lh = (font_size * 1.32).ceil().max(font_size + 2.0);
+        (w.ceil(), h.max(lh))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -270,6 +296,7 @@ pub struct LayoutNode {
     pub style: LayoutStyle,
     pub intrinsic_size: Option<(f32, f32)>,
     pub text: Option<(String, String, f32)>, // (text, font_family, font_size)
+    pub text_weight: u16,
     pub children: Vec<LayoutNode>,
 }
 
@@ -284,6 +311,7 @@ impl LayoutNode {
             style,
             intrinsic_size: None,
             text: None,
+            text_weight: 400,
             children: Vec::new(),
         }
     }
@@ -505,7 +533,7 @@ fn measure_node(
             } else {
                 None
             };
-            measurer.measure_text(txt, fam, sz, wrap_w)
+            measurer.measure_text_weighted(txt, fam, sz, node.text_weight, wrap_w)
         } else {
             (0.0, 0.0)
         };

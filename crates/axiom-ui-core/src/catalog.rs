@@ -1622,6 +1622,22 @@ impl Catalog {
                 PropertyValidator::Any,
                 DirtyFlags::NONE,
             ),
+            (
+                "bar_color",
+                ValueType::ColorOrGradient,
+                TypedValue::Null,
+                false,
+                PropertyValidator::Any,
+                DirtyFlags::PAINT,
+            ),
+            (
+                "text_color",
+                ValueType::Color,
+                TypedValue::Color(Color::WHITE),
+                false,
+                PropertyValidator::Any,
+                DirtyFlags::PAINT,
+            ),
         ] {
             c.reg_prop(PropertySpec {
                 id: id.into(),
