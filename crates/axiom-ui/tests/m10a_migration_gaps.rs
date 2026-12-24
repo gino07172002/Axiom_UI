@@ -13,8 +13,8 @@ fn m10a_b1_to_b7_n2_n3_n4_n7_n10_n11_gpu_embedded_cache_hdr_multidevice_and_hit_
     // B6 + A8 + N7: Shared Arc<FontSystem>, alias binding & glyph coverage check
     let fonts = Arc::new(FontSystem::with_system_defaults());
     assert!(fonts.has_glyph("sans", 'A'));
-    let missing = fonts.find_missing_glyphs("sans", "Hello \u{E000}");
-    assert_eq!(missing, vec!['\u{E000}']);
+    let missing = fonts.find_missing_glyphs("sans", "Hello \u{10F000}");
+    assert_eq!(missing, vec!['\u{10F000}']);
 
     // Test Overlay chrome-free root (G-5), WrapRow (N4), pointer_events="none" (N2),
     // ViewportHole (B2), opaque panel (B2), and `:focus-visible` (G-16)!

@@ -349,3 +349,27 @@ Toolchain: `rustc 1.99.1` / `cargo 1.99.1` (Windows GNU / MinGW64, caches pinned
 - **Verification Results:**
   - `.\scripts\check-deps.ps1` (7/7 crates, 0 forbidden), `cargo fmt --all` clean, `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings in both `D:\Axiom_UI` and `D:\Axiom_UI_Samples`), `cargo clippy -p axiom-ui --no-default-features --offline -- -D warnings` (0 warnings).
   - `cargo test --workspace --offline` (**79/79** main tests including new `m10e_session_bar` 1/1 + `m10e_scroll_emit_and_zero_clone` 3/3 + **5/5** external sample tests = **84/84 PASS**), live `standalone_app --smoke 3` (PASS). Tagged **`v0.10.0-m10e`**.
+
+---
+
+## M11 — Dock Floating Windows & Tab Overflow, Embedded IME, Keyboard/Scrollable Menus, Text Shaping Cache & Widget Polish (`D1`–`D2`, `F1`–`F11`, `I1`–`I3`, `H1`: `G-71`..`G-83`, `G-85`..`G-88`, Tag `v0.11.0-m11`, 2026-12-24)
+
+- **Scope:** Closed all 17 upstream items recorded in `GAPS.md` against `v0.10.0-m10e` (`D1` `G-82`, `D2` `G-83`, `I1` `G-85`, `I2` `G-86`, `I3` `G-88`, `F1`–`F11` `G-72`..`G-81`/`G-87`, `H1` `G-71`).
+- **Highlights:**
+  - **Dock Floating Windows & Per-Tab Metadata (`D1` `G-82`, `D2` `G-83` — `dock.rs`, `standard_widgets.rs`, `axiom-ui`):**
+    - Added `DockController::compute_floating_window_parts`, `next_floating_surface_id`, `floating_surface_of_pane`, `move_floating_window`, `resize_floating_window`, `bring_floating_to_front`, `dock_pane_to_main_root`, and `DockPaneMeta` (`title`, `icon`, `icon_texture`, `icon_uv`, per-tab `closable`) on `DockWorkspace::pane_meta` (and AUL `pane_meta` prop).
+    - `DockWidget` now renders and lays out all floating windows in `DockWorkspace::windows` (including child subtrees via `layout_children_override`), supports dragging title bars to move, dragging the bottom-right grip to resize, tearing docked tabs off into floating windows, re-docking floating tabs back into the main workspace, per-tab titles/icons/closable flags, and an interactive clickable/scrollable `…` overflow popup reaching every tab (verified with 15 tabs in a 600 px group).
+  - **Embedded IME, Consecutive Bound Input & Keyboard/Scrollable Menus (`I1` `G-85`, `I2` `G-86`, `I3` `G-88`, `F6` `G-78`, `F7` `G-77`):**
+    - Exposed `UiSession::ime_preedit`, `ime_commit`, and `ime_cursor_area` unconditionally (available with `default-features = false` as well as desktop).
+    - Added `UnifiedUiEngine::sync_bound_resolved_props` (invoked on every `commit_writes` and `UiSession::set_state`) so consecutive `text_input` / `key_event` calls without intervening `resolve_*` edit the latest bound value (`"a"` + `"b"` → `"ab"`).
+    - Made `MenuBarWidget` focusable with full keyboard traversal (`Tab`, `ArrowLeft`/`Right`/`Up`/`Down`, `Home`/`End`, `Enter`/`Space`, `Escape`), added matching keyboard navigation to `ContextMenuWidget`, capped tall menu popups to viewport height with wheel/keyboard scrolling and scrollbar thumb (verified with 40 items in 600 px), and added `tooltip` / `disabled_tooltip` to `MenuItemSpec` surfaced through `__hover_tooltip`.
+  - **Widgets, Scroll Queries, Symbols, Normalized UV & Shaping Cache (`F1`–`F5`, `F8`–`F11`, `H1` — `G-71`..`G-76`, `G-79`..`G-81`, `G-87`):**
+    - `G-71`: Re-exported `NineSlice`, `NineSliceCenter`, and `GlyphItem` from `axiom-ui`.
+    - `G-72` / `G-81`: Added `seguisym.ttf` to Windows fallback fonts (`◀`, `▶`, `▾` shape cleanly) and added right-side icon props (`right_icon`, `right_icon_texture`, `right_icon_uv`, `right_icon_tint`, `right_icon_size`) + `text_align` (`left`/`center`/`right`, `G-73`) to `ButtonWidget`.
+    - `G-74` / `G-75`: Bound `SliderWidget` only holds draft value while actively dragging (following host `set_state`/undo/write rejection once released), and supports `decimals` and `show_value=false`.
+    - `G-76`: Added `screen_rect`, `visible_rect`, and `scroll_into_view` across `UnifiedUiEngine`, `UiSession`, and `HeadlessApp` (also auto-called on Tab focus traversal and used by `ime_cursor_area`).
+    - `G-79` / `G-80`: Accepted normalized `[0..1]` UV rects in `wgpu_renderer.rs` and `cpu_ref.rs` while keeping pixel-coordinate compatibility; registered non-interactive `ImageWidget` (`Image texture=@id uv=... fit=...`).
+    - `G-87`: Added bounded 4,096-entry `shape_cache` (`FontSystem::shape_text_styled_cached -> Arc<ShapedLine>`) invalidated on font hot-reload and wired it into `wgpu_renderer.rs` and `cpu_ref.rs` so partial DisplayList updates reuse shaped glyph runs in O(1).
+- **Verification Results:**
+  - `.\scripts\check-deps.ps1` (7/7 crates, 0 forbidden), `cargo fmt --all` clean, `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings in both `D:\Axiom_UI` and `D:\Axiom_UI_Samples`), `cargo clippy -p axiom-ui --no-default-features --offline -- -D warnings` (0 warnings).
+  - `cargo test --workspace --offline` (**88/88** main tests including new `m11_gaps_and_dock` 9/9 + **5/5** external sample tests = **93/93 PASS**), live `standalone_app --smoke 3` (PASS). Tagged **`v0.11.0-m11`**.

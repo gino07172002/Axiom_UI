@@ -843,6 +843,193 @@ impl UnifiedUiEngine {
         Some((sx, sy))
     }
 
+    /// Return the live screen-space rectangle of `author_id` accounting for all ancestor
+    /// `ScrollView` scroll offsets (`F3`, `G-76`).
+    pub fn screen_rect(&self, author_id: &str) -> Option<Rect> {
+        let inst_id = self.instance_id_by_author(author_id)?;
+        let mut r = *self.layout.rects.get(author_id)?;
+        for anc in self.ancestor_chain(&inst_id).into_iter().skip(1) {
+            if let Some(st) = self.instances.state(&anc) {
+                let sx = st
+                    .get("scroll_x")
+                    .and_then(TypedValue::as_f64)
+                    .unwrap_or(0.0) as f32;
+                let sy = st
+                    .get("scroll_y")
+                    .and_then(TypedValue::as_f64)
+                    .unwrap_or(0.0) as f32;
+                if sx != 0.0 || sy != 0.0 {
+                    r.x -= sx;
+                    r.y -= sy;
+                }
+            }
+        }
+        Some(r)
+    }
+
+    /// Return the visible (clipped) screen-space rectangle of `author_id`, intersecting its
+    /// scrolled rect with all clipping/scrollable ancestors (`None` if fully clipped out, `F3`, `G-76`).
+    pub fn visible_rect(&self, author_id: &str) -> Option<Rect> {
+        let inst_id = self.instance_id_by_author(author_id)?;
+        let mut vis = self.screen_rect(author_id)?;
+        for anc in self.ancestor_chain(&inst_id).into_iter().skip(1) {
+            let clips = self
+                .id_to_node_index
+                .get(&anc)
+                .and_then(|p| node_at_path(&self.active_root, p))
+                .is_some_and(|n| {
+                    matches!(n.kind.as_str(), "ScrollView" | "Scroll")
+                        || self.resolved_props.get(&anc).is_some_and(|pr| {
+                            matches!(pr.get("clip"), Some(TypedValue::Bool(true)))
+                                || matches!(
+                                    pr.get("overflow").and_then(TypedValue::as_str),
+                                    Some("hidden" | "scroll" | "auto")
+                                )
+                        })
+                });
+            if clips {
+                let anc_r = self.screen_rect(&anc.author_id)?;
+                vis = intersect_rects(vis, anc_r)?;
+            }
+        }
+        Some(vis)
+    }
+
+    /// Adjust ancestor `ScrollView` scroll offsets by the minimum amount required to bring
+    /// `author_id` fully into view (`F3`, `G-76`). Returns `true` if any scroll offset changed.
+    pub fn scroll_into_view(&mut self, author_id: &str) -> bool {
+        let Some(inst_id) = self.instance_id_by_author(author_id) else {
+            return false;
+        };
+        let Some(mut cur_r) = self.layout.rects.get(author_id).copied() else {
+            return false;
+        };
+        let ancestors: Vec<InstanceId> =
+            self.ancestor_chain(&inst_id).into_iter().skip(1).collect();
+        let mut changed = false;
+        for anc in ancestors {
+            let is_scroll = self
+                .id_to_node_index
+                .get(&anc)
+                .and_then(|p| node_at_path(&self.active_root, p))
+                .is_some_and(|n| matches!(n.kind.as_str(), "ScrollView" | "Scroll"))
+                || self.instances.state(&anc).is_some_and(|st| {
+                    st.contains_key("__max_scroll_y") || st.contains_key("__max_scroll_x")
+                });
+            if !is_scroll {
+                continue;
+            }
+            let Some(vp) = self.layout.rects.get(&anc.author_id).copied() else {
+                continue;
+            };
+            let (sx, sy, max_sx, max_sy) = {
+                let Some(st) = self.instances.state(&anc) else {
+                    continue;
+                };
+                (
+                    st.get("scroll_x")
+                        .and_then(TypedValue::as_f64)
+                        .unwrap_or(0.0) as f32,
+                    st.get("scroll_y")
+                        .and_then(TypedValue::as_f64)
+                        .unwrap_or(0.0) as f32,
+                    st.get("__max_scroll_x")
+                        .and_then(TypedValue::as_f64)
+                        .unwrap_or(f64::INFINITY) as f32,
+                    st.get("__max_scroll_y")
+                        .and_then(TypedValue::as_f64)
+                        .unwrap_or(f64::INFINITY) as f32,
+                )
+            };
+            let mut new_sx = sx;
+            let mut new_sy = sy;
+            let vis_top = cur_r.y - sy;
+            let vis_bottom = cur_r.bottom() - sy;
+            if vis_top < vp.y {
+                new_sy = (cur_r.y - vp.y).clamp(0.0, max_sy.max(0.0));
+            } else if vis_bottom > vp.bottom() {
+                new_sy = (cur_r.bottom() - vp.bottom()).clamp(0.0, max_sy.max(0.0));
+            }
+            let vis_left = cur_r.x - sx;
+            let vis_right = cur_r.right() - sx;
+            if vis_left < vp.x {
+                new_sx = (cur_r.x - vp.x).clamp(0.0, max_sx.max(0.0));
+            } else if vis_right > vp.right() {
+                new_sx = (cur_r.right() - vp.right()).clamp(0.0, max_sx.max(0.0));
+            }
+            if (new_sx - sx).abs() > 0.01 || (new_sy - sy).abs() > 0.01 {
+                if let Some(st) = self.instances.state_mut(&anc) {
+                    st.insert("scroll_x".into(), TypedValue::Float(new_sx as f64));
+                    st.insert("scroll_y".into(), TypedValue::Float(new_sy as f64));
+                    let at_bottom = max_sy.is_finite() && (max_sy - new_sy) <= 2.0;
+                    st.insert("__pinned_bottom".into(), TypedValue::Bool(at_bottom));
+                    st.insert("user_scrolled_up".into(), TypedValue::Bool(!at_bottom));
+                }
+                self.dirty_paint = true;
+                changed = true;
+            }
+            cur_r = Rect::new(cur_r.x - new_sx, cur_r.y - new_sy, cur_r.w, cur_r.h);
+        }
+        changed
+    }
+
+    /// Immediately propagate committed `<->` writes (or external `set_state`) into `resolved_props`
+    /// so consecutive `text_input` / `key_event` calls without an intervening `resolve_frame` always
+    /// edit the latest value (`I2`, `G-86`).
+    pub fn sync_bound_resolved_props(&mut self, writes: &[(String, TypedValue)]) {
+        if writes.is_empty() {
+            return;
+        }
+        for (inst_id, node_path) in &self.id_to_node_index {
+            if let Some(ir_node) = node_at_path(&self.active_root, node_path) {
+                if let Some(ref bp) = ir_node.bind {
+                    if let Some((_, val)) = writes.iter().rev().find(|(p, _)| p == bp) {
+                        self.resolved_props
+                            .entry(inst_id.clone())
+                            .or_default()
+                            .insert("value".into(), val.clone());
+                    }
+                }
+                for (prop_k, prop_v) in &ir_node.props {
+                    if let PropValue::Binding(bp) = prop_v {
+                        if let Some((_, val)) = writes.iter().rev().find(|(p, _)| p == bp) {
+                            self.resolved_props
+                                .entry(inst_id.clone())
+                                .or_default()
+                                .insert(prop_k.clone(), val.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn commit_and_sync_writes(&mut self) -> Vec<crate::runtime::HostWriteCommand> {
+        let committed = self.reactive.commit_writes();
+        if !committed.is_empty() {
+            let pairs: Vec<(String, TypedValue)> = committed
+                .iter()
+                .map(|w| (w.path.clone(), w.value.clone()))
+                .collect();
+            self.sync_bound_resolved_props(&pairs);
+        }
+        committed
+    }
+}
+
+fn intersect_rects(a: Rect, b: Rect) -> Option<Rect> {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = a.right().min(b.right());
+    let y1 = a.bottom().min(b.bottom());
+    if x1 > x0 && y1 > y0 {
+        Some(Rect::new(x0, y0, x1 - x0, y1 - y0))
+    } else {
+        None
+    }
+}
+
+impl UnifiedUiEngine {
     /// Register or override a declarative `SkinDef` by name (`SKIN-01`, `M8.1`).
     pub fn register_skin(&mut self, skin: SkinDef) {
         self.skins.insert(skin.name.clone(), skin);
@@ -1387,7 +1574,7 @@ impl UnifiedUiEngine {
                         self.pressed.clear();
                         self.instances
                             .release_capture_on_surface(surface_id, pointer_id);
-                        outcome.write_proposals = self.reactive.commit_writes();
+                        outcome.write_proposals = self.commit_and_sync_writes();
                         return Ok(outcome);
                     }
                 } else {
@@ -1953,7 +2140,7 @@ impl UnifiedUiEngine {
                 .release_capture_on_surface(surface_id, pointer_id);
         }
 
-        outcome.write_proposals = self.reactive.commit_writes();
+        outcome.write_proposals = self.commit_and_sync_writes();
         Ok(outcome)
     }
 
@@ -2116,7 +2303,7 @@ impl UnifiedUiEngine {
                 outcome.rejected_writes.push((path, err.to_string()));
             }
         }
-        outcome.write_proposals = self.reactive.commit_writes();
+        outcome.write_proposals = self.commit_and_sync_writes();
         Ok(outcome)
     }
 
@@ -2150,7 +2337,7 @@ impl UnifiedUiEngine {
             }
             if self.close_overlays() {
                 outcome.consumed = true;
-                outcome.write_proposals = self.reactive.commit_writes();
+                outcome.write_proposals = self.commit_and_sync_writes();
                 return Ok(outcome);
             }
         }
@@ -2262,6 +2449,10 @@ impl UnifiedUiEngine {
         // Focus traversal on unconsumed Tab / Shift+Tab
         if !outcome.consumed && key.key == "Tab" {
             self.cycle_focus(key.modifiers.shift);
+            if let Some(focused_author) = self.instances.focus.as_ref().map(|i| i.author_id.clone())
+            {
+                self.scroll_into_view(&focused_author);
+            }
             outcome.consumed = true;
             outcome.effective_target = self.instances.focus.clone();
             outcome.hit_author_id = self.instances.focus.as_ref().map(|i| i.author_id.clone());
@@ -2273,7 +2464,7 @@ impl UnifiedUiEngine {
                 outcome.rejected_writes.push((path, err.to_string()));
             }
         }
-        outcome.write_proposals = self.reactive.commit_writes();
+        outcome.write_proposals = self.commit_and_sync_writes();
         Ok(outcome)
     }
 
@@ -2377,7 +2568,7 @@ impl UnifiedUiEngine {
                 outcome.rejected_writes.push((path, err.to_string()));
             }
         }
-        outcome.write_proposals = self.reactive.commit_writes();
+        outcome.write_proposals = self.commit_and_sync_writes();
         Ok(outcome)
     }
 
@@ -2390,10 +2581,10 @@ impl UnifiedUiEngine {
         }
     }
 
-    /// Return the logical caret/input rect of the currently focused widget for OS IME positioning.
+    /// Return the logical screen-space caret/input rect of the currently focused widget for OS IME positioning (`G-76`, `G-85`).
     pub fn ime_cursor_area(&self) -> Option<Rect> {
         let focused = self.instances.focus.as_ref()?;
-        let rect = *self.layout.rects.get(&focused.author_id)?;
+        let rect = self.screen_rect(&focused.author_id)?;
         if let Some(path) = self.id_to_node_index.get(focused) {
             if let Some(ir_node) = node_at_path(&self.active_root, path) {
                 if let Some(provider) = self.widget_registry.get(&ir_node.kind) {

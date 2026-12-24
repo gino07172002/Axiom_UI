@@ -583,6 +583,7 @@ pub fn round_trip_editor_dock_spec_v1(spec_json: &str) -> Result<String, Adapter
         v: 1,
         main,
         windows,
+        pane_meta: Default::default(),
     };
     let ctrl = DockController::new(ws)
         .map_err(|e| AdapterError::Core(format!("dock validation failed: {e}")))?;

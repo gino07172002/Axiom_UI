@@ -59,12 +59,12 @@ pub use axiom_ui_core::{
     ActionRef, ActiveDrag, Affine2D, AxisMapping, BlendMode, Catalog, Color, ColorProfile,
     CommandPermissions, Constraints, CoreAccessibleNode, CustomLayoutAlgorithm, DisplayCmd,
     DisplayList, DragDropEvent, DragPayload, DropShadow, FileDialogRequest, FillRule, FilterOp,
-    FrameInputOutcome, GradientStop, HeuristicTextMeasurer, Insets, KeyModifiers, LayoutNode,
-    LayoutRegistry, LayoutStyle, Length, LinearGradient, MeshVertex, NodeKindSpec, PaintFill,
-    PointerButton, PropValue, Rect, ResourceHandle, Shape, SkinDef, SkinSlotDef, SourceSpan,
-    StrokeStyle, TextAlign, TextMeasurer, TypedValue, UiError, UiHitResult, UiKeyEvent,
-    UnifiedFrameCounters, UnifiedUiEngine, ValueType, WidgetEventCtx, WidgetPaintCtx,
-    WidgetPaintProvider, WidgetPaintRegistry, SCHEMA_VERSION,
+    FrameInputOutcome, GlyphItem, GradientStop, HeuristicTextMeasurer, Insets, KeyModifiers,
+    LayoutNode, LayoutRegistry, LayoutStyle, Length, LinearGradient, MeshVertex, NineSlice,
+    NineSliceCenter, NodeKindSpec, PaintFill, PointerButton, PropValue, Rect, ResourceHandle,
+    Shape, SkinDef, SkinSlotDef, SourceSpan, StrokeStyle, TextAlign, TextMeasurer, TypedValue,
+    UiError, UiHitResult, UiKeyEvent, UnifiedFrameCounters, UnifiedUiEngine, ValueType,
+    WidgetEventCtx, WidgetPaintCtx, WidgetPaintProvider, WidgetPaintRegistry, SCHEMA_VERSION,
 };
 #[cfg(feature = "desktop")]
 pub use axiom_ui_platform::{
@@ -152,8 +152,9 @@ mod embedded_platform_stubs {
 }
 
 pub use axiom_ui_widgets::{
-    register_standard_widgets, DockController, DockDragPreview, DockNode, DockSplitterLayout,
-    DockTabGroupLayout, DockWorkspace, DropZone, FloatingPane, PathLayout, RadialLayout, SplitAxis,
+    register_standard_widgets, DockController, DockDragPreview, DockFloatingWindowLayout, DockNode,
+    DockPaneMeta, DockSplitterLayout, DockTabGroupLayout, DockWorkspace, DropZone, FloatingPane,
+    PathLayout, RadialLayout, SplitAxis,
 };
 #[cfg(not(feature = "desktop"))]
 pub use embedded_platform_stubs::{ClipboardService, FileDialogService, FrameMetrics};
@@ -1215,9 +1216,12 @@ impl UiSession {
         let tv = value.into_typed_value();
         self.state.insert(key.clone(), tv.clone());
         let _ = self.engine.reactive.set_input(key.clone(), tv.clone());
+        self.engine
+            .sync_bound_resolved_props(&[(key.clone(), tv.clone())]);
         self.engine.mark_dirty_paint();
         for eng in self.secondary_engines.values_mut() {
             let _ = eng.reactive.set_input(key.clone(), tv.clone());
+            eng.sync_bound_resolved_props(&[(key.clone(), tv.clone())]);
             eng.mark_dirty_paint();
         }
     }
@@ -1865,6 +1869,62 @@ impl UiSession {
         self.surface_layout_rect(1, author_id)
     }
 
+    /// Return the live screen-space rectangle of `author_id` on `surface_id` accounting for
+    /// ancestor `ScrollView` scroll offsets (`F3`, `G-76`).
+    pub fn surface_screen_rect(&self, surface_id: u64, author_id: &str) -> Option<Rect> {
+        self.engine_for_surface(surface_id).screen_rect(author_id)
+    }
+
+    /// Return the live screen-space rectangle of `author_id` on the primary surface (`F3`, `G-76`).
+    pub fn screen_rect(&self, author_id: &str) -> Option<Rect> {
+        self.surface_screen_rect(1, author_id)
+    }
+
+    /// Return the visible (clipped) screen-space rectangle of `author_id` on `surface_id`, or
+    /// `None` if completely scrolled/clipped out of view (`F3`, `G-76`).
+    pub fn surface_visible_rect(&self, surface_id: u64, author_id: &str) -> Option<Rect> {
+        self.engine_for_surface(surface_id).visible_rect(author_id)
+    }
+
+    /// Return the visible (clipped) screen-space rectangle of `author_id` on the primary surface (`F3`, `G-76`).
+    pub fn visible_rect(&self, author_id: &str) -> Option<Rect> {
+        self.surface_visible_rect(1, author_id)
+    }
+
+    /// Scroll ancestor `ScrollView`(s) on `surface_id` by the minimum offset needed to bring
+    /// `author_id` fully into view (`F3`, `G-76`).
+    pub fn surface_scroll_into_view(&mut self, surface_id: u64, author_id: &str) -> bool {
+        self.ensure_surface_engine(surface_id)
+            .scroll_into_view(author_id)
+    }
+
+    /// Scroll ancestor `ScrollView`(s) on the primary surface so `author_id` is visible (`F3`, `G-76`).
+    pub fn scroll_into_view(&mut self, author_id: &str) -> bool {
+        self.surface_scroll_into_view(1, author_id)
+    }
+
+    /// Update live IME composition preedit text and optional byte cursor range on `surface_id`.
+    /// Available in both desktop and embedded (`default-features = false`) builds (`I1`, `G-85`).
+    pub fn ime_preedit(&mut self, surface_id: u64, text: &str, cursor: Option<(usize, usize)>) {
+        self.active_surface_id = surface_id;
+        self.ensure_surface_engine(surface_id)
+            .ime_preedit_event(text, cursor);
+    }
+
+    /// Commit IME text on `surface_id`, clearing any active preedit string (`I1`, `G-85`).
+    pub fn ime_commit(&mut self, surface_id: u64, text: &str) -> Result<FrameInputOutcome> {
+        self.active_surface_id = surface_id;
+        self.ensure_surface_engine(surface_id)
+            .ime_preedit_event("", None);
+        self.text_input_on_surface(surface_id, text)
+    }
+
+    /// Return the screen-space logical cursor rect of the currently focused input on `surface_id`
+    /// for OS IME candidate window placement (`I1`, `G-85`).
+    pub fn ime_cursor_area(&self, surface_id: u64) -> Option<Rect> {
+        self.engine_for_surface(surface_id).ime_cursor_area()
+    }
+
     fn ensure_embedded_renderer(
         &mut self,
         device: &wgpu::Device,
@@ -2123,9 +2183,7 @@ impl StandaloneUiApp for UiSession {
     }
 
     fn on_ime_preedit(&mut self, surface_id: u64, text: &str, cursor: Option<(usize, usize)>) {
-        self.active_surface_id = surface_id;
-        self.ensure_surface_engine(surface_id)
-            .ime_preedit_event(text, cursor);
+        UiSession::ime_preedit(self, surface_id, text, cursor);
     }
 
     fn on_ime_commit(&mut self, text: &str) {
@@ -2134,16 +2192,13 @@ impl StandaloneUiApp for UiSession {
     }
 
     fn on_ime_commit_on_surface(&mut self, surface_id: u64, text: &str) {
-        self.active_surface_id = surface_id;
-        self.ensure_surface_engine(surface_id)
-            .ime_preedit_event("", None);
-        if let Err(err) = self.text_input_on_surface(surface_id, text) {
+        if let Err(err) = UiSession::ime_commit(self, surface_id, text) {
             self.runtime_errors.push(err.to_string());
         }
     }
 
     fn ime_cursor_area(&self, surface_id: u64) -> Option<Rect> {
-        self.engine_for_surface(surface_id).ime_cursor_area()
+        UiSession::ime_cursor_area(self, surface_id)
     }
 
     fn build_accessibility_tree(&self, surface_id: u64) -> accesskit::TreeUpdate {
@@ -2517,6 +2572,30 @@ impl HeadlessApp {
 
     pub fn layout_rect(&self, author_id: &str) -> Option<Rect> {
         self.session.layout_rect(author_id)
+    }
+
+    pub fn screen_rect(&self, author_id: &str) -> Option<Rect> {
+        self.session.screen_rect(author_id)
+    }
+
+    pub fn visible_rect(&self, author_id: &str) -> Option<Rect> {
+        self.session.visible_rect(author_id)
+    }
+
+    pub fn scroll_into_view(&mut self, author_id: &str) -> bool {
+        self.session.scroll_into_view(author_id)
+    }
+
+    pub fn ime_preedit(&mut self, text: &str, cursor: Option<(usize, usize)>) {
+        self.session.ime_preedit(1, text, cursor);
+    }
+
+    pub fn ime_commit(&mut self, text: &str) -> Result<FrameInputOutcome> {
+        self.session.ime_commit(1, text)
+    }
+
+    pub fn ime_cursor_area(&self) -> Option<Rect> {
+        self.session.ime_cursor_area(1)
     }
 
     pub fn counters(&self) -> UnifiedFrameCounters {

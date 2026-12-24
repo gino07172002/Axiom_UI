@@ -847,9 +847,14 @@ impl<'a> CpuReferenceRenderer<'a> {
         clips: &[ClipEntry],
     ) {
         let scale_est = world.determinant().abs().sqrt().max(0.5);
-        let shaped =
-            self.fonts
-                .shape_text_styled(text, font_family, size, weight, max_width, scale_est);
+        let shaped = self.fonts.shape_text_styled_cached(
+            text,
+            font_family,
+            size,
+            weight,
+            max_width,
+            scale_est,
+        );
         let anchor = world.transform_point([x, y]);
         let start_x = match align {
             TextAlign::Left => anchor[0],
@@ -914,6 +919,22 @@ impl<'a> CpuReferenceRenderer<'a> {
             .min(canvas.height as i32)
             .max(0) as u32;
 
+        let (src_x, src_y, src_w, src_h) = if src_rect.x >= 0.0
+            && src_rect.y >= 0.0
+            && src_rect.right() <= 1.0001
+            && src_rect.bottom() <= 1.0001
+            && img.width > 1
+            && img.height > 1
+        {
+            (
+                src_rect.x * img.width as f32,
+                src_rect.y * img.height as f32,
+                src_rect.w * img.width as f32,
+                src_rect.h * img.height as f32,
+            )
+        } else {
+            (src_rect.x, src_rect.y, src_rect.w, src_rect.h)
+        };
         for y in y0..y1 {
             for x in x0..x1 {
                 let px = x as f32 + 0.5;
@@ -927,10 +948,10 @@ impl<'a> CpuReferenceRenderer<'a> {
                 }
                 let u = ((lp[0] - dst_rect.x) / dst_rect.w.max(1e-4)).clamp(0.0, 0.9999);
                 let v = ((lp[1] - dst_rect.y) / dst_rect.h.max(1e-4)).clamp(0.0, 0.9999);
-                let sx = (src_rect.x + u * src_rect.w)
+                let sx = (src_x + u * src_w)
                     .floor()
                     .clamp(0.0, (img.width - 1) as f32) as u32;
-                let sy = (src_rect.y + v * src_rect.h)
+                let sy = (src_y + v * src_h)
                     .floor()
                     .clamp(0.0, (img.height - 1) as f32) as u32;
                 let p = img.pixel(sx, sy);

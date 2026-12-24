@@ -67,6 +67,7 @@ pub fn register_standard_widgets(reg: &mut WidgetPaintRegistry) {
     reg.register("Collapsible", Arc::new(CollapsibleWidget));
     reg.register("Spinner", Arc::new(SpinnerWidget));
     reg.register("Link", Arc::new(LinkWidget));
+    reg.register("Image", Arc::new(ImageWidget));
 }
 
 // ============================================================================
@@ -564,17 +565,35 @@ impl WidgetPaintProvider for ButtonWidget {
         let pad_x = prop_f32(props, "padding").unwrap_or(10.0);
         let has_icon = prop_u32(props, "icon_texture").is_some()
             || prop_str(props, "icon").is_some_and(|s| !s.is_empty());
+        let has_right_icon = prop_u32(props, "right_icon_texture").is_some()
+            || prop_str(props, "right_icon").is_some_and(|s| !s.is_empty());
         let icon_extra = if has_icon {
-            prop_f32(props, "icon_size").unwrap_or(16.0) + if label.is_empty() { 14.0 } else { 8.0 }
+            prop_f32(props, "icon_size").unwrap_or(16.0)
+                + if label.is_empty() && !has_right_icon {
+                    14.0
+                } else {
+                    8.0
+                }
         } else {
             0.0
         };
-        let (w, h) = if label.is_empty() && has_icon {
-            (icon_extra.max(30.0), 30.0)
+        let right_icon_extra = if has_right_icon {
+            prop_f32(props, "right_icon_size").unwrap_or(14.0)
+                + if label.is_empty() && !has_icon {
+                    14.0
+                } else {
+                    8.0
+                }
+        } else {
+            0.0
+        };
+        let total_icon_extra = icon_extra + right_icon_extra;
+        let (w, h) = if label.is_empty() && (has_icon || has_right_icon) {
+            (total_icon_extra.max(30.0), 30.0)
         } else {
             let (tw, th) = measurer.measure_text_weighted(label, font_family, size, weight, None);
             (
-                (tw + pad_x * 2.0 + icon_extra).max(32.0),
+                (tw + pad_x * 2.0 + total_icon_extra).max(32.0),
                 (th + 10.0).max(28.0),
             )
         };
@@ -690,64 +709,203 @@ impl WidgetPaintProvider for ButtonWidget {
         let icon_tex = prop_u32(ctx.props, "icon_texture");
         let icon_glyph = prop_str(ctx.props, "icon").filter(|s| !s.is_empty());
         let has_icon = icon_tex.is_some() || icon_glyph.is_some();
-        if has_icon {
-            let icon_sz = prop_f32(ctx.props, "icon_size")
+        let right_icon_tex = prop_u32(ctx.props, "right_icon_texture");
+        let right_icon_glyph = prop_str(ctx.props, "right_icon").filter(|s| !s.is_empty());
+        let has_right_icon = right_icon_tex.is_some() || right_icon_glyph.is_some();
+        let align = match prop_str(ctx.props, "text_align") {
+            Some("left") | Some("start") => TextAlign::Left,
+            Some("right") | Some("end") => TextAlign::Right,
+            _ => TextAlign::Center,
+        };
+        let pad_x = prop_f32(ctx.props, "padding")
+            .unwrap_or(8.0)
+            .clamp(4.0, 24.0);
+        let gap = 6.0;
+        let icon_sz = if has_icon {
+            prop_f32(ctx.props, "icon_size")
                 .unwrap_or(16.0)
-                .min((r.h - 6.0).max(10.0));
-            let uv = parse_uv_value(ctx.props.get("icon_uv"));
-            let tint = prop_color(ctx.props, "icon_tint").unwrap_or(if icon_tex.is_some() {
-                if ctx.disabled {
-                    with_alpha(Color::WHITE, 130)
+                .min((r.h - 6.0).max(10.0))
+        } else {
+            0.0
+        };
+        let right_icon_sz = if has_right_icon {
+            prop_f32(ctx.props, "right_icon_size")
+                .unwrap_or(14.0)
+                .min((r.h - 6.0).max(10.0))
+        } else {
+            0.0
+        };
+
+        let emit_left = |x: f32, out: &mut Vec<DisplayCmd>| {
+            if has_icon {
+                let uv = parse_uv_value(ctx.props.get("icon_uv"));
+                let tint = prop_color(ctx.props, "icon_tint").unwrap_or(if icon_tex.is_some() {
+                    if ctx.disabled {
+                        with_alpha(Color::WHITE, 130)
+                    } else {
+                        Color::WHITE
+                    }
                 } else {
-                    Color::WHITE
-                }
-            } else {
-                color
-            });
-            if label.is_empty() {
-                let dst = Rect::new(
-                    r.x + (r.w - icon_sz) * 0.5,
-                    r.y + (r.h - icon_sz) * 0.5,
-                    icon_sz,
-                    icon_sz,
-                );
-                emit_icon_cmd(out, dst, icon_tex, uv, tint, icon_glyph, size);
-            } else {
-                let text_w = ctx
-                    .text_measurer
-                    .cursor_x_for_byte(label, label.len(), font_family, size, weight)
-                    .min((r.w - icon_sz - 18.0).max(8.0));
-                let gap = 6.0;
-                let total_w = icon_sz + gap + text_w;
-                let start_x = r.x + ((r.w - total_w) * 0.5).max(6.0);
-                let dst = Rect::new(start_x, r.y + (r.h - icon_sz) * 0.5, icon_sz, icon_sz);
-                emit_icon_cmd(out, dst, icon_tex, uv, tint, icon_glyph, size * 0.95);
-                push_text(
+                    color
+                });
+                let dst = Rect::new(x, r.y + (r.h - icon_sz) * 0.5, icon_sz, icon_sz);
+                emit_icon_cmd(
                     out,
-                    label,
-                    start_x + icon_sz + gap,
-                    r.y + r.h * 0.5,
-                    size,
-                    weight,
-                    color,
-                    TextAlign::Left,
-                    Some((r.right() - (start_x + icon_sz + gap) - 6.0).max(8.0)),
-                    font_family,
+                    dst,
+                    icon_tex,
+                    uv,
+                    tint,
+                    icon_glyph,
+                    if label.is_empty() { size } else { size * 0.95 },
                 );
             }
-        } else {
+        };
+        let emit_right = |x: f32, out: &mut Vec<DisplayCmd>| {
+            if has_right_icon {
+                let uv = parse_uv_value(ctx.props.get("right_icon_uv"));
+                let tint = prop_color(ctx.props, "right_icon_tint").unwrap_or(
+                    if right_icon_tex.is_some() {
+                        if ctx.disabled {
+                            with_alpha(Color::WHITE, 130)
+                        } else {
+                            Color::WHITE
+                        }
+                    } else {
+                        color
+                    },
+                );
+                let dst = Rect::new(
+                    x,
+                    r.y + (r.h - right_icon_sz) * 0.5,
+                    right_icon_sz,
+                    right_icon_sz,
+                );
+                emit_icon_cmd(
+                    out,
+                    dst,
+                    right_icon_tex,
+                    uv,
+                    tint,
+                    right_icon_glyph,
+                    if label.is_empty() { size } else { size * 0.92 },
+                );
+            }
+        };
+
+        if label.is_empty() {
+            if has_icon && has_right_icon {
+                let total_w = icon_sz + gap + right_icon_sz;
+                let sx = r.x + ((r.w - total_w) * 0.5).max(4.0);
+                emit_left(sx, out);
+                emit_right(sx + icon_sz + gap, out);
+            } else if has_icon {
+                emit_left(r.x + (r.w - icon_sz) * 0.5, out);
+            } else if has_right_icon {
+                emit_right(r.x + (r.w - right_icon_sz) * 0.5, out);
+            }
+        } else if !has_icon && !has_right_icon {
+            let max_w = (r.w - pad_x * 2.0 + 4.0).min(r.w - 4.0).max(8.0);
+            let tx = match align {
+                TextAlign::Left => r.x + pad_x,
+                TextAlign::Right => r.right() - pad_x,
+                TextAlign::Center => r.x + r.w * 0.5,
+            };
             push_text(
                 out,
                 label,
-                r.x + r.w * 0.5,
+                tx,
                 r.y + r.h * 0.5,
                 size,
                 weight,
                 color,
-                TextAlign::Center,
-                Some((r.w - 12.0).max(8.0)),
+                align,
+                Some(max_w),
                 font_family,
             );
+        } else {
+            let left_slot = if has_icon { icon_sz + gap } else { 0.0 };
+            let right_slot = if has_right_icon {
+                right_icon_sz + gap
+            } else {
+                0.0
+            };
+            let avail_text_w = (r.w - pad_x * 2.0 - left_slot - right_slot).max(8.0);
+            let (measured_tw, _) =
+                ctx.text_measurer
+                    .measure_text_weighted(label, font_family, size, weight, None);
+            let text_w = measured_tw.min(avail_text_w);
+            match align {
+                TextAlign::Left => {
+                    let mut cx = r.x + pad_x;
+                    if has_icon {
+                        emit_left(cx, out);
+                        cx += left_slot;
+                    }
+                    push_text(
+                        out,
+                        label,
+                        cx,
+                        r.y + r.h * 0.5,
+                        size,
+                        weight,
+                        color,
+                        TextAlign::Left,
+                        Some(avail_text_w),
+                        font_family,
+                    );
+                    if has_right_icon {
+                        emit_right((r.right() - pad_x - right_icon_sz).max(cx), out);
+                    }
+                }
+                TextAlign::Right => {
+                    let mut rx = r.right() - pad_x;
+                    if has_right_icon {
+                        emit_right(rx - right_icon_sz, out);
+                        rx -= right_slot;
+                    }
+                    push_text(
+                        out,
+                        label,
+                        rx,
+                        r.y + r.h * 0.5,
+                        size,
+                        weight,
+                        color,
+                        TextAlign::Right,
+                        Some(avail_text_w),
+                        font_family,
+                    );
+                    if has_icon {
+                        emit_left((r.x + pad_x).min(rx - text_w - left_slot), out);
+                    }
+                }
+                TextAlign::Center => {
+                    let total_w = left_slot + text_w + right_slot;
+                    let mut cx = r.x + ((r.w - total_w) * 0.5).max(pad_x * 0.5);
+                    if has_icon {
+                        emit_left(cx, out);
+                        cx += left_slot;
+                    }
+                    push_text(
+                        out,
+                        label,
+                        cx,
+                        r.y + r.h * 0.5,
+                        size,
+                        weight,
+                        color,
+                        TextAlign::Left,
+                        Some((r.right() - cx - right_slot - 4.0).max(8.0)),
+                        font_family,
+                    );
+                    if has_right_icon {
+                        emit_right(
+                            (cx + text_w + gap).min(r.right() - right_icon_sz - 4.0),
+                            out,
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -1208,6 +1366,17 @@ impl WidgetPaintProvider for RadioButtonWidget {
 struct SliderWidget;
 
 impl SliderWidget {
+    fn show_value(props: &IndexMap<String, TypedValue>) -> bool {
+        prop_bool(props, "show_value").unwrap_or(true)
+    }
+
+    fn track_geom(rect: Rect, props: &IndexMap<String, TypedValue>) -> (f32, f32) {
+        let track_x = rect.x + 8.0;
+        let reserve_right = if Self::show_value(props) { 60.0 } else { 16.0 };
+        let track_w = (rect.w - reserve_right).max(24.0);
+        (track_x, track_w)
+    }
+
     fn bounds_and_val(
         props: &IndexMap<String, TypedValue>,
         state: &IndexMap<String, TypedValue>,
@@ -1215,11 +1384,26 @@ impl SliderWidget {
         let min = prop_f32(props, "min").unwrap_or(0.0);
         let max = prop_f32(props, "max").unwrap_or(100.0);
         let step = prop_f32(props, "step").unwrap_or(0.0);
-        let raw = state
-            .get("value")
-            .and_then(TypedValue::as_f64)
-            .or_else(|| props.get("value").and_then(TypedValue::as_f64))
-            .unwrap_or(min as f64) as f32;
+        // `G-75`: Only use local `drag_value` while actively dragging; once released (or on host
+        // `set_state`/undo/write failure), bound sliders follow live `props["value"]`. Unbound
+        // sliders fall back to `state["value"]` when no bound value exists.
+        let dragging = state
+            .get("dragging")
+            .and_then(TypedValue::as_bool)
+            .unwrap_or(false);
+        let raw = if dragging {
+            state
+                .get("drag_value")
+                .and_then(TypedValue::as_f64)
+                .or_else(|| props.get("value").and_then(TypedValue::as_f64))
+                .or_else(|| state.get("value").and_then(TypedValue::as_f64))
+        } else {
+            state
+                .get("value")
+                .and_then(TypedValue::as_f64)
+                .or_else(|| props.get("value").and_then(TypedValue::as_f64))
+        }
+        .unwrap_or(min as f64) as f32;
         let lo = min.min(max);
         let hi = max.max(min + 1e-4);
         (lo, hi, step, raw.clamp(lo, hi))
@@ -1227,16 +1411,22 @@ impl SliderWidget {
 
     fn set_from_x(&self, ctx: &mut WidgetEventCtx<'_>, x: f32) {
         let (lo, hi, step, _) = Self::bounds_and_val(ctx.props, ctx.state);
-        let track_x = ctx.rect.x + 8.0;
-        let track_w = (ctx.rect.w - 60.0).max(24.0);
+        let (track_x, track_w) = Self::track_geom(ctx.rect, ctx.props);
         let t = ((x - track_x) / track_w).clamp(0.0, 1.0);
         let mut v = lo + (hi - lo) * t;
         if step > 0.0 {
             v = ((v - lo) / step).round() * step + lo;
         }
         v = v.clamp(lo, hi);
+        ctx.state.insert("dragging".into(), TypedValue::Bool(true));
         ctx.state
-            .insert("value".into(), TypedValue::Float(v as f64));
+            .insert("drag_value".into(), TypedValue::Float(v as f64));
+        if ctx.bind_path.is_none() {
+            ctx.state
+                .insert("value".into(), TypedValue::Float(v as f64));
+        } else {
+            ctx.state.shift_remove("value");
+        }
         ctx.propose_bind_write(TypedValue::Float(v as f64));
         ctx.dirty_paint = true;
     }
@@ -1298,8 +1488,7 @@ impl WidgetPaintProvider for SliderWidget {
         let (lo, hi, _, val) = Self::bounds_and_val(ctx.props, ctx.state);
         let frac = ((val - lo) / (hi - lo)).clamp(0.0, 1.0);
         let cy = ctx.rect.y + ctx.rect.h * 0.5;
-        let track_x = ctx.rect.x + 8.0;
-        let track_w = (ctx.rect.w - 60.0).max(24.0);
+        let (track_x, track_w) = Self::track_geom(ctx.rect, ctx.props);
         let fill_w = (track_w * frac).max(0.0);
 
         push_rect(
@@ -1347,23 +1536,33 @@ impl WidgetPaintProvider for SliderWidget {
             }),
             antialias: true,
         });
-        let readout = if (val - val.round()).abs() < 0.01 {
-            format!("{}", val.round() as i64)
-        } else {
-            format!("{val:.1}")
-        };
-        push_text(
-            out,
-            readout,
-            ctx.rect.right() - 4.0,
-            cy,
-            12.0,
-            500,
-            pal.text_muted,
-            TextAlign::Right,
-            Some(46.0),
-            "monospace",
-        );
+        if Self::show_value(ctx.props) {
+            let readout = match prop_u32(ctx.props, "decimals") {
+                Some(d) => {
+                    let prec = (d as usize).min(6);
+                    format!("{val:.prec$}")
+                }
+                None => {
+                    if (val - val.round()).abs() < 0.01 {
+                        format!("{}", val.round() as i64)
+                    } else {
+                        format!("{val:.1}")
+                    }
+                }
+            };
+            push_text(
+                out,
+                readout,
+                ctx.rect.right() - 4.0,
+                cy,
+                12.0,
+                500,
+                pal.text_muted,
+                TextAlign::Right,
+                Some(46.0),
+                "monospace",
+            );
+        }
     }
 
     fn on_pointer_event(
@@ -1374,7 +1573,7 @@ impl WidgetPaintProvider for SliderWidget {
         x: f32,
         _y: f32,
     ) -> bool {
-        if button != PointerButton::Left && kind != "pointermove" {
+        if button != PointerButton::Left && kind != "pointermove" && kind != "pointercancel" {
             return false;
         }
         match kind {
@@ -1389,7 +1588,17 @@ impl WidgetPaintProvider for SliderWidget {
             }
             "pointerup" => {
                 ctx.request_capture = Some(false);
+                ctx.state.insert("dragging".into(), TypedValue::Bool(false));
+                ctx.state.shift_remove("drag_value");
                 ctx.emit_node_action();
+                ctx.dirty_paint = true;
+                true
+            }
+            "pointercancel" => {
+                ctx.request_capture = Some(false);
+                ctx.state.insert("dragging".into(), TypedValue::Bool(false));
+                ctx.state.shift_remove("drag_value");
+                ctx.dirty_paint = true;
                 true
             }
             _ => false,
@@ -1407,8 +1616,12 @@ impl WidgetPaintProvider for SliderWidget {
             _ => None,
         };
         if let Some(v) = next {
-            ctx.state
-                .insert("value".into(), TypedValue::Float(v as f64));
+            if ctx.bind_path.is_none() {
+                ctx.state
+                    .insert("value".into(), TypedValue::Float(v as f64));
+            } else {
+                ctx.state.shift_remove("value");
+            }
             ctx.propose_bind_write(TypedValue::Float(v as f64));
             ctx.emit_node_action();
             ctx.dirty_paint = true;
@@ -6852,6 +7065,8 @@ struct MenuItemSpec {
     checked: Option<bool>,
     disabled: bool,
     separator: bool,
+    tooltip: Option<String>,
+    disabled_tooltip: Option<String>,
     children: Vec<MenuItemSpec>,
 }
 
@@ -6878,6 +7093,8 @@ impl MenuItemSpec {
                     checked: rec_bool(rec, "checked"),
                     disabled: rec_bool(rec, "disabled").unwrap_or(false),
                     separator,
+                    tooltip: rec_str(rec, "tooltip").map(str::to_string),
+                    disabled_tooltip: rec_str(rec, "disabled_tooltip").map(str::to_string),
                     children,
                 }
             }
@@ -6897,6 +7114,8 @@ impl MenuItemSpec {
                 checked: None,
                 disabled: false,
                 separator: true,
+                tooltip: None,
+                disabled_tooltip: None,
                 children: Vec::new(),
             };
         }
@@ -6905,6 +7124,8 @@ impl MenuItemSpec {
         let mut shortcut = None;
         let mut checked = None;
         let mut disabled = false;
+        let mut tooltip = None;
+        let mut disabled_tooltip = None;
         if s.contains(';') {
             let mut parts = s.split(';');
             label = parts.next().unwrap_or("").trim().to_string();
@@ -6915,6 +7136,8 @@ impl MenuItemSpec {
                         "shortcut" => shortcut = Some(val.trim().to_string()),
                         "checked" => checked = Some(val.trim() == "true"),
                         "disabled" => disabled = val.trim() == "true",
+                        "tooltip" => tooltip = Some(val.trim().to_string()),
+                        "disabled_tooltip" => disabled_tooltip = Some(val.trim().to_string()),
                         _ => {}
                     }
                 }
@@ -6927,7 +7150,20 @@ impl MenuItemSpec {
             checked,
             disabled,
             separator: false,
+            tooltip,
+            disabled_tooltip,
             children: Vec::new(),
+        }
+    }
+
+    fn effective_tooltip(&self) -> Option<&str> {
+        if self.disabled {
+            self.disabled_tooltip
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| self.tooltip.as_deref().filter(|s| !s.is_empty()))
+        } else {
+            self.tooltip.as_deref().filter(|s| !s.is_empty())
         }
     }
 
@@ -6937,6 +7173,10 @@ impl MenuItemSpec {
         } else {
             26.0
         }
+    }
+
+    fn is_selectable(&self) -> bool {
+        !self.separator && !self.disabled
     }
 }
 
@@ -6952,6 +7192,14 @@ fn parse_menu_items(props: &IndexMap<String, TypedValue>) -> Vec<MenuItemSpec> {
             .collect(),
         _ => Vec::new(),
     }
+}
+
+fn menu_content_height(items: &[MenuItemSpec]) -> f32 {
+    let mut total_h = 8.0f32;
+    for it in items {
+        total_h += it.row_height();
+    }
+    total_h.max(24.0)
 }
 
 fn menu_panel_size(items: &[MenuItemSpec], measurer: &dyn TextMeasurer) -> (f32, f32) {
@@ -6973,18 +7221,24 @@ fn menu_panel_size(items: &[MenuItemSpec], measurer: &dyn TextMeasurer) -> (f32,
     (max_w.min(340.0), total_h.max(24.0))
 }
 
+/// Clamp a menu popup into the viewport; if taller than the viewport, cap height so the menu
+/// scrolls internally rather than pushing items offscreen (`F6`, `G-78`).
 fn clamp_menu_rect(x: f32, y: f32, w: f32, h: f32, vp_w: f32, vp_h: f32) -> Rect {
-    let cx = if x + w > vp_w {
-        (vp_w - w - 4.0).max(4.0)
+    let max_w = (vp_w - 8.0).max(80.0);
+    let max_h = (vp_h - 8.0).max(48.0);
+    let eff_w = w.min(max_w);
+    let eff_h = h.min(max_h);
+    let cx = if x + eff_w > vp_w {
+        (vp_w - eff_w - 4.0).max(4.0)
     } else {
         x.max(4.0)
     };
-    let cy = if y + h > vp_h {
-        (vp_h - h - 4.0).max(4.0)
+    let cy = if y + eff_h > vp_h {
+        (vp_h - eff_h - 4.0).max(4.0)
     } else {
         y.max(4.0)
     };
-    Rect::new(cx, cy, w, h)
+    Rect::new(cx, cy, eff_w, eff_h)
 }
 
 fn parse_hovered_path(state: &IndexMap<String, TypedValue>) -> Vec<usize> {
@@ -7006,15 +7260,123 @@ fn format_hovered_path(path: &[usize]) -> String {
         .join(",")
 }
 
-/// Compute cascaded menu panel rects `(panel_rect, items_slice_indices)` for a root menu + open submenus.
+fn parse_menu_scrolls(state: &IndexMap<String, TypedValue>) -> Vec<f32> {
+    state
+        .get("menu_scrolls")
+        .and_then(TypedValue::as_str)
+        .map(|s| {
+            s.split(',')
+                .filter_map(|p| p.trim().parse::<f32>().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn format_menu_scrolls(scrolls: &[f32]) -> String {
+    scrolls
+        .iter()
+        .map(|v| format!("{v:.1}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn set_menu_hover_tooltip(state: &mut IndexMap<String, TypedValue>, tip: Option<&str>) {
+    match tip {
+        Some(t) if !t.is_empty() => {
+            state.insert("__hover_tooltip".into(), TypedValue::String(t.to_string()));
+        }
+        _ => {
+            state.shift_remove("__hover_tooltip");
+        }
+    }
+}
+
+fn first_selectable_menu_item(items: &[MenuItemSpec]) -> Option<usize> {
+    items.iter().position(MenuItemSpec::is_selectable)
+}
+
+fn step_selectable_menu_item(
+    items: &[MenuItemSpec],
+    cur: Option<usize>,
+    forward: bool,
+) -> Option<usize> {
+    let n = items.len();
+    if n == 0 {
+        return None;
+    }
+    let start = match cur {
+        Some(i) => {
+            if forward {
+                (i + 1) % n
+            } else {
+                (i + n - 1) % n
+            }
+        }
+        None => {
+            if forward {
+                0
+            } else {
+                n - 1
+            }
+        }
+    };
+    for step in 0..n {
+        let idx = if forward {
+            (start + step) % n
+        } else {
+            (start + n - step) % n
+        };
+        if items[idx].is_selectable() {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn menu_item_y_span(items: &[MenuItemSpec], target_idx: usize) -> (f32, f32) {
+    let mut y = 4.0f32;
+    for (idx, it) in items.iter().enumerate() {
+        let rh = it.row_height();
+        if idx == target_idx {
+            return (y, y + rh);
+        }
+        y += rh;
+    }
+    (4.0, 30.0)
+}
+
+fn ensure_menu_item_visible(
+    panel_rect: Rect,
+    items: &[MenuItemSpec],
+    target_idx: usize,
+    cur_scroll: f32,
+) -> f32 {
+    let content_h = menu_content_height(items);
+    let max_scroll = (content_h - panel_rect.h).max(0.0);
+    if max_scroll <= 0.5 {
+        return 0.0;
+    }
+    let (top, bottom) = menu_item_y_span(items, target_idx);
+    let view_h = (panel_rect.h - 4.0).max(16.0);
+    let mut sy = cur_scroll.clamp(0.0, max_scroll);
+    if top < sy + 4.0 {
+        sy = (top - 4.0).clamp(0.0, max_scroll);
+    } else if bottom > sy + view_h {
+        sy = (bottom - view_h).clamp(0.0, max_scroll);
+    }
+    sy
+}
+
+/// Compute cascaded menu panel rects `(panel_rect, items, hovered_idx, scroll_y)` for a root menu + open submenus.
 fn collect_open_menu_panels<'a>(
     root_items: &'a [MenuItemSpec],
     root_origin: (f32, f32),
     hovered_path: &[usize],
+    scrolls: &[f32],
     vp_w: f32,
     vp_h: f32,
     measurer: &dyn TextMeasurer,
-) -> Vec<(Rect, &'a [MenuItemSpec], Option<usize>)> {
+) -> Vec<(Rect, &'a [MenuItemSpec], Option<usize>, f32)> {
     let mut panels = Vec::new();
     if root_items.is_empty() {
         return panels;
@@ -7023,8 +7385,15 @@ fn collect_open_menu_panels<'a>(
     let mut cur_rect = clamp_menu_rect(root_origin.0, root_origin.1, rw, rh, vp_w, vp_h);
     let mut cur_items = root_items;
     for depth in 0..=hovered_path.len() {
+        let content_h = menu_content_height(cur_items);
+        let max_scroll = (content_h - cur_rect.h).max(0.0);
+        let sy = scrolls
+            .get(depth)
+            .copied()
+            .unwrap_or(0.0)
+            .clamp(0.0, max_scroll);
         let hov = hovered_path.get(depth).copied();
-        panels.push((cur_rect, cur_items, hov));
+        panels.push((cur_rect, cur_items, hov, sy));
         let Some(hidx) = hov else { break };
         let Some(item) = cur_items.get(hidx) else {
             break;
@@ -7032,10 +7401,8 @@ fn collect_open_menu_panels<'a>(
         if item.children.is_empty() || item.disabled {
             break;
         }
-        let mut item_y = cur_rect.y + 4.0;
-        for prev in &cur_items[..hidx] {
-            item_y += prev.row_height();
-        }
+        let (item_top, _) = menu_item_y_span(cur_items, hidx);
+        let item_y = cur_rect.y + item_top - sy;
         let (sw, sh) = menu_panel_size(&item.children, measurer);
         let sub_x = if cur_rect.right() + sw <= vp_w {
             cur_rect.right() - 2.0
@@ -7052,9 +7419,16 @@ fn draw_menu_panel(
     panel_rect: Rect,
     items: &[MenuItemSpec],
     hovered_idx: Option<usize>,
+    scroll_y: f32,
     pal: &WidgetPalette,
     out: &mut Vec<DisplayCmd>,
 ) {
+    let content_h = menu_content_height(items);
+    let max_scroll = (content_h - panel_rect.h).max(0.0);
+    let scrollable = max_scroll > 0.5;
+    let sy = scroll_y.clamp(0.0, max_scroll);
+    let right_pad = if scrollable { 10.0 } else { 3.0 };
+
     push_rect(
         out,
         panel_rect,
@@ -7071,14 +7445,20 @@ fn draw_menu_panel(
             offset_y: 6.0,
         }),
     );
-    let mut y = panel_rect.y + 4.0;
+
+    let mut inner = Vec::new();
+    let mut y = panel_rect.y + 4.0 - sy;
     for (idx, it) in items.iter().enumerate() {
         let rh = it.row_height();
+        if y + rh < panel_rect.y - 4.0 || y > panel_rect.bottom() + 4.0 {
+            y += rh;
+            continue;
+        }
         if it.separator {
-            out.push(DisplayCmd::DrawLine {
+            inner.push(DisplayCmd::DrawLine {
                 x1: panel_rect.x + 8.0,
                 y1: y + rh * 0.5,
-                x2: panel_rect.right() - 8.0,
+                x2: panel_rect.right() - right_pad - 5.0,
                 y2: y + rh * 0.5,
                 stroke: StrokeStyle {
                     color: pal.border,
@@ -7088,10 +7468,15 @@ fn draw_menu_panel(
             y += rh;
             continue;
         }
-        let rr = Rect::new(panel_rect.x + 3.0, y, panel_rect.w - 6.0, rh);
+        let rr = Rect::new(
+            panel_rect.x + 3.0,
+            y,
+            (panel_rect.w - 3.0 - right_pad).max(16.0),
+            rh,
+        );
         if hovered_idx == Some(idx) && !it.disabled {
             push_rect(
-                out,
+                &mut inner,
                 rr,
                 4.0,
                 Some(PaintFill::Solid(with_alpha(pal.accent, 145))),
@@ -7106,7 +7491,7 @@ fn draw_menu_panel(
         };
         if it.checked == Some(true) {
             push_text(
-                out,
+                &mut inner,
                 "✓",
                 rr.x + 11.0,
                 rr.y + rh * 0.5,
@@ -7125,7 +7510,7 @@ fn draw_menu_panel(
             .unwrap_or(0.0);
         let sub_w = if it.children.is_empty() { 0.0 } else { 14.0 };
         push_text(
-            out,
+            &mut inner,
             &it.label,
             rr.x + 24.0,
             rr.y + rh * 0.5,
@@ -7138,7 +7523,7 @@ fn draw_menu_panel(
         );
         if let Some(ref sc) = it.shortcut {
             push_text(
-                out,
+                &mut inner,
                 sc,
                 rr.right() - 10.0 - sub_w,
                 rr.y + rh * 0.5,
@@ -7152,7 +7537,7 @@ fn draw_menu_panel(
         }
         if !it.children.is_empty() {
             push_text(
-                out,
+                &mut inner,
                 "▸",
                 rr.right() - 8.0,
                 rr.y + rh * 0.5,
@@ -7166,19 +7551,50 @@ fn draw_menu_panel(
         }
         y += rh;
     }
+
+    if scrollable {
+        out.push(DisplayCmd::Clip {
+            shape: Shape::rect(
+                panel_rect.x + 1.0,
+                panel_rect.y + 2.0,
+                (panel_rect.w - 2.0).max(1.0),
+                (panel_rect.h - 4.0).max(1.0),
+            ),
+            rule: FillRule::EvenOdd,
+            children: inner,
+        });
+        let track_h = (panel_rect.h - 8.0).max(0.0);
+        if track_h > 2.0 {
+            let min_thumb = 20.0_f32.min(track_h);
+            let thumb_h = (track_h * (panel_rect.h / content_h.max(1.0))).clamp(min_thumb, track_h);
+            let ty = panel_rect.y
+                + 4.0
+                + (sy / max_scroll.max(1.0)).clamp(0.0, 1.0) * (track_h - thumb_h).max(0.0);
+            push_rect(
+                out,
+                Rect::new(panel_rect.right() - 7.0, ty, 4.5, thumb_h),
+                2.25,
+                Some(PaintFill::Solid(with_alpha(pal.border_strong, 210))),
+                None,
+                None,
+            );
+        }
+    } else {
+        out.extend(inner);
+    }
 }
 
 fn hit_menu_panels<'a>(
-    panels: &[(Rect, &'a [MenuItemSpec], Option<usize>)],
+    panels: &[(Rect, &'a [MenuItemSpec], Option<usize>, f32)],
     x: f32,
     y: f32,
 ) -> Option<(usize, usize, &'a MenuItemSpec)> {
     // Check deepest submenu first
-    for (depth, (rect, items, _)) in panels.iter().enumerate().rev() {
+    for (depth, (rect, items, _, scroll_y)) in panels.iter().enumerate().rev() {
         if !rect.contains(x, y) {
             continue;
         }
-        let mut cy = rect.y + 4.0;
+        let mut cy = rect.y + 4.0 - *scroll_y;
         for (idx, it) in items.iter().enumerate() {
             let rh = it.row_height();
             if y >= cy && y < cy + rh {
@@ -7188,6 +7604,193 @@ fn hit_menu_panels<'a>(
         }
     }
     None
+}
+
+fn scroll_menu_panel_at(
+    panels: &[(Rect, &[MenuItemSpec], Option<usize>, f32)],
+    state: &mut IndexMap<String, TypedValue>,
+    dy: f32,
+) -> bool {
+    let mut scrolls = parse_menu_scrolls(state);
+    if scrolls.len() < panels.len() {
+        scrolls.resize(panels.len(), 0.0);
+    }
+    // Scroll the deepest scrollable panel (or first panel with overflow).
+    for (depth, (rect, items, _, _)) in panels.iter().enumerate().rev() {
+        let content_h = menu_content_height(items);
+        let max_scroll = (content_h - rect.h).max(0.0);
+        if max_scroll > 0.5 {
+            let cur = scrolls[depth];
+            let next = (cur - dy).clamp(0.0, max_scroll);
+            scrolls[depth] = next;
+            state.insert(
+                "menu_scrolls".into(),
+                TypedValue::String(format_menu_scrolls(&scrolls)),
+            );
+            return true;
+        }
+    }
+    false
+}
+
+/// Shared keyboard navigation over an open cascaded menu (`I3`, `G-88`, `F6`, `G-78`).
+/// Returns `Some(true)` if handled, `Some(false)` if left/right should switch sibling top-level
+/// menus in `MenuBar`, or `None` if unhandled.
+enum MenuKeyResult {
+    Handled,
+    SwitchTopMenu(i32),
+    CloseMenu,
+    Invoke(MenuItemSpec),
+    Ignored,
+}
+
+fn navigate_open_menu_key(
+    root_items: &[MenuItemSpec],
+    root_origin: (f32, f32),
+    state: &mut IndexMap<String, TypedValue>,
+    vp_w: f32,
+    vp_h: f32,
+    measurer: &dyn TextMeasurer,
+    key: &str,
+) -> MenuKeyResult {
+    let mut hpath = parse_hovered_path(state);
+    let mut scrolls = parse_menu_scrolls(state);
+    let panels = collect_open_menu_panels(
+        root_items,
+        root_origin,
+        &hpath,
+        &scrolls,
+        vp_w,
+        vp_h,
+        measurer,
+    );
+    if panels.is_empty() {
+        return MenuKeyResult::Ignored;
+    }
+
+    // Active editing depth: if `hpath` is empty, operate on depth 0; if the last item in `hpath`
+    // has an open submenu panel at `depth == hpath.len()`, operate on `hpath.len() - 1` until
+    // ArrowRight explicitly enters it.
+    let active_depth = hpath.len().saturating_sub(1).min(panels.len() - 1);
+    let (panel_rect, panel_items, _, cur_scroll) = panels[active_depth];
+    let cur_idx = hpath.get(active_depth).copied();
+
+    match key {
+        "ArrowDown" | "ArrowUp" => {
+            let forward = key == "ArrowDown";
+            if let Some(next_idx) = step_selectable_menu_item(panel_items, cur_idx, forward) {
+                hpath.truncate(active_depth);
+                hpath.push(next_idx);
+                if scrolls.len() <= active_depth {
+                    scrolls.resize(active_depth + 1, 0.0);
+                }
+                scrolls[active_depth] =
+                    ensure_menu_item_visible(panel_rect, panel_items, next_idx, cur_scroll);
+                state.insert(
+                    "hovered_path".into(),
+                    TypedValue::String(format_hovered_path(&hpath)),
+                );
+                state.insert(
+                    "menu_scrolls".into(),
+                    TypedValue::String(format_menu_scrolls(&scrolls)),
+                );
+                if let Some(item) = panel_items.get(next_idx) {
+                    set_menu_hover_tooltip(state, item.effective_tooltip());
+                }
+                return MenuKeyResult::Handled;
+            }
+            MenuKeyResult::Handled
+        }
+        "Home" | "End" => {
+            let target = if key == "Home" {
+                first_selectable_menu_item(panel_items)
+            } else {
+                panel_items.iter().rposition(MenuItemSpec::is_selectable)
+            };
+            if let Some(next_idx) = target {
+                hpath.truncate(active_depth);
+                hpath.push(next_idx);
+                if scrolls.len() <= active_depth {
+                    scrolls.resize(active_depth + 1, 0.0);
+                }
+                scrolls[active_depth] =
+                    ensure_menu_item_visible(panel_rect, panel_items, next_idx, cur_scroll);
+                state.insert(
+                    "hovered_path".into(),
+                    TypedValue::String(format_hovered_path(&hpath)),
+                );
+                state.insert(
+                    "menu_scrolls".into(),
+                    TypedValue::String(format_menu_scrolls(&scrolls)),
+                );
+            }
+            MenuKeyResult::Handled
+        }
+        "ArrowRight" => {
+            if let Some(idx) = cur_idx {
+                if let Some(item) = panel_items.get(idx) {
+                    if !item.children.is_empty() && !item.disabled {
+                        if let Some(first_sub) = first_selectable_menu_item(&item.children) {
+                            hpath.truncate(active_depth + 1);
+                            hpath.push(first_sub);
+                            state.insert(
+                                "hovered_path".into(),
+                                TypedValue::String(format_hovered_path(&hpath)),
+                            );
+                            return MenuKeyResult::Handled;
+                        }
+                    }
+                }
+            }
+            MenuKeyResult::SwitchTopMenu(1)
+        }
+        "ArrowLeft" => {
+            if hpath.len() > 1 {
+                hpath.pop();
+                state.insert(
+                    "hovered_path".into(),
+                    TypedValue::String(format_hovered_path(&hpath)),
+                );
+                return MenuKeyResult::Handled;
+            }
+            MenuKeyResult::SwitchTopMenu(-1)
+        }
+        "Enter" | "Space" => {
+            if let Some(idx) = cur_idx {
+                if let Some(item) = panel_items.get(idx) {
+                    if !item.is_selectable() {
+                        return MenuKeyResult::Handled;
+                    }
+                    if !item.children.is_empty() {
+                        if let Some(first_sub) = first_selectable_menu_item(&item.children) {
+                            hpath.truncate(active_depth + 1);
+                            hpath.push(first_sub);
+                            state.insert(
+                                "hovered_path".into(),
+                                TypedValue::String(format_hovered_path(&hpath)),
+                            );
+                        }
+                        return MenuKeyResult::Handled;
+                    }
+                    return MenuKeyResult::Invoke(item.clone());
+                }
+            }
+            MenuKeyResult::Handled
+        }
+        "Escape" => {
+            if hpath.len() > 1 {
+                hpath.pop();
+                state.insert(
+                    "hovered_path".into(),
+                    TypedValue::String(format_hovered_path(&hpath)),
+                );
+                MenuKeyResult::Handled
+            } else {
+                MenuKeyResult::CloseMenu
+            }
+        }
+        _ => MenuKeyResult::Ignored,
+    }
 }
 
 struct MenuBarWidget;
@@ -7215,6 +7818,55 @@ impl MenuBarWidget {
             .and_then(TypedValue::as_f64)
             .map(|v| v as usize)
     }
+
+    fn step_top_menu(items: &[MenuItemSpec], cur: usize, delta: i32) -> Option<usize> {
+        let n = items.len();
+        if n == 0 {
+            return None;
+        }
+        for step in 1..=n {
+            let idx = if delta >= 0 {
+                (cur + step) % n
+            } else {
+                (cur + n - (step % n)) % n
+            };
+            if !items[idx].disabled {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    fn open_top_menu(
+        state: &mut IndexMap<String, TypedValue>,
+        items: &[MenuItemSpec],
+        idx: usize,
+        select_first: bool,
+    ) {
+        state.insert("open_menu".into(), TypedValue::Int(idx as i64));
+        state.insert("active_menu".into(), TypedValue::Int(idx as i64));
+        state.insert("menu_open".into(), TypedValue::Bool(true));
+        state.shift_remove("menu_scrolls");
+        state.shift_remove("__hover_tooltip");
+        if select_first {
+            if let Some(first) = items
+                .get(idx)
+                .and_then(|top| first_selectable_menu_item(&top.children))
+            {
+                state.insert("hovered_path".into(), TypedValue::String(first.to_string()));
+                return;
+            }
+        }
+        state.shift_remove("hovered_path");
+    }
+
+    fn close_dropdown(state: &mut IndexMap<String, TypedValue>) {
+        state.shift_remove("open_menu");
+        state.insert("menu_open".into(), TypedValue::Bool(false));
+        state.shift_remove("hovered_path");
+        state.shift_remove("menu_scrolls");
+        state.shift_remove("__hover_tooltip");
+    }
 }
 
 impl WidgetPaintProvider for MenuBarWidget {
@@ -7224,6 +7876,10 @@ impl WidgetPaintProvider for MenuBarWidget {
         _state: &IndexMap<String, TypedValue>,
     ) -> Option<(f32, f32)> {
         Some((400.0, 28.0))
+    }
+
+    fn is_focusable(&self) -> bool {
+        true
     }
 
     fn accessible_role(&self) -> Option<&'static str> {
@@ -7260,10 +7916,12 @@ impl WidgetPaintProvider for MenuBarWidget {
             .and_then(TypedValue::as_f64)
             .unwrap_or(720.0) as f32;
         let hpath = parse_hovered_path(state);
+        let scrolls = parse_menu_scrolls(state);
         let panels = collect_open_menu_panels(
             &top.children,
             (ir.x, rect.bottom() + 1.0),
             &hpath,
+            &scrolls,
             vp_w,
             vp_h,
             &FALLBACK_MEASURER,
@@ -7272,7 +7930,7 @@ impl WidgetPaintProvider for MenuBarWidget {
         let mut min_y = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
         let mut max_y = f32::NEG_INFINITY;
-        for (pr, _, _) in panels {
+        for (pr, _, _, _) in panels {
             min_x = min_x.min(pr.x);
             min_y = min_y.min(pr.y);
             max_x = max_x.max(pr.right());
@@ -7311,16 +7969,18 @@ impl WidgetPaintProvider for MenuBarWidget {
             .and_then(TypedValue::as_f64)
             .unwrap_or(720.0) as f32;
         let hpath = parse_hovered_path(ctx.state);
+        let scrolls = parse_menu_scrolls(ctx.state);
         let panels = collect_open_menu_panels(
             &top.children,
             (ir.x, ctx.rect.bottom() + 1.0),
             &hpath,
+            &scrolls,
             vp_w,
             vp_h,
             ctx.text_measurer,
         );
-        for (pr, pitems, hidx) in panels {
-            draw_menu_panel(pr, pitems, hidx, &pal, out);
+        for (pr, pitems, hidx, sy) in panels {
+            draw_menu_panel(pr, pitems, hidx, sy, &pal, out);
         }
     }
 
@@ -7373,23 +8033,33 @@ impl WidgetPaintProvider for MenuBarWidget {
             },
         });
         let items = parse_menu_items(ctx.props);
-        let active_idx = Self::open_menu_idx(ctx.state).or_else(|| {
-            ctx.state
-                .get("active_menu")
-                .and_then(TypedValue::as_f64)
-                .map(|v| v as usize)
-        });
+        let active_idx = Self::open_menu_idx(ctx.state)
+            .or_else(|| {
+                ctx.state
+                    .get("active_menu")
+                    .and_then(TypedValue::as_f64)
+                    .map(|v| v as usize)
+            })
+            .or(if ctx.focused { Some(0) } else { None });
         let mut x = ctx.rect.x + 8.0;
         for (idx, item) in items.iter().enumerate() {
             let item_w = (item.label.chars().count() as f32 * 8.0 + 20.0).max(52.0);
             let ir = Rect::new(x, ctx.rect.y + 3.0, item_w, (ctx.rect.h - 6.0).max(16.0));
             if active_idx == Some(idx) {
+                let stroke = if ctx.focus_visible {
+                    Some(StrokeStyle {
+                        color: pal.accent_hover,
+                        width: 1.5,
+                    })
+                } else {
+                    None
+                };
                 push_rect(
                     out,
                     ir,
                     4.0,
                     Some(PaintFill::Solid(with_alpha(pal.accent, 140))),
-                    None,
+                    stroke,
                     None,
                 );
             }
@@ -7425,37 +8095,41 @@ impl WidgetPaintProvider for MenuBarWidget {
         let open_idx = Self::open_menu_idx(ctx.state);
 
         if kind == "pointermove" {
-            if let Some(oidx) = open_idx {
-                // Hover-switch between top-level menus while open (`C7`)
-                if y >= ctx.rect.y && y <= ctx.rect.bottom() {
-                    let mut cur_x = ctx.rect.x + 8.0;
-                    for (idx, item) in items.iter().enumerate() {
-                        let item_w = (item.label.chars().count() as f32 * 8.0 + 20.0).max(52.0);
-                        if x >= cur_x && x <= cur_x + item_w && idx != oidx && !item.disabled {
-                            ctx.state
-                                .insert("open_menu".into(), TypedValue::Int(idx as i64));
-                            ctx.state
-                                .insert("active_menu".into(), TypedValue::Int(idx as i64));
-                            ctx.state.shift_remove("hovered_path");
-                            ctx.dirty_paint = true;
-                            return true;
+            if y >= ctx.rect.y && y <= ctx.rect.bottom() {
+                let mut cur_x = ctx.rect.x + 8.0;
+                for (idx, item) in items.iter().enumerate() {
+                    let item_w = (item.label.chars().count() as f32 * 8.0 + 20.0).max(52.0);
+                    if x >= cur_x && x <= cur_x + item_w {
+                        set_menu_hover_tooltip(ctx.state, item.effective_tooltip());
+                        if let Some(oidx) = open_idx {
+                            if idx != oidx && !item.disabled {
+                                Self::open_top_menu(ctx.state, &items, idx, false);
+                                ctx.dirty_paint = true;
+                                return true;
+                            }
                         }
-                        cur_x += item_w + 2.0;
+                        return false;
                     }
+                    cur_x += item_w + 2.0;
                 }
+            }
+            if let Some(oidx) = open_idx {
                 if let (Some(top), Some(ir)) =
                     (items.get(oidx), Self::top_item_rect(ctx.rect, &items, oidx))
                 {
                     let hpath = parse_hovered_path(ctx.state);
+                    let scrolls = parse_menu_scrolls(ctx.state);
                     let panels = collect_open_menu_panels(
                         &top.children,
                         (ir.x, ctx.rect.bottom() + 1.0),
                         &hpath,
+                        &scrolls,
                         ctx.viewport.w,
                         ctx.viewport.h,
                         ctx.text_measurer,
                     );
-                    if let Some((depth, idx, _)) = hit_menu_panels(&panels, x, y) {
+                    if let Some((depth, idx, item)) = hit_menu_panels(&panels, x, y) {
+                        set_menu_hover_tooltip(ctx.state, item.effective_tooltip());
                         let mut next_path = hpath.into_iter().take(depth).collect::<Vec<_>>();
                         next_path.push(idx);
                         ctx.state.insert(
@@ -7467,6 +8141,7 @@ impl WidgetPaintProvider for MenuBarWidget {
                     }
                 }
             }
+            set_menu_hover_tooltip(ctx.state, None);
             return false;
         }
 
@@ -7477,10 +8152,12 @@ impl WidgetPaintProvider for MenuBarWidget {
                     (items.get(oidx), Self::top_item_rect(ctx.rect, &items, oidx))
                 {
                     let hpath = parse_hovered_path(ctx.state);
+                    let scrolls = parse_menu_scrolls(ctx.state);
                     let panels = collect_open_menu_panels(
                         &top.children,
                         (ir.x, ctx.rect.bottom() + 1.0),
                         &hpath,
+                        &scrolls,
                         ctx.viewport.w,
                         ctx.viewport.h,
                         ctx.text_measurer,
@@ -7499,10 +8176,7 @@ impl WidgetPaintProvider for MenuBarWidget {
                             ctx.dirty_paint = true;
                             return true;
                         }
-                        ctx.state.shift_remove("open_menu");
-                        ctx.state
-                            .insert("menu_open".into(), TypedValue::Bool(false));
-                        ctx.state.shift_remove("hovered_path");
+                        Self::close_dropdown(ctx.state);
                         ctx.propose_bind_write(TypedValue::String(item.label.clone()));
                         let act_str = item
                             .action
@@ -7524,20 +8198,14 @@ impl WidgetPaintProvider for MenuBarWidget {
                 if x >= cur_x && x <= cur_x + item_w && !item.disabled {
                     if !item.children.is_empty() {
                         if open_idx == Some(idx) {
-                            ctx.state.shift_remove("open_menu");
-                            ctx.state
-                                .insert("menu_open".into(), TypedValue::Bool(false));
+                            Self::close_dropdown(ctx.state);
                         } else {
-                            ctx.state
-                                .insert("open_menu".into(), TypedValue::Int(idx as i64));
-                            ctx.state.insert("menu_open".into(), TypedValue::Bool(true));
+                            Self::open_top_menu(ctx.state, &items, idx, false);
                         }
-                        ctx.state.shift_remove("hovered_path");
-                    }
-                    ctx.state
-                        .insert("active_menu".into(), TypedValue::Int(idx as i64));
-                    ctx.propose_bind_write(TypedValue::String(item.label.clone()));
-                    if item.children.is_empty() {
+                    } else {
+                        ctx.state
+                            .insert("active_menu".into(), TypedValue::Int(idx as i64));
+                        ctx.propose_bind_write(TypedValue::String(item.label.clone()));
                         let act_str = item
                             .action
                             .clone()
@@ -7554,6 +8222,136 @@ impl WidgetPaintProvider for MenuBarWidget {
             }
         }
         kind == "pointerdown"
+    }
+
+    fn on_wheel(&self, ctx: &mut WidgetEventCtx<'_>, _dx: f32, dy: f32) -> bool {
+        let Some(oidx) = Self::open_menu_idx(ctx.state) else {
+            return false;
+        };
+        let items = parse_menu_items(ctx.props);
+        let (Some(top), Some(ir)) = (items.get(oidx), Self::top_item_rect(ctx.rect, &items, oidx))
+        else {
+            return false;
+        };
+        let hpath = parse_hovered_path(ctx.state);
+        let scrolls = parse_menu_scrolls(ctx.state);
+        let panels = collect_open_menu_panels(
+            &top.children,
+            (ir.x, ctx.rect.bottom() + 1.0),
+            &hpath,
+            &scrolls,
+            ctx.viewport.w,
+            ctx.viewport.h,
+            ctx.text_measurer,
+        );
+        if scroll_menu_panel_at(&panels, ctx.state, dy) {
+            ctx.dirty_paint = true;
+            return true;
+        }
+        false
+    }
+
+    fn on_key(&self, ctx: &mut WidgetEventCtx<'_>, key: &UiKeyEvent) -> bool {
+        let items = parse_menu_items(ctx.props);
+        if items.is_empty() {
+            return false;
+        }
+        if let Some(oidx) = Self::open_menu_idx(ctx.state) {
+            if let (Some(top), Some(ir)) =
+                (items.get(oidx), Self::top_item_rect(ctx.rect, &items, oidx))
+            {
+                match navigate_open_menu_key(
+                    &top.children,
+                    (ir.x, ctx.rect.bottom() + 1.0),
+                    ctx.state,
+                    ctx.viewport.w,
+                    ctx.viewport.h,
+                    ctx.text_measurer,
+                    &key.key,
+                ) {
+                    MenuKeyResult::Handled => {
+                        ctx.dirty_paint = true;
+                        return true;
+                    }
+                    MenuKeyResult::SwitchTopMenu(delta) => {
+                        if let Some(next_idx) = Self::step_top_menu(&items, oidx, delta) {
+                            Self::open_top_menu(ctx.state, &items, next_idx, true);
+                            ctx.dirty_paint = true;
+                        }
+                        return true;
+                    }
+                    MenuKeyResult::CloseMenu => {
+                        Self::close_dropdown(ctx.state);
+                        ctx.dirty_paint = true;
+                        return true;
+                    }
+                    MenuKeyResult::Invoke(chosen) => {
+                        Self::close_dropdown(ctx.state);
+                        ctx.propose_bind_write(TypedValue::String(chosen.label.clone()));
+                        let act_str = chosen.action.clone().unwrap_or_else(|| {
+                            format!("menu:{}", chosen.label.to_ascii_lowercase())
+                        });
+                        if let Ok(act) = ActionRef::parse(&act_str) {
+                            ctx.emitted_actions.push(act);
+                        }
+                        ctx.emit_node_action();
+                        ctx.dirty_paint = true;
+                        return true;
+                    }
+                    MenuKeyResult::Ignored => return false,
+                }
+            }
+        }
+
+        // Closed MenuBar keyboard navigation (`I3`, `G-88`)
+        let cur = ctx
+            .state
+            .get("active_menu")
+            .and_then(TypedValue::as_f64)
+            .map(|v| (v as usize).min(items.len().saturating_sub(1)))
+            .unwrap_or(0);
+        match key.key.as_str() {
+            "ArrowRight" => {
+                if let Some(next) = Self::step_top_menu(&items, cur, 1) {
+                    ctx.state
+                        .insert("active_menu".into(), TypedValue::Int(next as i64));
+                    ctx.dirty_paint = true;
+                }
+                true
+            }
+            "ArrowLeft" => {
+                if let Some(prev) = Self::step_top_menu(&items, cur, -1) {
+                    ctx.state
+                        .insert("active_menu".into(), TypedValue::Int(prev as i64));
+                    ctx.dirty_paint = true;
+                }
+                true
+            }
+            "ArrowDown" | "Enter" | "Space" => {
+                if let Some(top) = items.get(cur) {
+                    if top.disabled {
+                        return true;
+                    }
+                    if !top.children.is_empty() {
+                        Self::open_top_menu(ctx.state, &items, cur, true);
+                    } else {
+                        ctx.propose_bind_write(TypedValue::String(top.label.clone()));
+                        let act_str = top
+                            .action
+                            .clone()
+                            .unwrap_or_else(|| format!("menu:{}", top.label.to_ascii_lowercase()));
+                        if let Ok(act) = ActionRef::parse(&act_str) {
+                            ctx.emitted_actions.push(act);
+                        }
+                        ctx.emit_node_action();
+                    }
+                    ctx.dirty_paint = true;
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
     }
 }
 
@@ -7598,6 +8396,15 @@ impl ContextMenuWidget {
             .map(|v| v as f32)
             .unwrap_or(rect.y);
         (px, py)
+    }
+
+    fn close_popup(props: &IndexMap<String, TypedValue>, state: &mut IndexMap<String, TypedValue>) {
+        if Self::is_popup_mode(props, state) {
+            state.insert("open".into(), TypedValue::Bool(false));
+        }
+        state.shift_remove("hovered_path");
+        state.shift_remove("menu_scrolls");
+        state.shift_remove("__hover_tooltip");
     }
 }
 
@@ -7652,14 +8459,22 @@ impl WidgetPaintProvider for ContextMenuWidget {
             .and_then(TypedValue::as_f64)
             .unwrap_or(720.0) as f32;
         let hpath = parse_hovered_path(state);
+        let scrolls = parse_menu_scrolls(state);
         let origin = Self::popup_origin(rect, props, state);
-        let panels =
-            collect_open_menu_panels(&items, origin, &hpath, vp_w, vp_h, &FALLBACK_MEASURER);
+        let panels = collect_open_menu_panels(
+            &items,
+            origin,
+            &hpath,
+            &scrolls,
+            vp_w,
+            vp_h,
+            &FALLBACK_MEASURER,
+        );
         let mut min_x = f32::INFINITY;
         let mut min_y = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
         let mut max_y = f32::NEG_INFINITY;
-        for (pr, _, _) in panels {
+        for (pr, _, _, _) in panels {
             min_x = min_x.min(pr.x);
             min_y = min_y.min(pr.y);
             max_x = max_x.max(pr.right());
@@ -7692,11 +8507,19 @@ impl WidgetPaintProvider for ContextMenuWidget {
             .and_then(TypedValue::as_f64)
             .unwrap_or(720.0) as f32;
         let hpath = parse_hovered_path(ctx.state);
+        let scrolls = parse_menu_scrolls(ctx.state);
         let origin = Self::popup_origin(ctx.rect, ctx.props, ctx.state);
-        let panels =
-            collect_open_menu_panels(&items, origin, &hpath, vp_w, vp_h, ctx.text_measurer);
-        for (pr, pitems, hidx) in panels {
-            draw_menu_panel(pr, pitems, hidx, &pal, out);
+        let panels = collect_open_menu_panels(
+            &items,
+            origin,
+            &hpath,
+            &scrolls,
+            vp_w,
+            vp_h,
+            ctx.text_measurer,
+        );
+        for (pr, pitems, hidx, sy) in panels {
+            draw_menu_panel(pr, pitems, hidx, sy, &pal, out);
         }
     }
 
@@ -7743,17 +8566,20 @@ impl WidgetPaintProvider for ContextMenuWidget {
         }
         let items = parse_menu_items(ctx.props);
         let hpath = parse_hovered_path(ctx.state);
+        let scrolls = parse_menu_scrolls(ctx.state);
         let origin = Self::popup_origin(ctx.rect, ctx.props, ctx.state);
         let panels = collect_open_menu_panels(
             &items,
             origin,
             &hpath,
+            &scrolls,
             ctx.viewport.w,
             ctx.viewport.h,
             ctx.text_measurer,
         );
         if kind == "pointermove" {
-            if let Some((depth, idx, _)) = hit_menu_panels(&panels, x, y) {
+            if let Some((depth, idx, item)) = hit_menu_panels(&panels, x, y) {
+                set_menu_hover_tooltip(ctx.state, item.effective_tooltip());
                 let mut next_path = hpath.into_iter().take(depth).collect::<Vec<_>>();
                 next_path.push(idx);
                 ctx.state.insert(
@@ -7763,6 +8589,7 @@ impl WidgetPaintProvider for ContextMenuWidget {
                 ctx.dirty_paint = true;
                 return true;
             }
+            set_menu_hover_tooltip(ctx.state, None);
             return false;
         }
         if button == PointerButton::Left && kind == "pointerup" && ctx.press_matched {
@@ -7780,10 +8607,7 @@ impl WidgetPaintProvider for ContextMenuWidget {
                     ctx.dirty_paint = true;
                     return true;
                 }
-                if Self::is_popup_mode(ctx.props, ctx.state) {
-                    ctx.state.insert("open".into(), TypedValue::Bool(false));
-                }
-                ctx.state.shift_remove("hovered_path");
+                Self::close_popup(ctx.props, ctx.state);
                 ctx.propose_bind_write(TypedValue::String(chosen.label.clone()));
                 let act_str = chosen
                     .action
@@ -7800,14 +8624,73 @@ impl WidgetPaintProvider for ContextMenuWidget {
         kind == "pointerdown"
     }
 
-    fn on_key(&self, ctx: &mut WidgetEventCtx<'_>, key: &UiKeyEvent) -> bool {
-        if key.key == "Escape" && Self::is_open(ctx.props, ctx.state) {
-            ctx.state.insert("open".into(), TypedValue::Bool(false));
-            ctx.state.shift_remove("hovered_path");
+    fn on_wheel(&self, ctx: &mut WidgetEventCtx<'_>, _dx: f32, dy: f32) -> bool {
+        if !Self::is_open(ctx.props, ctx.state) {
+            return false;
+        }
+        let items = parse_menu_items(ctx.props);
+        let hpath = parse_hovered_path(ctx.state);
+        let scrolls = parse_menu_scrolls(ctx.state);
+        let origin = Self::popup_origin(ctx.rect, ctx.props, ctx.state);
+        let panels = collect_open_menu_panels(
+            &items,
+            origin,
+            &hpath,
+            &scrolls,
+            ctx.viewport.w,
+            ctx.viewport.h,
+            ctx.text_measurer,
+        );
+        if scroll_menu_panel_at(&panels, ctx.state, dy) {
             ctx.dirty_paint = true;
             return true;
         }
         false
+    }
+
+    fn on_key(&self, ctx: &mut WidgetEventCtx<'_>, key: &UiKeyEvent) -> bool {
+        if !Self::is_open(ctx.props, ctx.state) {
+            return false;
+        }
+        let items = parse_menu_items(ctx.props);
+        if items.is_empty() {
+            return false;
+        }
+        let origin = Self::popup_origin(ctx.rect, ctx.props, ctx.state);
+        match navigate_open_menu_key(
+            &items,
+            origin,
+            ctx.state,
+            ctx.viewport.w,
+            ctx.viewport.h,
+            ctx.text_measurer,
+            &key.key,
+        ) {
+            MenuKeyResult::Handled => {
+                ctx.dirty_paint = true;
+                true
+            }
+            MenuKeyResult::CloseMenu => {
+                Self::close_popup(ctx.props, ctx.state);
+                ctx.dirty_paint = true;
+                true
+            }
+            MenuKeyResult::Invoke(chosen) => {
+                Self::close_popup(ctx.props, ctx.state);
+                ctx.propose_bind_write(TypedValue::String(chosen.label.clone()));
+                let act_str = chosen
+                    .action
+                    .clone()
+                    .unwrap_or_else(|| format!("context:{}", chosen.label.to_ascii_lowercase()));
+                if let Ok(act) = ActionRef::parse(&act_str) {
+                    ctx.emitted_actions.push(act);
+                }
+                ctx.emit_node_action();
+                ctx.dirty_paint = true;
+                true
+            }
+            MenuKeyResult::SwitchTopMenu(_) | MenuKeyResult::Ignored => false,
+        }
     }
 }
 
@@ -7819,18 +8702,28 @@ struct DockWidget;
 
 impl DockWidget {
     const STRIP_H: f32 = 28.0;
+    const OVERFLOW_BTN_W: f32 = 22.0;
 
     fn load_controller(
         props: &IndexMap<String, TypedValue>,
         state: &IndexMap<String, TypedValue>,
     ) -> crate::DockController {
+        let prop_js = prop_str(props, "value").or_else(|| prop_str(props, "dock_layout"));
+        let last_prop = state.get("__last_dock_prop").and_then(TypedValue::as_str);
+        if let Some(pjs) = prop_js {
+            if last_prop != Some(pjs) {
+                if let Ok(ctrl) = crate::DockController::from_json(pjs) {
+                    return ctrl;
+                }
+            }
+        }
         if let Some(TypedValue::String(js)) = state.get("dock_json") {
             if let Ok(ctrl) = crate::DockController::from_json(js) {
                 return ctrl;
             }
         }
-        if let Some(js) = prop_str(props, "dock_layout").or_else(|| prop_str(props, "value")) {
-            if let Ok(ctrl) = crate::DockController::from_json(js) {
+        if let Some(pjs) = prop_js {
+            if let Ok(ctrl) = crate::DockController::from_json(pjs) {
                 return ctrl;
             }
         }
@@ -7845,6 +8738,8 @@ impl DockWidget {
         if let Ok(js) = ctrl.to_json() {
             ctx.state
                 .insert("dock_json".into(), TypedValue::String(js.clone()));
+            ctx.state
+                .insert("__last_dock_prop".into(), TypedValue::String(js.clone()));
             ctx.propose_bind_write(TypedValue::String(js));
             if emit_change {
                 ctx.emitted_actions.push(ActionRef {
@@ -7858,9 +8753,419 @@ impl DockWidget {
         }
     }
 
-    fn tab_width(pane_id: &str, closable: bool, measurer: &dyn TextMeasurer) -> f32 {
-        let base = measurer.cursor_x_for_byte(pane_id, pane_id.len(), "sans", 11.5, 600) + 22.0;
-        (base + if closable { 16.0 } else { 0.0 }).clamp(64.0, 170.0)
+    fn parse_meta_record(rec: &IndexMap<String, TypedValue>) -> crate::DockPaneMeta {
+        let icon_uv = rec.get("icon_uv").map(|v| {
+            let r = parse_uv_value(Some(v));
+            [r.x, r.y, r.w, r.h]
+        });
+        crate::DockPaneMeta {
+            title: rec_str(rec, "title")
+                .or_else(|| rec_str(rec, "label"))
+                .map(str::to_string),
+            icon: rec_str(rec, "icon").map(str::to_string),
+            icon_texture: rec
+                .get("icon_texture")
+                .and_then(TypedValue::as_f64)
+                .map(|v| v as u32)
+                .filter(|&id| id > 0),
+            icon_uv,
+            closable: rec_bool(rec, "closable"),
+        }
+    }
+
+    fn resolved_pane_meta(
+        ctrl: &crate::DockController,
+        props: &IndexMap<String, TypedValue>,
+        pane_id: &str,
+    ) -> crate::DockPaneMeta {
+        let mut meta = ctrl.pane_meta(pane_id).cloned().unwrap_or_default();
+        if let Some(pm) = props.get("pane_meta") {
+            let prop_meta = match pm {
+                TypedValue::Record(map) => map.get(pane_id).and_then(|v| match v {
+                    TypedValue::Record(rec) => Some(Self::parse_meta_record(rec)),
+                    TypedValue::String(t) => Some(crate::DockPaneMeta {
+                        title: Some(t.clone()),
+                        ..Default::default()
+                    }),
+                    _ => None,
+                }),
+                TypedValue::List(list) => list.iter().find_map(|item| match item {
+                    TypedValue::Record(rec) if rec_str(rec, "id") == Some(pane_id) => {
+                        Some(Self::parse_meta_record(rec))
+                    }
+                    _ => None,
+                }),
+                _ => None,
+            };
+            if let Some(pm) = prop_meta {
+                if pm.title.is_some() {
+                    meta.title = pm.title;
+                }
+                if pm.icon.is_some() {
+                    meta.icon = pm.icon;
+                }
+                if pm.icon_texture.is_some() {
+                    meta.icon_texture = pm.icon_texture;
+                }
+                if pm.icon_uv.is_some() {
+                    meta.icon_uv = pm.icon_uv;
+                }
+                if pm.closable.is_some() {
+                    meta.closable = pm.closable;
+                }
+            }
+        }
+        meta
+    }
+
+    fn tab_width(title: &str, has_icon: bool, closable: bool, measurer: &dyn TextMeasurer) -> f32 {
+        let (tw, _) = measurer.measure_text_weighted(title, "sans", 11.5, 600, None);
+        let base = tw + 20.0;
+        let icon_w = if has_icon { 18.0 } else { 0.0 };
+        let close_w = if closable { 16.0 } else { 0.0 };
+        (base + icon_w + close_w).clamp(58.0, 180.0)
+    }
+
+    /// Compute the visible tab slots `(pane_idx, tab_rect, title, meta, is_closable)` for a strip,
+    /// plus `Option<Rect>` for the clickable `…` overflow button when not all tabs fit (`D2`, `G-83`).
+    #[allow(clippy::type_complexity)]
+    fn layout_strip_tabs(
+        g: &crate::DockTabGroupLayout,
+        ctrl: &crate::DockController,
+        props: &IndexMap<String, TypedValue>,
+        default_closable: bool,
+        measurer: &dyn TextMeasurer,
+    ) -> (
+        Vec<(usize, Rect, String, crate::DockPaneMeta, bool)>,
+        Option<Rect>,
+    ) {
+        let infos: Vec<(String, crate::DockPaneMeta, bool, f32)> = g
+            .panes
+            .iter()
+            .map(|pid| {
+                let meta = Self::resolved_pane_meta(ctrl, props, pid);
+                let title = meta
+                    .title
+                    .as_deref()
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or(pid.as_str())
+                    .to_string();
+                let has_icon = meta.icon_texture.is_some()
+                    || meta.icon.as_deref().is_some_and(|s| !s.is_empty());
+                let is_closable = meta.closable.unwrap_or(default_closable);
+                let w = Self::tab_width(&title, has_icon, is_closable, measurer);
+                (title, meta, is_closable, w)
+            })
+            .collect();
+
+        let total_w: f32 = infos.iter().map(|i| i.3 + 2.0).sum();
+        let avail_no_ov = (g.strip_rect.w - 6.0).max(1.0);
+        let overflowed = total_w > avail_no_ov && infos.len() > 1;
+        let avail = if overflowed {
+            (g.strip_rect.w - 6.0 - Self::OVERFLOW_BTN_W - 4.0).max(1.0)
+        } else {
+            avail_no_ov
+        };
+
+        // Pick a contiguous starting window that keeps the selected tab visible when overflowed!
+        let mut start_idx = 0usize;
+        if overflowed && g.selected < infos.len() {
+            let mut sum = 0.0f32;
+            let mut fit_from_zero = false;
+            for (i, info) in infos.iter().enumerate() {
+                if i > 0 && sum + info.3 > avail {
+                    break;
+                }
+                sum += info.3 + 2.0;
+                if i == g.selected {
+                    fit_from_zero = true;
+                    break;
+                }
+            }
+            if !fit_from_zero {
+                // Walk backwards from `g.selected` to pack as many tabs before it as fit.
+                let mut back_sum = infos[g.selected].3 + 2.0;
+                start_idx = g.selected;
+                while start_idx > 0 {
+                    let prev_w = infos[start_idx - 1].3 + 2.0;
+                    if back_sum + prev_w > avail {
+                        break;
+                    }
+                    back_sum += prev_w;
+                    start_idx -= 1;
+                }
+            }
+        }
+
+        let mut slots = Vec::new();
+        let mut tx = g.strip_rect.x + 3.0;
+        let max_right = g.strip_rect.x + 3.0 + avail;
+        for (idx, (title, meta, is_closable, tw)) in infos.into_iter().enumerate().skip(start_idx) {
+            if !slots.is_empty() && tx + tw > max_right {
+                break;
+            }
+            let draw_w = tw.min((max_right - tx).max(24.0));
+            let tr = Rect::new(
+                tx,
+                g.strip_rect.y + 3.0,
+                draw_w,
+                (g.strip_rect.h - 3.0).max(16.0),
+            );
+            slots.push((idx, tr, title, meta, is_closable));
+            tx += draw_w + 2.0;
+        }
+
+        let ov_btn = if overflowed {
+            Some(Rect::new(
+                (g.strip_rect.right() - Self::OVERFLOW_BTN_W - 3.0).max(g.strip_rect.x + 2.0),
+                g.strip_rect.y + 4.0,
+                Self::OVERFLOW_BTN_W,
+                (g.strip_rect.h - 8.0).max(14.0),
+            ))
+        } else {
+            None
+        };
+        (slots, ov_btn)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_tab_group(
+        g: &crate::DockTabGroupLayout,
+        ctrl: &crate::DockController,
+        props: &IndexMap<String, TypedValue>,
+        default_closable: bool,
+        pal: &WidgetPalette,
+        measurer: &dyn TextMeasurer,
+        is_floating: bool,
+        out: &mut Vec<DisplayCmd>,
+    ) {
+        let is_transparent = !is_floating && ctrl.transparent_panes.contains(&g.active_pane);
+        if is_transparent {
+            out.push(DisplayCmd::ViewportHole {
+                id: format!("dock_hole:{}", g.active_pane),
+                rect: g.content_rect,
+            });
+            push_rect(
+                out,
+                g.group_bounds,
+                0.0,
+                None,
+                Some(StrokeStyle {
+                    color: pal.border,
+                    width: 1.0,
+                }),
+                None,
+            );
+        } else {
+            push_rect(
+                out,
+                g.group_bounds,
+                if is_floating { 6.0 } else { 0.0 },
+                Some(PaintFill::Solid(pal.surface)),
+                Some(StrokeStyle {
+                    color: if is_floating {
+                        pal.border_strong
+                    } else {
+                        pal.border
+                    },
+                    width: 1.0,
+                }),
+                None,
+            );
+        }
+        // Tab strip bar
+        push_rect(
+            out,
+            g.strip_rect,
+            0.0,
+            Some(PaintFill::Solid(if is_floating {
+                pal.surface_alt
+            } else {
+                pal.bg
+            })),
+            None,
+            None,
+        );
+        out.push(DisplayCmd::DrawLine {
+            x1: g.strip_rect.x,
+            y1: g.strip_rect.bottom(),
+            x2: g.strip_rect.right(),
+            y2: g.strip_rect.bottom(),
+            stroke: StrokeStyle {
+                color: pal.border,
+                width: 1.0,
+            },
+        });
+
+        let (slots, ov_btn) = Self::layout_strip_tabs(g, ctrl, props, default_closable, measurer);
+        for (ti, tr, title, meta, is_closable) in slots {
+            let is_act = ti == g.selected;
+            if is_act {
+                push_rect(
+                    out,
+                    tr,
+                    4.0,
+                    Some(PaintFill::Solid(pal.surface)),
+                    None,
+                    None,
+                );
+                push_rect(
+                    out,
+                    Rect::new(tr.x + 2.0, tr.y, (tr.w - 4.0).max(4.0), 2.0),
+                    1.0,
+                    Some(PaintFill::Solid(pal.accent)),
+                    None,
+                    None,
+                );
+            }
+            let mut text_x = tr.x + 8.0;
+            let icon_glyph = meta.icon.as_deref().filter(|s| !s.is_empty());
+            if meta.icon_texture.is_some() || icon_glyph.is_some() {
+                let isz = 13.0_f32.min((tr.h - 6.0).max(10.0));
+                let uv = meta
+                    .icon_uv
+                    .map(|u| Rect::new(u[0], u[1], u[2].max(0.001), u[3].max(0.001)))
+                    .unwrap_or_else(|| Rect::new(0.0, 0.0, 1.0, 1.0));
+                let tint = if meta.icon_texture.is_some() {
+                    Color::WHITE
+                } else if is_act {
+                    pal.text
+                } else {
+                    pal.text_muted
+                };
+                emit_icon_cmd(
+                    out,
+                    Rect::new(text_x, tr.y + (tr.h - isz) * 0.5, isz, isz),
+                    meta.icon_texture,
+                    uv,
+                    tint,
+                    icon_glyph,
+                    11.5,
+                );
+                text_x += isz + 4.0;
+            }
+            let close_pad = if is_closable { 18.0 } else { 6.0 };
+            let text_w = (tr.right() - text_x - close_pad).max(10.0);
+            push_text(
+                out,
+                &title,
+                text_x,
+                tr.y + tr.h * 0.5,
+                11.5,
+                if is_act { 600 } else { 400 },
+                if is_act { pal.text } else { pal.text_muted },
+                TextAlign::Left,
+                Some(text_w),
+                "sans",
+            );
+            if is_closable {
+                push_text(
+                    out,
+                    "×",
+                    tr.right() - 10.0,
+                    tr.y + tr.h * 0.5,
+                    11.5,
+                    700,
+                    pal.text_muted,
+                    TextAlign::Center,
+                    None,
+                    "sans",
+                );
+            }
+        }
+        if let Some(ov_r) = ov_btn {
+            push_rect(
+                out,
+                ov_r,
+                3.0,
+                Some(PaintFill::Solid(pal.surface_alt)),
+                Some(StrokeStyle {
+                    color: pal.border,
+                    width: 1.0,
+                }),
+                None,
+            );
+            push_text(
+                out,
+                "…",
+                ov_r.x + ov_r.w * 0.5,
+                ov_r.y + ov_r.h * 0.5,
+                12.0,
+                700,
+                pal.text,
+                TextAlign::Center,
+                None,
+                "sans",
+            );
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn overflow_popup_info(
+        ctrl: &crate::DockController,
+        rect: Rect,
+        props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+        vp_w: f32,
+        vp_h: f32,
+        measurer: &dyn TextMeasurer,
+    ) -> Option<(Rect, Vec<(String, String, bool)>, f32)> {
+        let key = state
+            .get("dock_overflow_group")
+            .and_then(TypedValue::as_str)?;
+        let (main_groups, _) = ctrl.compute_layout_parts(rect, Self::STRIP_H);
+        let float_wins = ctrl.compute_floating_window_parts(Self::STRIP_H);
+        let target_group = if let Some(rest) = key.strip_prefix("main:") {
+            let idx: usize = rest.parse().ok()?;
+            main_groups.get(idx)?.clone()
+        } else {
+            let rest = key.strip_prefix("win:")?;
+            let (sid_s, gi_s) = rest.split_once(':')?;
+            let sid: u64 = sid_s.parse().ok()?;
+            let gi: usize = gi_s.parse().ok()?;
+            float_wins
+                .iter()
+                .find(|w| w.surface_id == sid)?
+                .groups
+                .get(gi)?
+                .clone()
+        };
+
+        let items: Vec<(String, String, bool)> = target_group
+            .panes
+            .iter()
+            .enumerate()
+            .map(|(i, pid)| {
+                let meta = Self::resolved_pane_meta(ctrl, props, pid);
+                let title = meta
+                    .title
+                    .as_deref()
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or(pid.as_str())
+                    .to_string();
+                (pid.clone(), title, i == target_group.selected)
+            })
+            .collect();
+        if items.is_empty() {
+            return None;
+        }
+        let mut w = 160.0f32;
+        for (_, title, _) in &items {
+            let (tw, _) = measurer.measure_text_weighted(title, "sans", 12.0, 500, None);
+            w = w.max(tw + 44.0);
+        }
+        w = w.min(300.0);
+        let content_h = items.len() as f32 * 26.0 + 8.0;
+        let anchor_x = target_group.strip_rect.right() - w;
+        let anchor_y = target_group.strip_rect.bottom() + 2.0;
+        let popup_rect = clamp_menu_rect(anchor_x, anchor_y, w, content_h, vp_w, vp_h);
+        let max_scroll = (content_h - popup_rect.h).max(0.0);
+        let scroll_y = (state
+            .get("dock_overflow_scroll")
+            .and_then(TypedValue::as_f64)
+            .unwrap_or(0.0) as f32)
+            .clamp(0.0, max_scroll);
+        Some((popup_rect, items, scroll_y))
     }
 
     fn parse_split_path(s: &str) -> Vec<u8> {
@@ -7870,6 +9175,23 @@ impl DockWidget {
         s.split(',')
             .filter_map(|p| p.trim().parse::<u8>().ok())
             .collect()
+    }
+
+    fn clear_drag_state(state: &mut IndexMap<String, TypedValue>) {
+        state.shift_remove("drag_split_path");
+        state.shift_remove("drag_float_move");
+        state.shift_remove("drag_float_resize");
+        state.shift_remove("drag_pane");
+        state.shift_remove("drag_pane_x0");
+        state.shift_remove("drag_pane_y0");
+        state.shift_remove("drag_origin_strip_bottom");
+        state.shift_remove("dock_target");
+        state.shift_remove("dock_zone");
+        state.shift_remove("dock_float_preview");
+        state.shift_remove("dock_hl_x");
+        state.shift_remove("dock_hl_y");
+        state.shift_remove("dock_hl_w");
+        state.shift_remove("dock_hl_h");
     }
 }
 
@@ -7899,9 +9221,15 @@ impl WidgetPaintProvider for DockWidget {
     ) -> Option<IndexMap<String, Option<Rect>>> {
         let ctrl = Self::load_controller(props, state);
         let (groups, _) = ctrl.compute_layout_parts(rect, Self::STRIP_H);
+        let float_wins = ctrl.compute_floating_window_parts(Self::STRIP_H);
         let mut active_rects: IndexMap<String, Rect> = IndexMap::new();
         for g in &groups {
             active_rects.insert(g.active_pane.clone(), g.content_rect);
+        }
+        for win in &float_wins {
+            for g in &win.groups {
+                active_rects.insert(g.active_pane.clone(), g.content_rect);
+            }
         }
         let mut out = IndexMap::with_capacity(child_ids.len());
         for cid in child_ids {
@@ -7939,7 +9267,7 @@ impl WidgetPaintProvider for DockWidget {
     fn emit_display_cmds_ctx(&self, ctx: &WidgetPaintCtx<'_>, out: &mut Vec<DisplayCmd>) {
         let pal = WidgetPalette::for_theme(ctx.theme);
         let ctrl = Self::load_controller(ctx.props, ctx.state);
-        let closable = prop_bool(ctx.props, "closable").unwrap_or(true);
+        let default_closable = prop_bool(ctx.props, "closable").unwrap_or(true);
         let (groups, splitters) = ctrl.compute_layout_parts(ctx.rect, Self::STRIP_H);
 
         for sp in &splitters {
@@ -7954,164 +9282,127 @@ impl WidgetPaintProvider for DockWidget {
         }
 
         for g in &groups {
-            let is_transparent = ctrl.transparent_panes.contains(&g.active_pane);
-            // Pane outer frame (leave content transparent for 3D swapchain ViewportHole panes!)
-            if is_transparent {
-                out.push(DisplayCmd::ViewportHole {
-                    id: format!("dock_hole:{}", g.active_pane),
-                    rect: g.content_rect,
-                });
-                push_rect(
-                    out,
-                    g.group_bounds,
-                    0.0,
-                    None,
-                    Some(StrokeStyle {
-                        color: pal.border,
-                        width: 1.0,
-                    }),
-                    None,
-                );
-            } else {
-                push_rect(
-                    out,
-                    g.group_bounds,
-                    0.0,
-                    Some(PaintFill::Solid(pal.surface)),
-                    Some(StrokeStyle {
-                        color: pal.border,
-                        width: 1.0,
-                    }),
-                    None,
-                );
-            }
-            // Tab strip bar
+            Self::draw_tab_group(
+                g,
+                &ctrl,
+                ctx.props,
+                default_closable,
+                &pal,
+                ctx.text_measurer,
+                false,
+                out,
+            );
+        }
+
+        // Paint floating windows (`DockWorkspace::windows`) in z-order above the main dock (`D1`, `G-82`)
+        let float_wins = ctrl.compute_floating_window_parts(Self::STRIP_H);
+        for win in &float_wins {
+            // Outer drop shadow & chrome frame
             push_rect(
                 out,
-                g.strip_rect,
-                0.0,
-                Some(PaintFill::Solid(pal.bg)),
-                None,
-                None,
+                win.bounds,
+                6.0,
+                Some(PaintFill::Solid(pal.surface)),
+                Some(StrokeStyle {
+                    color: pal.accent,
+                    width: 1.5,
+                }),
+                Some(DropShadow {
+                    blur: 16.0,
+                    color: Color::rgba(0, 0, 0, 175),
+                    offset_x: 0.0,
+                    offset_y: 6.0,
+                }),
             );
-            out.push(DisplayCmd::DrawLine {
-                x1: g.strip_rect.x,
-                y1: g.strip_rect.bottom(),
-                x2: g.strip_rect.right(),
-                y2: g.strip_rect.bottom(),
-                stroke: StrokeStyle {
-                    color: pal.border,
-                    width: 1.0,
-                },
-            });
-
-            let mut tx = g.strip_rect.x + 3.0;
-            let overflow_reserve = 26.0;
-            let mut overflowed = false;
-            for (ti, pane_id) in g.panes.iter().enumerate() {
-                let tw = Self::tab_width(pane_id, closable, ctx.text_measurer);
-                if tx + tw > g.strip_rect.right() - overflow_reserve && ti > 0 {
-                    overflowed = true;
-                    break;
-                }
-                let tr = Rect::new(
-                    tx,
-                    g.strip_rect.y + 3.0,
-                    tw,
-                    (g.strip_rect.h - 3.0).max(16.0),
-                );
-                let is_act = ti == g.selected;
-                if is_act {
-                    push_rect(
-                        out,
-                        tr,
-                        4.0,
-                        Some(PaintFill::Solid(pal.surface)),
-                        None,
-                        None,
-                    );
-                    push_rect(
-                        out,
-                        Rect::new(tr.x + 2.0, tr.y, (tr.w - 4.0).max(4.0), 2.0),
-                        1.0,
-                        Some(PaintFill::Solid(pal.accent)),
-                        None,
-                        None,
-                    );
-                }
-                let text_w = (tr.w - if closable { 22.0 } else { 10.0 }).max(12.0);
-                push_text(
-                    out,
-                    pane_id,
-                    tr.x + 8.0,
-                    tr.y + tr.h * 0.5,
-                    11.5,
-                    if is_act { 600 } else { 400 },
-                    if is_act { pal.text } else { pal.text_muted },
-                    TextAlign::Left,
-                    Some(text_w),
-                    "sans",
-                );
-                if closable {
-                    push_text(
-                        out,
-                        "×",
-                        tr.right() - 10.0,
-                        tr.y + tr.h * 0.5,
-                        11.5,
-                        700,
-                        pal.text_muted,
-                        TextAlign::Center,
-                        None,
-                        "sans",
-                    );
-                }
-                tx += tw + 2.0;
-            }
-            if overflowed {
-                let ov_r = Rect::new(
-                    g.strip_rect.right() - 24.0,
-                    g.strip_rect.y + 4.0,
-                    20.0,
-                    (g.strip_rect.h - 8.0).max(14.0),
-                );
+            if win.body_rect.y > win.bounds.y + 0.5 {
+                // Dedicated drag title bar when a floating window contains a split tree
                 push_rect(
                     out,
-                    ov_r,
-                    3.0,
+                    win.title_rect,
+                    0.0,
                     Some(PaintFill::Solid(pal.surface_alt)),
                     None,
                     None,
                 );
+                let title = win
+                    .groups
+                    .first()
+                    .map(|g| ctrl.pane_title(&g.active_pane))
+                    .unwrap_or("Floating");
                 push_text(
                     out,
-                    "…",
-                    ov_r.x + ov_r.w * 0.5,
-                    ov_r.y + ov_r.h * 0.5,
-                    12.0,
-                    700,
+                    title,
+                    win.title_rect.x + 10.0,
+                    win.title_rect.y + win.title_rect.h * 0.5,
+                    11.5,
+                    600,
                     pal.text,
-                    TextAlign::Center,
-                    None,
+                    TextAlign::Left,
+                    Some((win.title_rect.w - 20.0).max(16.0)),
                     "sans",
                 );
+            }
+            for sp in &win.splitters {
+                push_rect(
+                    out,
+                    sp.rect,
+                    0.0,
+                    Some(PaintFill::Solid(pal.border)),
+                    None,
+                    None,
+                );
+            }
+            for g in &win.groups {
+                Self::draw_tab_group(
+                    g,
+                    &ctrl,
+                    ctx.props,
+                    default_closable,
+                    &pal,
+                    ctx.text_measurer,
+                    true,
+                    out,
+                );
+            }
+            // Bottom-right resize grip diagonal marks
+            let rr = win.resize_rect;
+            for d in [4.0f32, 8.0] {
+                out.push(DisplayCmd::DrawLine {
+                    x1: rr.right() - d - 2.0,
+                    y1: rr.bottom() - 2.0,
+                    x2: rr.right() - 2.0,
+                    y2: rr.bottom() - d - 2.0,
+                    stroke: StrokeStyle {
+                        color: pal.border_strong,
+                        width: 1.2,
+                    },
+                });
             }
         }
     }
 
     fn emit_overlay_cmds_ctx(&self, ctx: &WidgetPaintCtx<'_>, out: &mut Vec<DisplayCmd>) {
+        let pal = WidgetPalette::for_theme(ctx.theme);
+        // 1. Live drop-zone / floating tear-off preview overlay
         if let (Some(hl_x), Some(hl_y), Some(hl_w), Some(hl_h)) = (
             ctx.state.get("dock_hl_x").and_then(TypedValue::as_f64),
             ctx.state.get("dock_hl_y").and_then(TypedValue::as_f64),
             ctx.state.get("dock_hl_w").and_then(TypedValue::as_f64),
             ctx.state.get("dock_hl_h").and_then(TypedValue::as_f64),
         ) {
-            let pal = WidgetPalette::for_theme(ctx.theme);
+            let is_float_preview = ctx
+                .state
+                .get("dock_float_preview")
+                .and_then(TypedValue::as_bool)
+                .unwrap_or(false);
             push_rect(
                 out,
                 Rect::new(hl_x as f32, hl_y as f32, hl_w as f32, hl_h as f32),
-                4.0,
-                Some(PaintFill::Solid(with_alpha(pal.accent, 64))),
+                if is_float_preview { 6.0 } else { 4.0 },
+                Some(PaintFill::Solid(with_alpha(
+                    pal.accent,
+                    if is_float_preview { 48 } else { 64 },
+                ))),
                 Some(StrokeStyle {
                     color: pal.accent_hover,
                     width: 2.0,
@@ -8119,14 +9410,125 @@ impl WidgetPaintProvider for DockWidget {
                 None,
             );
         }
+
+        // 2. Interactive `…` tab overflow popup menu (`D2`, `G-83`)
+        let vp_w = ctx
+            .state
+            .get("__viewport_w")
+            .and_then(TypedValue::as_f64)
+            .unwrap_or(1280.0) as f32;
+        let vp_h = ctx
+            .state
+            .get("__viewport_h")
+            .and_then(TypedValue::as_f64)
+            .unwrap_or(720.0) as f32;
+        let ctrl = Self::load_controller(ctx.props, ctx.state);
+        if let Some((popup_r, items, scroll_y)) = Self::overflow_popup_info(
+            &ctrl,
+            ctx.rect,
+            ctx.props,
+            ctx.state,
+            vp_w,
+            vp_h,
+            ctx.text_measurer,
+        ) {
+            let content_h = items.len() as f32 * 26.0 + 8.0;
+            let scrollable = content_h > popup_r.h + 0.5;
+            push_rect(
+                out,
+                popup_r,
+                6.0,
+                Some(PaintFill::Solid(pal.surface)),
+                Some(StrokeStyle {
+                    color: pal.border_strong,
+                    width: 1.0,
+                }),
+                Some(DropShadow {
+                    blur: 14.0,
+                    color: Color::rgba(0, 0, 0, 175),
+                    offset_x: 0.0,
+                    offset_y: 6.0,
+                }),
+            );
+            let mut inner = Vec::new();
+            let mut cy = popup_r.y + 4.0 - scroll_y;
+            for (_pid, title, is_sel) in &items {
+                if cy + 26.0 >= popup_r.y && cy <= popup_r.bottom() {
+                    let row_r = Rect::new(popup_r.x + 3.0, cy, popup_r.w - 6.0, 26.0);
+                    if *is_sel {
+                        push_rect(
+                            &mut inner,
+                            row_r,
+                            4.0,
+                            Some(PaintFill::Solid(with_alpha(pal.accent, 130))),
+                            None,
+                            None,
+                        );
+                        push_text(
+                            &mut inner,
+                            "✓",
+                            row_r.x + 11.0,
+                            row_r.y + 13.0,
+                            11.5,
+                            700,
+                            pal.accent_hover,
+                            TextAlign::Center,
+                            None,
+                            "sans",
+                        );
+                    }
+                    push_text(
+                        &mut inner,
+                        title,
+                        row_r.x + 24.0,
+                        row_r.y + 13.0,
+                        12.0,
+                        if *is_sel { 600 } else { 400 },
+                        pal.text,
+                        TextAlign::Left,
+                        Some((row_r.w - 30.0).max(16.0)),
+                        "sans",
+                    );
+                }
+                cy += 26.0;
+            }
+            if scrollable {
+                out.push(DisplayCmd::Clip {
+                    shape: Shape::rect(
+                        popup_r.x + 1.0,
+                        popup_r.y + 2.0,
+                        (popup_r.w - 2.0).max(1.0),
+                        (popup_r.h - 4.0).max(1.0),
+                    ),
+                    rule: FillRule::EvenOdd,
+                    children: inner,
+                });
+            } else {
+                out.extend(inner);
+            }
+        }
     }
 
     fn overlay_hit_shape(
         &self,
-        _rect: Rect,
-        _props: &IndexMap<String, TypedValue>,
+        rect: Rect,
+        props: &IndexMap<String, TypedValue>,
         state: &IndexMap<String, TypedValue>,
     ) -> Option<Shape> {
+        let vp_w = state
+            .get("__viewport_w")
+            .and_then(TypedValue::as_f64)
+            .unwrap_or(1280.0) as f32;
+        let vp_h = state
+            .get("__viewport_h")
+            .and_then(TypedValue::as_f64)
+            .unwrap_or(720.0) as f32;
+        let ctrl = Self::load_controller(props, state);
+        if let Some((popup_r, _, _)) =
+            Self::overflow_popup_info(&ctrl, rect, props, state, vp_w, vp_h, &FALLBACK_MEASURER)
+        {
+            return Some(Shape::rect(popup_r.x, popup_r.y, popup_r.w, popup_r.h));
+        }
         if state.contains_key("dock_hl_x") {
             Some(Shape::rect(0.0, 0.0, 0.0, 0.0))
         } else {
@@ -8143,12 +9545,187 @@ impl WidgetPaintProvider for DockWidget {
         y: f32,
     ) -> bool {
         let mut ctrl = Self::load_controller(ctx.props, ctx.state);
-        let closable = prop_bool(ctx.props, "closable").unwrap_or(true);
+        let default_closable = prop_bool(ctx.props, "closable").unwrap_or(true);
         let (groups, splitters) = ctrl.compute_layout_parts(ctx.rect, Self::STRIP_H);
+        let float_wins = ctrl.compute_floating_window_parts(Self::STRIP_H);
 
         match kind {
             "pointerdown" if button == PointerButton::Left => {
-                // 1. Check splitters first (with generous 4px grab margin)
+                // 0. If `…` overflow popup is open, hit-test it first (`D2`, `G-83`)
+                if let Some((popup_r, items, scroll_y)) = Self::overflow_popup_info(
+                    &ctrl,
+                    ctx.rect,
+                    ctx.props,
+                    ctx.state,
+                    ctx.viewport.w,
+                    ctx.viewport.h,
+                    ctx.text_measurer,
+                ) {
+                    if popup_r.contains(x, y) {
+                        let rel_y = y - (popup_r.y + 4.0 - scroll_y);
+                        if rel_y >= 0.0 {
+                            let idx = (rel_y / 26.0) as usize;
+                            if let Some((pid, _, _)) = items.get(idx) {
+                                if ctrl.select_tab(pid) {
+                                    Self::save_controller(&ctrl, ctx, false);
+                                    ctx.emitted_actions.push(ActionRef {
+                                        name: "dock_select".into(),
+                                        args: vec![pid.clone()],
+                                    });
+                                }
+                                ctx.state.shift_remove("dock_overflow_group");
+                                ctx.state.shift_remove("dock_overflow_scroll");
+                                ctx.dirty_paint = true;
+                                return true;
+                            }
+                        }
+                        return true;
+                    } else {
+                        ctx.state.shift_remove("dock_overflow_group");
+                        ctx.state.shift_remove("dock_overflow_scroll");
+                        ctx.dirty_paint = true;
+                    }
+                }
+
+                // 1. Floating windows in reverse z-order (topmost first — `D1`, `G-82`)
+                for win in float_wins.iter().rev() {
+                    if !win.bounds.contains(x, y) {
+                        continue;
+                    }
+                    let brought = ctrl.bring_floating_to_front(win.surface_id);
+                    if brought {
+                        Self::save_controller(&ctrl, ctx, false);
+                    }
+                    // 1a. Resize corner grip
+                    let resize_hit = Rect::new(
+                        win.resize_rect.x - 4.0,
+                        win.resize_rect.y - 4.0,
+                        win.resize_rect.w + 4.0,
+                        win.resize_rect.h + 4.0,
+                    );
+                    if resize_hit.contains(x, y) {
+                        ctx.state.insert(
+                            "drag_float_resize".into(),
+                            TypedValue::Int(win.surface_id as i64),
+                        );
+                        ctx.state
+                            .insert("drag_pane_x0".into(), TypedValue::Float(x as f64));
+                        ctx.state
+                            .insert("drag_pane_y0".into(), TypedValue::Float(y as f64));
+                        ctx.state.insert(
+                            "drag_float_w0".into(),
+                            TypedValue::Float(win.bounds.w as f64),
+                        );
+                        ctx.state.insert(
+                            "drag_float_h0".into(),
+                            TypedValue::Float(win.bounds.h as f64),
+                        );
+                        ctx.request_capture = Some(true);
+                        ctx.dirty_paint = true;
+                        return true;
+                    }
+                    // 1b. Floating window tab strips (select, close, overflow, or drag tab to re-dock!)
+                    for (gi, g) in win.groups.iter().enumerate() {
+                        if !g.strip_rect.contains(x, y) {
+                            continue;
+                        }
+                        let (slots, ov_btn) = Self::layout_strip_tabs(
+                            g,
+                            &ctrl,
+                            ctx.props,
+                            default_closable,
+                            ctx.text_measurer,
+                        );
+                        if let Some(ov_r) = ov_btn {
+                            if ov_r.contains(x, y) {
+                                let gkey = format!("win:{}:{gi}", win.surface_id);
+                                ctx.state
+                                    .insert("dock_overflow_group".into(), TypedValue::String(gkey));
+                                ctx.state
+                                    .insert("dock_overflow_scroll".into(), TypedValue::Float(0.0));
+                                ctx.dirty_paint = true;
+                                return true;
+                            }
+                        }
+                        for (ti, tr, _, _, is_closable) in slots {
+                            if tr.contains(x, y) {
+                                let pane_id = &g.panes[ti];
+                                if is_closable && x >= tr.right() - 18.0 {
+                                    ctx.state.insert(
+                                        "pending_close_pane".into(),
+                                        TypedValue::String(pane_id.clone()),
+                                    );
+                                    return true;
+                                }
+                                if ctrl.select_tab(pane_id) {
+                                    Self::save_controller(&ctrl, ctx, false);
+                                    ctx.emitted_actions.push(ActionRef {
+                                        name: "dock_select".into(),
+                                        args: vec![pane_id.clone()],
+                                    });
+                                }
+                                ctx.state.insert(
+                                    "drag_pane".into(),
+                                    TypedValue::String(pane_id.clone()),
+                                );
+                                ctx.state
+                                    .insert("drag_pane_x0".into(), TypedValue::Float(x as f64));
+                                ctx.state
+                                    .insert("drag_pane_y0".into(), TypedValue::Float(y as f64));
+                                ctx.state.insert(
+                                    "drag_origin_strip_bottom".into(),
+                                    TypedValue::Float(g.strip_rect.bottom() as f64),
+                                );
+                                ctx.request_capture = Some(true);
+                                return true;
+                            }
+                        }
+                        // Empty strip space on floating window -> move window!
+                        ctx.state.insert(
+                            "drag_float_move".into(),
+                            TypedValue::Int(win.surface_id as i64),
+                        );
+                        ctx.state
+                            .insert("drag_pane_x0".into(), TypedValue::Float(x as f64));
+                        ctx.state
+                            .insert("drag_pane_y0".into(), TypedValue::Float(y as f64));
+                        ctx.state.insert(
+                            "drag_float_x0".into(),
+                            TypedValue::Float(win.bounds.x as f64),
+                        );
+                        ctx.state.insert(
+                            "drag_float_y0".into(),
+                            TypedValue::Float(win.bounds.y as f64),
+                        );
+                        ctx.request_capture = Some(true);
+                        return true;
+                    }
+                    // 1c. Dedicated split-window title bar -> move window!
+                    if win.title_rect.contains(x, y) {
+                        ctx.state.insert(
+                            "drag_float_move".into(),
+                            TypedValue::Int(win.surface_id as i64),
+                        );
+                        ctx.state
+                            .insert("drag_pane_x0".into(), TypedValue::Float(x as f64));
+                        ctx.state
+                            .insert("drag_pane_y0".into(), TypedValue::Float(y as f64));
+                        ctx.state.insert(
+                            "drag_float_x0".into(),
+                            TypedValue::Float(win.bounds.x as f64),
+                        );
+                        ctx.state.insert(
+                            "drag_float_y0".into(),
+                            TypedValue::Float(win.bounds.y as f64),
+                        );
+                        ctx.request_capture = Some(true);
+                        return true;
+                    }
+                    // Click inside floating window body: stop main dock behind it from stealing click
+                    return false;
+                }
+
+                // 2. Main dock splitters (with generous 4px grab margin)
                 for sp in &splitters {
                     let hit = Rect::new(
                         sp.rect.x - 2.0,
@@ -8170,16 +9747,33 @@ impl WidgetPaintProvider for DockWidget {
                         return true;
                     }
                 }
-                // 2. Check tab strips (select / close / start tab drag)
-                for g in &groups {
+                // 3. Main dock tab strips (overflow / close / select / start tab drag)
+                for (gi, g) in groups.iter().enumerate() {
                     if !g.strip_rect.contains(x, y) {
                         continue;
                     }
-                    let mut tx = g.strip_rect.x + 3.0;
-                    for pane_id in &g.panes {
-                        let tw = Self::tab_width(pane_id, closable, ctx.text_measurer);
-                        if x >= tx && x <= tx + tw {
-                            if closable && x >= tx + tw - 18.0 {
+                    let (slots, ov_btn) = Self::layout_strip_tabs(
+                        g,
+                        &ctrl,
+                        ctx.props,
+                        default_closable,
+                        ctx.text_measurer,
+                    );
+                    if let Some(ov_r) = ov_btn {
+                        if ov_r.contains(x, y) {
+                            let gkey = format!("main:{gi}");
+                            ctx.state
+                                .insert("dock_overflow_group".into(), TypedValue::String(gkey));
+                            ctx.state
+                                .insert("dock_overflow_scroll".into(), TypedValue::Float(0.0));
+                            ctx.dirty_paint = true;
+                            return true;
+                        }
+                    }
+                    for (ti, tr, _, _, is_closable) in slots {
+                        if tr.contains(x, y) {
+                            let pane_id = &g.panes[ti];
+                            if is_closable && x >= tr.right() - 18.0 {
                                 ctx.state.insert(
                                     "pending_close_pane".into(),
                                     TypedValue::String(pane_id.clone()),
@@ -8199,15 +9793,85 @@ impl WidgetPaintProvider for DockWidget {
                                 .insert("drag_pane_x0".into(), TypedValue::Float(x as f64));
                             ctx.state
                                 .insert("drag_pane_y0".into(), TypedValue::Float(y as f64));
+                            ctx.state.insert(
+                                "drag_origin_strip_bottom".into(),
+                                TypedValue::Float(g.strip_rect.bottom() as f64),
+                            );
                             ctx.request_capture = Some(true);
                             return true;
                         }
-                        tx += tw + 2.0;
                     }
                 }
                 false
             }
             "pointermove" => {
+                // Move floating window (`D1`, `G-82`)
+                if let Some(sid) = ctx
+                    .state
+                    .get("drag_float_move")
+                    .and_then(TypedValue::as_f64)
+                    .map(|v| v as u64)
+                {
+                    let x0 = ctx
+                        .state
+                        .get("drag_pane_x0")
+                        .and_then(TypedValue::as_f64)
+                        .unwrap_or(x as f64) as f32;
+                    let y0 = ctx
+                        .state
+                        .get("drag_pane_y0")
+                        .and_then(TypedValue::as_f64)
+                        .unwrap_or(y as f64) as f32;
+                    let bx0 = ctx
+                        .state
+                        .get("drag_float_x0")
+                        .and_then(TypedValue::as_f64)
+                        .unwrap_or(0.0) as f32;
+                    let by0 = ctx
+                        .state
+                        .get("drag_float_y0")
+                        .and_then(TypedValue::as_f64)
+                        .unwrap_or(0.0) as f32;
+                    let nx = (bx0 + (x - x0)).clamp(0.0, (ctx.viewport.w - 64.0).max(0.0));
+                    let ny = (by0 + (y - y0)).clamp(0.0, (ctx.viewport.h - 32.0).max(0.0));
+                    if ctrl.move_floating_window(sid, nx, ny) {
+                        Self::save_controller(&ctrl, ctx, false);
+                    }
+                    return true;
+                }
+                // Resize floating window (`D1`, `G-82`)
+                if let Some(sid) = ctx
+                    .state
+                    .get("drag_float_resize")
+                    .and_then(TypedValue::as_f64)
+                    .map(|v| v as u64)
+                {
+                    let x0 = ctx
+                        .state
+                        .get("drag_pane_x0")
+                        .and_then(TypedValue::as_f64)
+                        .unwrap_or(x as f64) as f32;
+                    let y0 = ctx
+                        .state
+                        .get("drag_pane_y0")
+                        .and_then(TypedValue::as_f64)
+                        .unwrap_or(y as f64) as f32;
+                    let w0 = ctx
+                        .state
+                        .get("drag_float_w0")
+                        .and_then(TypedValue::as_f64)
+                        .unwrap_or(320.0) as f32;
+                    let h0 = ctx
+                        .state
+                        .get("drag_float_h0")
+                        .and_then(TypedValue::as_f64)
+                        .unwrap_or(220.0) as f32;
+                    if ctrl.resize_floating_window(sid, w0 + (x - x0), h0 + (y - y0)) {
+                        Self::save_controller(&ctrl, ctx, false);
+                    }
+                    return true;
+                }
+                // Split divider resize
                 if let Some(path_str) = ctx
                     .state
                     .get("drag_split_path")
@@ -8230,6 +9894,7 @@ impl WidgetPaintProvider for DockWidget {
                     }
                     return true;
                 }
+                // Tab drag: dock onto target drop zone OR tear off into a floating window (`D1`, `G-82`)
                 if let Some(pane_id) = ctx
                     .state
                     .get("drag_pane")
@@ -8246,11 +9911,19 @@ impl WidgetPaintProvider for DockWidget {
                         .get("drag_pane_y0")
                         .and_then(TypedValue::as_f64)
                         .unwrap_or(y as f64) as f32;
-                    if (x - x0).hypot(y - y0) >= 6.0 {
+                    let dist = (x - x0).hypot(y - y0);
+                    if dist >= 6.0 {
+                        let is_floating = ctrl.floating_surface_of_pane(&pane_id).is_some();
+                        let strip_bottom = ctx
+                            .state
+                            .get("drag_origin_strip_bottom")
+                            .and_then(TypedValue::as_f64)
+                            .unwrap_or(y0 as f64) as f32;
                         if let Some((target, zone, hl)) =
                             ctrl.hit_drop_zone(x, y, ctx.rect, Self::STRIP_H)
                         {
                             if target != pane_id {
+                                ctx.state.shift_remove("dock_float_preview");
                                 ctx.state
                                     .insert("dock_target".into(), TypedValue::String(target));
                                 ctx.state.insert(
@@ -8267,7 +9940,80 @@ impl WidgetPaintProvider for DockWidget {
                                     .insert("dock_hl_h".into(), TypedValue::Float(hl.h as f64));
                                 ctx.dirty_paint = true;
                                 return true;
+                            } else if !is_floating
+                                && dist >= 28.0
+                                && y > strip_bottom + 20.0
+                                && !ctrl.transparent_panes.contains(&pane_id)
+                                && ctrl.workspace.pane_count() > 1
+                            {
+                                // Dragged off its own tab strip into open space -> float preview!
+                                let fw = 340.0_f32.min(ctx.viewport.w * 0.6).max(180.0);
+                                let fh = 240.0_f32.min(ctx.viewport.h * 0.6).max(120.0);
+                                let fx = (x - fw * 0.35)
+                                    .clamp(8.0, (ctx.viewport.w - fw - 8.0).max(8.0));
+                                let fy =
+                                    (y - 14.0).clamp(8.0, (ctx.viewport.h - fh - 8.0).max(8.0));
+                                ctx.state.shift_remove("dock_target");
+                                ctx.state.shift_remove("dock_zone");
+                                ctx.state
+                                    .insert("dock_float_preview".into(), TypedValue::Bool(true));
+                                ctx.state
+                                    .insert("dock_hl_x".into(), TypedValue::Float(fx as f64));
+                                ctx.state
+                                    .insert("dock_hl_y".into(), TypedValue::Float(fy as f64));
+                                ctx.state
+                                    .insert("dock_hl_w".into(), TypedValue::Float(fw as f64));
+                                ctx.state
+                                    .insert("dock_hl_h".into(), TypedValue::Float(fh as f64));
+                                ctx.dirty_paint = true;
+                                return true;
                             }
+                        } else if is_floating
+                            && ctrl.workspace.main.is_none()
+                            && ctx.rect.contains(x, y)
+                        {
+                            // Re-docking into an empty main root
+                            ctx.state.shift_remove("dock_float_preview");
+                            ctx.state.insert(
+                                "dock_target".into(),
+                                TypedValue::String("__main_root__".into()),
+                            );
+                            ctx.state
+                                .insert("dock_zone".into(), TypedValue::String("CenterTab".into()));
+                            ctx.state
+                                .insert("dock_hl_x".into(), TypedValue::Float(ctx.rect.x as f64));
+                            ctx.state
+                                .insert("dock_hl_y".into(), TypedValue::Float(ctx.rect.y as f64));
+                            ctx.state
+                                .insert("dock_hl_w".into(), TypedValue::Float(ctx.rect.w as f64));
+                            ctx.state
+                                .insert("dock_hl_h".into(), TypedValue::Float(ctx.rect.h as f64));
+                            ctx.dirty_paint = true;
+                            return true;
+                        } else if !is_floating
+                            && !ctrl.transparent_panes.contains(&pane_id)
+                            && ctrl.workspace.pane_count() > 1
+                        {
+                            // Dragged outside main dock drop zones -> float preview!
+                            let fw = 340.0_f32.min(ctx.viewport.w * 0.6).max(180.0);
+                            let fh = 240.0_f32.min(ctx.viewport.h * 0.6).max(120.0);
+                            let fx =
+                                (x - fw * 0.35).clamp(8.0, (ctx.viewport.w - fw - 8.0).max(8.0));
+                            let fy = (y - 14.0).clamp(8.0, (ctx.viewport.h - fh - 8.0).max(8.0));
+                            ctx.state.shift_remove("dock_target");
+                            ctx.state.shift_remove("dock_zone");
+                            ctx.state
+                                .insert("dock_float_preview".into(), TypedValue::Bool(true));
+                            ctx.state
+                                .insert("dock_hl_x".into(), TypedValue::Float(fx as f64));
+                            ctx.state
+                                .insert("dock_hl_y".into(), TypedValue::Float(fy as f64));
+                            ctx.state
+                                .insert("dock_hl_w".into(), TypedValue::Float(fw as f64));
+                            ctx.state
+                                .insert("dock_hl_h".into(), TypedValue::Float(fh as f64));
+                            ctx.dirty_paint = true;
+                            return true;
                         }
                     }
                 }
@@ -8275,7 +10021,11 @@ impl WidgetPaintProvider for DockWidget {
             }
             "pointerup" => {
                 ctx.request_capture = Some(false);
-                if ctx.state.shift_remove("drag_split_path").is_some() {
+                if ctx.state.shift_remove("drag_float_move").is_some()
+                    || ctx.state.shift_remove("drag_float_resize").is_some()
+                    || ctx.state.shift_remove("drag_split_path").is_some()
+                {
+                    Self::clear_drag_state(ctx.state);
                     Self::save_controller(&ctrl, ctx, true);
                     return true;
                 }
@@ -8295,31 +10045,68 @@ impl WidgetPaintProvider for DockWidget {
                 }
                 let drag_pane = ctx
                     .state
-                    .shift_remove("drag_pane")
-                    .and_then(|v| v.as_str().map(str::to_string));
+                    .get("drag_pane")
+                    .and_then(TypedValue::as_str)
+                    .map(str::to_string);
                 let target_pane = ctx
                     .state
-                    .shift_remove("dock_target")
-                    .and_then(|v| v.as_str().map(str::to_string));
+                    .get("dock_target")
+                    .and_then(TypedValue::as_str)
+                    .map(str::to_string);
                 let zone_str = ctx
                     .state
-                    .shift_remove("dock_zone")
-                    .and_then(|v| v.as_str().map(str::to_string));
-                ctx.state.shift_remove("dock_hl_x");
-                ctx.state.shift_remove("dock_hl_y");
-                ctx.state.shift_remove("dock_hl_w");
-                ctx.state.shift_remove("dock_hl_h");
-                if let (Some(pid), Some(tid), Some(zstr)) = (drag_pane, target_pane, zone_str) {
-                    let zone = match zstr.as_str() {
-                        "Left" => crate::DropZone::Left,
-                        "Right" => crate::DropZone::Right,
-                        "Top" => crate::DropZone::Top,
-                        "Bottom" => crate::DropZone::Bottom,
-                        _ => crate::DropZone::CenterTab,
-                    };
-                    if ctrl.dock_pane(&pid, &tid, zone).is_ok() {
-                        Self::save_controller(&ctrl, ctx, true);
-                        return true;
+                    .get("dock_zone")
+                    .and_then(TypedValue::as_str)
+                    .map(str::to_string);
+                let float_preview = ctx
+                    .state
+                    .get("dock_float_preview")
+                    .and_then(TypedValue::as_bool)
+                    .unwrap_or(false);
+                let hl_rect = match (
+                    ctx.state.get("dock_hl_x").and_then(TypedValue::as_f64),
+                    ctx.state.get("dock_hl_y").and_then(TypedValue::as_f64),
+                    ctx.state.get("dock_hl_w").and_then(TypedValue::as_f64),
+                    ctx.state.get("dock_hl_h").and_then(TypedValue::as_f64),
+                ) {
+                    (Some(hx), Some(hy), Some(hw), Some(hh)) => {
+                        Some(Rect::new(hx as f32, hy as f32, hw as f32, hh as f32))
+                    }
+                    _ => None,
+                };
+                Self::clear_drag_state(ctx.state);
+
+                if let Some(pid) = drag_pane {
+                    if float_preview {
+                        let bounds = hl_rect.unwrap_or_else(|| {
+                            Rect::new((x - 120.0).max(8.0), (y - 14.0).max(8.0), 340.0, 240.0)
+                        });
+                        let sid = ctrl.next_floating_surface_id();
+                        if ctrl.float_pane(&pid, sid, bounds).is_ok() {
+                            Self::save_controller(&ctrl, ctx, true);
+                            ctx.emitted_actions.push(ActionRef {
+                                name: "dock_float".into(),
+                                args: vec![pid],
+                            });
+                            return true;
+                        }
+                    } else if let (Some(tid), Some(zstr)) = (target_pane, zone_str) {
+                        let res = if tid == "__main_root__" {
+                            ctrl.dock_pane_to_main_root(&pid)
+                        } else {
+                            let zone = match zstr.as_str() {
+                                "Left" => crate::DropZone::Left,
+                                "Right" => crate::DropZone::Right,
+                                "Top" => crate::DropZone::Top,
+                                "Bottom" => crate::DropZone::Bottom,
+                                _ => crate::DropZone::CenterTab,
+                            };
+                            ctrl.dock_pane(&pid, &tid, zone)
+                        };
+                        if res.is_ok() {
+                            Self::save_controller(&ctrl, ctx, true);
+                            return true;
+                        }
                     }
                 }
                 ctx.dirty_paint = true;
@@ -8327,19 +10114,48 @@ impl WidgetPaintProvider for DockWidget {
             }
             "pointercancel" => {
                 ctx.request_capture = Some(false);
-                ctx.state.shift_remove("drag_split_path");
-                ctx.state.shift_remove("drag_pane");
-                ctx.state.shift_remove("dock_target");
-                ctx.state.shift_remove("dock_zone");
-                ctx.state.shift_remove("dock_hl_x");
-                ctx.state.shift_remove("dock_hl_y");
-                ctx.state.shift_remove("dock_hl_w");
-                ctx.state.shift_remove("dock_hl_h");
+                Self::clear_drag_state(ctx.state);
                 ctx.dirty_paint = true;
                 false
             }
             _ => false,
         }
+    }
+
+    fn on_wheel(&self, ctx: &mut WidgetEventCtx<'_>, _dx: f32, dy: f32) -> bool {
+        let ctrl = Self::load_controller(ctx.props, ctx.state);
+        if let Some((popup_r, items, cur_scroll)) = Self::overflow_popup_info(
+            &ctrl,
+            ctx.rect,
+            ctx.props,
+            ctx.state,
+            ctx.viewport.w,
+            ctx.viewport.h,
+            ctx.text_measurer,
+        ) {
+            let content_h = items.len() as f32 * 26.0 + 8.0;
+            let max_s = (content_h - popup_r.h).max(0.0);
+            if max_s > 0.5 {
+                let next = (cur_scroll - dy).clamp(0.0, max_s);
+                ctx.state.insert(
+                    "dock_overflow_scroll".into(),
+                    TypedValue::Float(next as f64),
+                );
+                ctx.dirty_paint = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn on_key(&self, ctx: &mut WidgetEventCtx<'_>, key: &UiKeyEvent) -> bool {
+        if key.key == "Escape" && ctx.state.contains_key("dock_overflow_group") {
+            ctx.state.shift_remove("dock_overflow_group");
+            ctx.state.shift_remove("dock_overflow_scroll");
+            ctx.dirty_paint = true;
+            return true;
+        }
+        false
     }
 }
 
@@ -11911,6 +13727,158 @@ impl WidgetPaintProvider for LinkWidget {
             ctx.dirty_paint = true;
             return true;
         }
+        false
+    }
+}
+
+// ============================================================================
+// 26. Image (Non-interactive Texture Display — G-80)
+// ============================================================================
+
+struct ImageWidget;
+
+impl ImageWidget {
+    fn resolve_texture_id(props: &IndexMap<String, TypedValue>) -> Option<u32> {
+        prop_u32(props, "texture")
+            .or_else(|| prop_u32(props, "icon_texture"))
+            .or_else(|| prop_u32(props, "image"))
+            .or_else(|| prop_u32(props, "src"))
+            .or_else(|| {
+                prop_str(props, "image")
+                    .or_else(|| prop_str(props, "src"))
+                    .and_then(|s| {
+                        s.strip_prefix("tex:")
+                            .unwrap_or(s)
+                            .trim()
+                            .parse::<u32>()
+                            .ok()
+                    })
+                    .filter(|&id| id > 0)
+            })
+    }
+}
+
+impl WidgetPaintProvider for ImageWidget {
+    fn preferred_size(
+        &self,
+        props: &IndexMap<String, TypedValue>,
+        _state: &IndexMap<String, TypedValue>,
+    ) -> Option<(f32, f32)> {
+        let sz = prop_f32(props, "icon_size").unwrap_or(24.0).max(8.0);
+        Some((sz, sz))
+    }
+
+    fn is_focusable(&self) -> bool {
+        false
+    }
+
+    fn accessible_role(&self) -> Option<&'static str> {
+        Some("image")
+    }
+
+    fn emit_display_cmds(
+        &self,
+        rect: Rect,
+        props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+        out: &mut Vec<DisplayCmd>,
+    ) {
+        let ctx = WidgetPaintCtx {
+            author_id: "",
+            kind: "Image",
+            rect,
+            props,
+            state,
+            hovered: false,
+            pressed: false,
+            focused: false,
+            focus_visible: false,
+            disabled: false,
+            theme: "Studio",
+            elapsed_time_s: 0.0,
+            ime_preedit: "",
+            text_measurer: &FALLBACK_MEASURER,
+        };
+        self.emit_display_cmds_ctx(&ctx, out);
+    }
+
+    fn emit_display_cmds_ctx(&self, ctx: &WidgetPaintCtx<'_>, out: &mut Vec<DisplayCmd>) {
+        if !ctx.rect.is_positive() {
+            return;
+        }
+        let Some(tex_id) = Self::resolve_texture_id(ctx.props) else {
+            return;
+        };
+        let src_rect = parse_uv_value(
+            ctx.props
+                .get("uv")
+                .or_else(|| ctx.props.get("src_rect"))
+                .or_else(|| ctx.props.get("icon_uv")),
+        );
+        let tint = prop_color(ctx.props, "tint")
+            .or_else(|| prop_color(ctx.props, "icon_tint"))
+            .unwrap_or(if ctx.disabled {
+                with_alpha(Color::WHITE, 130)
+            } else {
+                Color::WHITE
+            });
+        let radius = prop_f32(ctx.props, "radius").unwrap_or(0.0).max(0.0);
+        let dst_rect = match prop_str(ctx.props, "fit") {
+            Some("contain") if src_rect.is_positive() => {
+                let aspect = (src_rect.w / src_rect.h.max(1e-4)).clamp(0.05, 20.0);
+                let box_aspect = ctx.rect.w / ctx.rect.h.max(1e-4);
+                if box_aspect > aspect {
+                    let w = ctx.rect.h * aspect;
+                    Rect::new(
+                        ctx.rect.x + (ctx.rect.w - w) * 0.5,
+                        ctx.rect.y,
+                        w,
+                        ctx.rect.h,
+                    )
+                } else {
+                    let h = ctx.rect.w / aspect;
+                    Rect::new(
+                        ctx.rect.x,
+                        ctx.rect.y + (ctx.rect.h - h) * 0.5,
+                        ctx.rect.w,
+                        h,
+                    )
+                }
+            }
+            _ => ctx.rect,
+        };
+        let img_cmd = DisplayCmd::DrawImage {
+            texture: ResourceHandle::new(tex_id, 1),
+            src_rect,
+            dst_rect,
+            tint,
+            nine_slice: None,
+        };
+        if radius > 0.0 {
+            out.push(DisplayCmd::Clip {
+                shape: Shape::Rect {
+                    x: dst_rect.x,
+                    y: dst_rect.y,
+                    w: dst_rect.w,
+                    h: dst_rect.h,
+                    radius,
+                },
+                rule: FillRule::EvenOdd,
+                children: vec![img_cmd],
+            });
+        } else {
+            out.push(img_cmd);
+        }
+    }
+
+    fn on_pointer_event(
+        &self,
+        _ctx: &mut WidgetEventCtx<'_>,
+        _kind: &str,
+        _button: PointerButton,
+        _x: f32,
+        _y: f32,
+    ) -> bool {
         false
     }
 }

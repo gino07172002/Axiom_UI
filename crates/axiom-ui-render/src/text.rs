@@ -12,7 +12,7 @@ use cosmic_text::{
 };
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use unicode_bidi::BidiInfo;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -56,12 +56,28 @@ struct MeasureCacheKey {
 
 const MAX_MEASURE_CACHE_ENTRIES: usize = 4096;
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ShapeCacheKey {
+    family: String,
+    size_bits: u32,
+    weight: u16,
+    max_w_bits: Option<u32>,
+    dpi_bits: u32,
+    text: String,
+}
+
+const MAX_SHAPE_CACHE_ENTRIES: usize = 4096;
+
 struct CosmicState {
     fs: CosmicFontSystem,
     swash: SwashCache,
     font_id_map: HashMap<cosmic_text::fontdb::ID, usize>,
     raster_cache: HashMap<CacheKey, RasterizedGlyph>,
     measure_cache: HashMap<MeasureCacheKey, (f32, f32)>,
+    /// Bounded cache of shaped glyph runs keyed by `(family, size, weight, max_width, dpi, text)`
+    /// so partial DisplayList updates (e.g. scrolling 150 strings by 7 px) reuse shaped runs in O(1)
+    /// without re-running HarfBuzz / cosmic-text (`F11`, `G-87`).
+    shape_cache: HashMap<ShapeCacheKey, Arc<ShapedLine>>,
     family_aliases: HashMap<String, String>,
     /// Tracks fontdb face IDs loaded per logical family key so hot-reloading a family replaces
     /// prior faces cleanly instead of accumulating stale duplicates (`A8`, `G-54`).
@@ -80,6 +96,7 @@ impl CosmicState {
             font_id_map: HashMap::new(),
             raster_cache: HashMap::new(),
             measure_cache: HashMap::new(),
+            shape_cache: HashMap::new(),
             family_aliases: HashMap::new(),
             family_face_ids: HashMap::new(),
             generation: 1,
@@ -158,8 +175,9 @@ impl FontSystem {
             "consola.ttf",
             "consolab.ttf",
             "CascadiaMono.ttf",
-            // Windows Emoji + BiDi / Arabic / Hebrew coverage
+            // Windows Emoji + Symbols (◀ ▶ ▾ geometric glyphs, `G-72`, `G-81`) + BiDi / Arabic / Hebrew
             "seguiemj.ttf",
+            "seguisym.ttf",
             "tahoma.ttf",
             "georgia.ttf",
         ];
@@ -234,6 +252,7 @@ impl FontSystem {
                 font_id_map: HashMap::new(),
                 raster_cache: HashMap::new(),
                 measure_cache: HashMap::new(),
+                shape_cache: HashMap::new(),
                 family_aliases: HashMap::new(),
                 family_face_ids: HashMap::new(),
                 generation: 1,
@@ -266,6 +285,7 @@ impl FontSystem {
         if removed > 0 {
             eng.raster_cache.clear();
             eng.measure_cache.clear();
+            eng.shape_cache.clear();
             eng.swash = SwashCache::new();
             eng.generation = eng.generation.wrapping_add(1);
         }
@@ -284,6 +304,7 @@ impl FontSystem {
             eng.family_aliases.insert(alias.into(), real_family.into());
             eng.raster_cache.clear();
             eng.measure_cache.clear();
+            eng.shape_cache.clear();
             eng.generation = eng.generation.wrapping_add(1);
         }
     }
@@ -339,9 +360,10 @@ impl FontSystem {
                 eng.family_aliases.insert(family.to_string(), real_name);
             }
         }
-        // Flush cached glyph rasters and text measurements so hot reload refreshes immediately!
+        // Flush cached glyph rasters, shaped lines, and text measurements so hot reload refreshes immediately!
         eng.raster_cache.clear();
         eng.measure_cache.clear();
+        eng.shape_cache.clear();
         eng.swash = SwashCache::new();
         eng.generation = eng.generation.wrapping_add(1);
         eng.loaded_sources += 1;
@@ -472,7 +494,8 @@ impl FontSystem {
     }
 
     /// Shape text using `cosmic-text` (`harfrust` + `unicode-bidi` + `swash`) with real font
-    /// weights, font fallback (Latin -> CJK -> Emoji -> RTL), ligatures, and optional `max_width` wrapping.
+    /// weights, font fallback (Latin -> CJK -> Emoji -> Symbols -> RTL), ligatures, and optional
+    /// `max_width` wrapping. Results are cached in `shape_cache` (`F11`, `G-87`).
     pub fn shape_text_styled(
         &self,
         text: &str,
@@ -482,22 +505,68 @@ impl FontSystem {
         max_width_logical: Option<f32>,
         dpi_scale: f32,
     ) -> ShapedLine {
+        (*self.shape_text_styled_cached(
+            text,
+            font_family,
+            logical_size,
+            weight,
+            max_width_logical,
+            dpi_scale,
+        ))
+        .clone()
+    }
+
+    /// Zero-clone cached variant of [`Self::shape_text_styled`] returning a shared `Arc<ShapedLine>`
+    /// so scrolling or moving text across frames avoids re-shaping unchanged strings (`F11`, `G-87`).
+    pub fn shape_text_styled_cached(
+        &self,
+        text: &str,
+        font_family: &str,
+        logical_size: f32,
+        weight: u16,
+        max_width_logical: Option<f32>,
+        dpi_scale: f32,
+    ) -> Arc<ShapedLine> {
         let px_size = (logical_size * dpi_scale).max(1.0);
         let line_height = (px_size * 1.32).ceil().max(px_size + 2.0);
         if text.is_empty() {
-            return ShapedLine {
+            return Arc::new(ShapedLine {
                 glyphs: Vec::new(),
                 width: 0.0,
                 height: line_height,
                 ascent: px_size * 0.8,
-            };
+            });
         }
 
-        let Ok(mut eng) = self.state.lock() else {
-            return fallback_shape_boxes(text, px_size, line_height, max_width_logical, dpi_scale);
+        let cache_key = ShapeCacheKey {
+            family: font_family.to_string(),
+            size_bits: logical_size.to_bits(),
+            weight,
+            max_w_bits: max_width_logical.map(f32::to_bits),
+            dpi_bits: dpi_scale.to_bits(),
+            text: text.to_string(),
         };
+
+        let Ok(mut eng) = self.state.lock() else {
+            return Arc::new(fallback_shape_boxes(
+                text,
+                px_size,
+                line_height,
+                max_width_logical,
+                dpi_scale,
+            ));
+        };
+        if let Some(hit) = eng.shape_cache.get(&cache_key) {
+            return Arc::clone(hit);
+        }
         if eng.fs.db().faces().next().is_none() {
-            return fallback_shape_boxes(text, px_size, line_height, max_width_logical, dpi_scale);
+            return Arc::new(fallback_shape_boxes(
+                text,
+                px_size,
+                line_height,
+                max_width_logical,
+                dpi_scale,
+            ));
         }
 
         let resolved = eng.family_aliases.get(font_family).cloned();
@@ -567,12 +636,17 @@ impl FontSystem {
             }
         }
 
-        ShapedLine {
+        let shaped = Arc::new(ShapedLine {
             glyphs,
             width: max_line_w,
             height: last_bottom.max(line_height),
             ascent,
+        });
+        if eng.shape_cache.len() >= MAX_SHAPE_CACHE_ENTRIES {
+            eng.shape_cache.clear();
         }
+        eng.shape_cache.insert(cache_key, Arc::clone(&shaped));
+        shaped
     }
 
     /// Measure caret X position (in logical px) for a UTF-8 byte offset within a single line (`M8.1b`, `M8.5`).

@@ -2235,7 +2235,7 @@ impl AxiomWgpuRenderer {
                     glyphs,
                 } => {
                     let scale_est = world.determinant().abs().sqrt().max(0.5);
-                    let shaped = fonts.shape_text_styled(
+                    let shaped = fonts.shape_text_styled_cached(
                         text,
                         font_family,
                         *size,
@@ -3003,7 +3003,7 @@ impl AxiomWgpuRenderer {
                         );
                     }
                     let scale_est = world.determinant().abs().sqrt().max(0.5);
-                    let shaped = fonts.shape_text_styled(
+                    let shaped = fonts.shape_text_styled_cached(
                         text,
                         font_family,
                         *size,
@@ -4041,15 +4041,17 @@ fn append_textured_quad_or_9slice_verts(
         if !sr.is_positive() || !dr.is_positive() {
             return;
         }
+        // Normalized `[0.0, 1.0]` UV rect `(u0, v0, uw, vh)` when inside `[0, 1] × [0, 1]`,
+        // or texel rect `(px, py, pw, ph)` when coordinates exceed `1.0` (`G-79`).
         let (u0, v0, u1, v1) = if nine_slice.is_none()
-            && sr.x == 0.0
-            && sr.y == 0.0
-            && (sr.w - 1.0).abs() < 1e-4
-            && (sr.h - 1.0).abs() < 1e-4
+            && sr.x >= 0.0
+            && sr.y >= 0.0
+            && sr.right() <= 1.0001
+            && sr.bottom() <= 1.0001
             && tw > 1.0
             && th > 1.0
         {
-            (0.0, 0.0, 1.0, 1.0)
+            (sr.x, sr.y, sr.right(), sr.bottom())
         } else {
             (sr.x / tw, sr.y / th, sr.right() / tw, sr.bottom() / th)
         };

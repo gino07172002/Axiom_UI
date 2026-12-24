@@ -457,6 +457,7 @@ fn codex_batch5_dock_identity_viewport_hole_gpu_and_platform_actions() {
             panes: vec!["A".into(), "B".into(), "C".into()],
         }),
         windows: Vec::new(),
+        pane_meta: Default::default(),
     };
     let mut dock = DockController::new(ws).unwrap();
     dock.float_pane("A", 2, Rect::new(40.0, 40.0, 300.0, 200.0))

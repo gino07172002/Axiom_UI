@@ -48,6 +48,21 @@ pub struct FloatingPane {
     pub root: DockNode,
 }
 
+/// Per-pane display metadata decoupled from stable pane ID (`D2`, `G-83`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DockPaneMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_texture: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_uv: Option<[f32; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closable: Option<bool>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DockWorkspace {
     pub v: u32,
@@ -55,6 +70,8 @@ pub struct DockWorkspace {
     pub main: Option<DockNode>,
     #[serde(default)]
     pub windows: Vec<FloatingPane>,
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub pane_meta: IndexMap<String, DockPaneMeta>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -84,6 +101,18 @@ pub struct DockSplitterLayout {
     pub axis: SplitAxis,
     pub rect: Rect,
     pub parent_bounds: Rect,
+}
+
+/// Laid-out floating window geometry computed by `DockController::compute_floating_window_parts` (`D1`, `G-82`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DockFloatingWindowLayout {
+    pub surface_id: u64,
+    pub bounds: Rect,
+    pub title_rect: Rect,
+    pub body_rect: Rect,
+    pub resize_rect: Rect,
+    pub groups: Vec<DockTabGroupLayout>,
+    pub splitters: Vec<DockSplitterLayout>,
 }
 
 #[derive(Debug, Clone)]
@@ -143,6 +172,7 @@ impl DockController {
                 }),
             }),
             windows: Vec::new(),
+            pane_meta: IndexMap::new(),
         };
         Self::new(ws).unwrap()
     }
@@ -216,6 +246,179 @@ impl DockController {
             );
         }
         (groups, splitters)
+    }
+
+    /// Compute interactive layout parts for every floating window in `workspace.windows` (`D1`, `G-82`).
+    pub fn compute_floating_window_parts(
+        &self,
+        strip_height: f32,
+    ) -> Vec<DockFloatingWindowLayout> {
+        let mut out = Vec::with_capacity(self.workspace.windows.len());
+        for w in &self.workspace.windows {
+            let bounds = w.bounds;
+            let is_split = matches!(w.root, DockNode::Split { .. });
+            let title_h = if is_split {
+                24.0_f32.min(bounds.h)
+            } else {
+                strip_height.min(bounds.h)
+            };
+            let title_rect = Rect::new(bounds.x, bounds.y, bounds.w, title_h);
+            let body_rect = if is_split {
+                Rect::new(
+                    bounds.x,
+                    bounds.y + title_h,
+                    bounds.w,
+                    (bounds.h - title_h).max(1.0),
+                )
+            } else {
+                bounds
+            };
+            let resize_sz = 14.0_f32.min(bounds.w * 0.5).min(bounds.h * 0.5);
+            let resize_rect = Rect::new(
+                bounds.right() - resize_sz,
+                bounds.bottom() - resize_sz,
+                resize_sz,
+                resize_sz,
+            );
+            let mut groups = Vec::new();
+            let mut splitters = Vec::new();
+            let mut path = Vec::new();
+            collect_dock_parts(
+                &w.root,
+                body_rect,
+                strip_height,
+                &mut path,
+                &mut groups,
+                &mut splitters,
+            );
+            out.push(DockFloatingWindowLayout {
+                surface_id: w.surface_id,
+                bounds,
+                title_rect,
+                body_rect,
+                resize_rect,
+                groups,
+                splitters,
+            });
+        }
+        out
+    }
+
+    /// Allocate the next unused floating window `surface_id >= 2` (`D1`, `G-82`).
+    pub fn next_floating_surface_id(&self) -> u64 {
+        self.workspace
+            .windows
+            .iter()
+            .map(|w| w.surface_id)
+            .max()
+            .unwrap_or(1)
+            .max(1)
+            + 1
+    }
+
+    /// Return `Some(surface_id)` if `pane_id` currently lives inside a floating window (`D1`, `G-82`).
+    pub fn floating_surface_of_pane(&self, pane_id: &str) -> Option<u64> {
+        for w in &self.workspace.windows {
+            let mut seen = IndexSet::new();
+            let _ = validate_node(&w.root, &mut seen, 0);
+            if seen.contains(pane_id) {
+                return Some(w.surface_id);
+            }
+        }
+        None
+    }
+
+    /// Move floating window `surface_id` to `(x, y)` (`D1`, `G-82`).
+    pub fn move_floating_window(&mut self, surface_id: u64, x: f32, y: f32) -> bool {
+        if let Some(w) = self
+            .workspace
+            .windows
+            .iter_mut()
+            .find(|w| w.surface_id == surface_id)
+        {
+            w.bounds.x = x;
+            w.bounds.y = y;
+            return true;
+        }
+        false
+    }
+
+    /// Resize floating window `surface_id` to `(w, h)` with a safe minimum size (`D1`, `G-82`).
+    pub fn resize_floating_window(&mut self, surface_id: u64, width: f32, height: f32) -> bool {
+        if let Some(w) = self
+            .workspace
+            .windows
+            .iter_mut()
+            .find(|w| w.surface_id == surface_id)
+        {
+            w.bounds.w = width.max(160.0);
+            w.bounds.h = height.max(100.0);
+            return true;
+        }
+        false
+    }
+
+    /// Bring floating window `surface_id` to the front (end of `workspace.windows`, `D1`, `G-82`).
+    pub fn bring_floating_to_front(&mut self, surface_id: u64) -> bool {
+        if let Some(pos) = self
+            .workspace
+            .windows
+            .iter()
+            .position(|w| w.surface_id == surface_id)
+        {
+            if pos + 1 < self.workspace.windows.len() {
+                let win = self.workspace.windows.remove(pos);
+                self.workspace.windows.push(win);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Re-dock a floating pane into an empty `workspace.main` root (`D1`, `G-82`).
+    pub fn dock_pane_to_main_root(&mut self, pane_id: &str) -> Result<(), UiError> {
+        let mut draft = self.workspace.clone();
+        if !remove_pane_from_workspace(&mut draft, pane_id, true) {
+            return Err(UiError::code(
+                "unknown_pane",
+                format!("unknown pane '{pane_id}'"),
+            ));
+        }
+        draft.main = Some(DockNode::TabGroup {
+            selected: 0,
+            panes: vec![pane_id.to_string()],
+        });
+        draft.validate()?;
+        self.workspace = draft;
+        self.drag_preview = None;
+        self.drag_backup = None;
+        Ok(())
+    }
+
+    /// Attach or update display metadata (`title`, `icon`, per-tab `closable`) for `pane_id` (`D2`, `G-83`).
+    pub fn set_pane_meta(&mut self, pane_id: impl Into<String>, meta: DockPaneMeta) {
+        self.workspace.pane_meta.insert(pane_id.into(), meta);
+    }
+
+    pub fn pane_meta(&self, pane_id: &str) -> Option<&DockPaneMeta> {
+        self.workspace.pane_meta.get(pane_id)
+    }
+
+    pub fn pane_title<'a>(&'a self, pane_id: &'a str) -> &'a str {
+        self.workspace
+            .pane_meta
+            .get(pane_id)
+            .and_then(|m| m.title.as_deref())
+            .filter(|t| !t.is_empty())
+            .unwrap_or(pane_id)
+    }
+
+    pub fn pane_closable(&self, pane_id: &str, default_closable: bool) -> bool {
+        self.workspace
+            .pane_meta
+            .get(pane_id)
+            .and_then(|m| m.closable)
+            .unwrap_or(default_closable)
     }
 
     /// Update a nested split node's ratio by its binary tree path (`0` = first, `1` = second, `C6`).

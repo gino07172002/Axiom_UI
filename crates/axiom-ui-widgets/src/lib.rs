@@ -13,8 +13,8 @@ pub use desktop::{
     PropertyGridModel, ShortcutScope, TextInputModel, TreeRow, TreeViewModel,
 };
 pub use dock::{
-    DockController, DockDragPreview, DockNode, DockSplitterLayout, DockTabGroupLayout,
-    DockWorkspace, DropZone, FloatingPane, SplitAxis,
+    DockController, DockDragPreview, DockFloatingWindowLayout, DockNode, DockPaneMeta,
+    DockSplitterLayout, DockTabGroupLayout, DockWorkspace, DropZone, FloatingPane, SplitAxis,
 };
 pub use slices::{
     build_aaa_game_ui_display_list, build_responsive_dashboard, DashboardData, PathLayout,
