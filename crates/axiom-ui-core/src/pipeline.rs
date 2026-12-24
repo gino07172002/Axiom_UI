@@ -147,6 +147,23 @@ pub enum DragDropEvent {
         source_id: String,
         payload: DragPayload,
     },
+    /// Emitted when an in-flight drag is released outside this session's viewport so the host
+    /// can route the payload to another panel session or 3D viewport (`A3`, `G-102`).
+    DropExternal {
+        source_id: String,
+        payload: DragPayload,
+        x: f32,
+        y: f32,
+    },
+}
+
+/// Active tooltip overlay descriptor reported by a session so a host overlay session can paint
+/// auto-wrapped tooltips that extend beyond a clipped panel session's bounds (`A1`, `G-100`, `G-84`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TooltipOverlay {
+    pub text: String,
+    pub pointer_pos: [f32; 2],
+    pub max_width: Option<f32>,
 }
 
 #[derive(Debug, Clone)]
@@ -163,6 +180,8 @@ pub struct WidgetEventCtx<'a> {
     pub author_id: &'a str,
     pub kind: &'a str,
     pub rect: Rect,
+    /// Bounding rect of the widget's parent container (falls back to `viewport`, `A2`, `G-101`).
+    pub parent_rect: Rect,
     pub props: &'a IndexMap<String, TypedValue>,
     pub state: &'a mut IndexMap<String, TypedValue>,
     pub hovered: bool,
@@ -462,6 +481,13 @@ pub struct UnifiedUiEngine {
     pub current_modifiers: KeyModifiers,
     drag_candidate: Option<DragCandidate>,
     active_drag: Option<ActiveDrag>,
+    /// Optional external drag overlay rendered by a full-window host overlay session (`A3`, `G-102`).
+    external_drag: Option<ActiveDrag>,
+    /// When `true`, suppress drawing tooltips inside this session so a full-window host overlay
+    /// session can draw them via [`Self::active_tooltip_overlay`] (`A1`, `G-100`, `G-84`).
+    pub suppress_tooltip_overlay: bool,
+    /// Optional external tooltip rendered by a full-window host overlay session (`A1`, `G-100`, `G-84`).
+    external_tooltip: Option<TooltipOverlay>,
     hidden_override_nodes: IndexSet<String>,
     text_measurer: Arc<dyn TextMeasurer>,
     active_press_chains: IndexMap<(u64, u32, PointerButton), Vec<InstanceId>>,
@@ -536,6 +562,9 @@ impl UnifiedUiEngine {
             current_modifiers: KeyModifiers::default(),
             drag_candidate: None,
             active_drag: None,
+            external_drag: None,
+            suppress_tooltip_overlay: false,
+            external_tooltip: None,
             hidden_override_nodes: IndexSet::new(),
             text_measurer: Arc::new(HeuristicTextMeasurer),
             active_press_chains: IndexMap::new(),
@@ -748,6 +777,141 @@ impl UnifiedUiEngine {
         }
         let target = self.hover_target_for_tooltip.as_ref()?;
         self.resolve_tooltip_for(target).map(|(text, _)| text)
+    }
+
+    /// Return the currently visible tooltip with its local pointer anchor and optional `tooltip_max_width`
+    /// so a host can render it on an unclipped window overlay (`A1`, `G-100`, `G-84`).
+    pub fn active_tooltip_overlay(&self) -> Option<TooltipOverlay> {
+        if !self.tooltip_visible {
+            return None;
+        }
+        let target = self.hover_target_for_tooltip.as_ref()?;
+        let (text, _) = self.resolve_tooltip_for(target)?;
+        let max_width = self.resolve_tooltip_max_width_for(target);
+        Some(TooltipOverlay {
+            text,
+            pointer_pos: self.last_pointer_pos,
+            max_width,
+        })
+    }
+
+    /// Set or clear an external tooltip (typically forwarded from a clipped panel session)
+    /// to be painted over this session's full viewport (`A1`, `G-100`, `G-84`).
+    pub fn set_external_tooltip(&mut self, overlay: Option<TooltipOverlay>) {
+        if self.external_tooltip != overlay {
+            self.external_tooltip = overlay;
+            self.dirty_paint = true;
+        }
+    }
+
+    /// Take ownership of any live drag started inside this session for cross-session handoff (`A3`, `G-102`).
+    pub fn take_active_drag(&mut self) -> Option<ActiveDrag> {
+        let drag = self.active_drag.take();
+        if drag.is_some() {
+            self.dirty_paint = true;
+        }
+        drag
+    }
+
+    /// Set or clear an external drag ghost pill rendered over this overlay session (`A3`, `G-102`).
+    pub fn set_external_drag_overlay(&mut self, drag: Option<ActiveDrag>) {
+        if self.external_drag != drag {
+            self.external_drag = drag;
+            self.dirty_paint = true;
+        }
+    }
+
+    /// Preview an external drag payload hovering `(x, y)` inside this target session (`A3`, `G-102`).
+    pub fn external_drag_over(
+        &mut self,
+        payload: &DragPayload,
+        x: f32,
+        y: f32,
+    ) -> FrameInputOutcome {
+        let mut outcome = FrameInputOutcome::default();
+        let (ht, hr, is_hole, acc) = self.resolve_drop_target_at(x, y, &payload.kind, "");
+        self.external_drag = Some(ActiveDrag {
+            surface_id: 1,
+            pointer_id: 1,
+            source_author_id: String::new(),
+            payload: payload.clone(),
+            start_pos: [x, y],
+            current_pos: [x, y],
+            hovered_target: ht.clone(),
+            hovered_target_rect: hr,
+            hovered_is_viewport_hole: is_hole,
+            accepted: acc,
+        });
+        self.dirty_paint = true;
+        outcome.drag_drop_events.push(DragDropEvent::DragOver {
+            source_id: String::new(),
+            target_id: ht,
+            payload: payload.clone(),
+            accepted: acc,
+            on_viewport_hole: is_hole,
+            x,
+            y,
+        });
+        outcome.consumed = acc;
+        outcome
+    }
+
+    /// Deliver an external drag payload dropped at `(x, y)` inside this target session (`A3`, `G-102`).
+    pub fn external_drop(&mut self, payload: DragPayload, x: f32, y: f32) -> FrameInputOutcome {
+        let mut outcome = FrameInputOutcome::default();
+        self.external_drag = None;
+        self.dirty_paint = true;
+        let (ht, _hr, is_hole, acc) = self.resolve_drop_target_at(x, y, &payload.kind, "");
+        if acc {
+            if let Some(tid) = ht {
+                outcome.drag_drop_events.push(DragDropEvent::Drop {
+                    source_id: String::new(),
+                    target_id: tid.clone(),
+                    payload: payload.clone(),
+                    on_viewport_hole: is_hole,
+                    x,
+                    y,
+                });
+                outcome.emitted_actions.push(ActionRef {
+                    name: "drop".into(),
+                    args: vec![tid.clone(), payload.kind.clone(), payload.data.clone()],
+                });
+                if let Some(target_inst) = self.instance_id_by_author(&tid) {
+                    if let Some(path) = self.id_to_node_index.get(&target_inst).cloned() {
+                        if let Some(ir_node) = node_at_path(&self.active_root, &path).cloned() {
+                            if let Some(act) = &ir_node.action {
+                                outcome.emitted_actions.push(self.interpolate_action(act));
+                            }
+                        }
+                    }
+                }
+                outcome.consumed = true;
+            }
+        }
+        outcome
+    }
+
+    fn resolve_tooltip_max_width_for(&self, inst_id: &InstanceId) -> Option<f32> {
+        for candidate in self.ancestor_chain(inst_id) {
+            if let Some(props) = self.resolved_props.get(&candidate) {
+                if let Some(v) = prop_f32(props, "tooltip_max_width") {
+                    if v > 0.0 {
+                        return Some(v);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn parent_rect_for(&self, inst_id: &InstanceId, fallback: Rect) -> Rect {
+        self.instances
+            .nodes
+            .get(inst_id)
+            .and_then(|n| n.parent.as_ref())
+            .and_then(|p| self.layout.rects.get(&p.author_id))
+            .copied()
+            .unwrap_or(fallback)
     }
 
     /// Resolve tooltip text + delay (ms) for `inst_id`, honoring widget-dynamic `__hover_tooltip`
@@ -1310,21 +1474,36 @@ impl UnifiedUiEngine {
             &mut has_spinners,
         );
         *self.reactive.inputs_mut() = borrowed_pool;
-        // Append framework Drag & Drop ghost pill and drop-target highlight overlay (`C5`, `G-45`)
+        // Append framework Drag & Drop ghost pill and drop-target highlight overlay (`C5`, `G-45`, `G-102`)
         if let Some(ref drag) = self.active_drag {
             emit_active_drag_overlay(drag, &mut overlay_cmds);
+        } else if let Some(ref drag) = self.external_drag {
+            emit_active_drag_overlay(drag, &mut overlay_cmds);
         }
-        // Append universal / rich / disabled Tooltip overlay (`C3`, `G-43`)
-        if self.active_drag.is_none() {
-            if let Some(tooltip_text) = self.active_tooltip() {
+        // Append universal / rich / disabled / external Tooltip overlay (`C3`, `G-43`, `A1`, `G-100`)
+        if self.active_drag.is_none() && self.external_drag.is_none() {
+            if let Some(ref ext) = self.external_tooltip {
                 emit_tooltip_overlay(
-                    &tooltip_text,
-                    self.last_pointer_pos,
+                    &ext.text,
+                    ext.pointer_pos,
                     viewport,
                     &self.template.theme,
+                    ext.max_width,
                     measurer,
                     &mut overlay_cmds,
                 );
+            } else if !self.suppress_tooltip_overlay {
+                if let Some(ov) = self.active_tooltip_overlay() {
+                    emit_tooltip_overlay(
+                        &ov.text,
+                        ov.pointer_pos,
+                        viewport,
+                        &self.template.theme,
+                        ov.max_width,
+                        measurer,
+                        &mut overlay_cmds,
+                    );
+                }
             }
         }
         dl.commands.extend(bg_cmds);
@@ -1562,6 +1741,22 @@ impl UnifiedUiEngine {
                                 }
                             }
                         }
+                    } else if self.last_viewport.is_some_and(|vp| !vp.contains(x, y)) {
+                        // Released outside this session's viewport -> hand payload to host (`A3`, `G-102`)
+                        outcome.emitted_actions.push(ActionRef {
+                            name: "drop_external".into(),
+                            args: vec![
+                                drag.payload.kind.clone(),
+                                drag.payload.data.clone(),
+                                drag.payload.label.clone(),
+                            ],
+                        });
+                        outcome.drag_drop_events.push(DragDropEvent::DropExternal {
+                            source_id: drag.source_author_id,
+                            payload: drag.payload,
+                            x,
+                            y,
+                        });
                     } else if !is_self_drop {
                         outcome.drag_drop_events.push(DragDropEvent::DragCancel {
                             source_id: drag.source_author_id,
@@ -1854,10 +2049,12 @@ impl UnifiedUiEngine {
                     let measurer = Arc::clone(&self.text_measurer);
                     let mut state_buf = self.instances.state(&inst_id).cloned().unwrap_or_default();
                     let active_drag_clone = self.active_drag.clone();
+                    let parent_rect = self.parent_rect_for(&inst_id, viewport);
                     let mut wctx = WidgetEventCtx {
                         author_id: &inst_id.author_id,
                         kind: &ir_node.kind,
                         rect,
+                        parent_rect,
                         props: &props,
                         state: &mut state_buf,
                         hovered,
@@ -2065,10 +2262,12 @@ impl UnifiedUiEngine {
                                 let measurer = Arc::clone(&self.text_measurer);
                                 let mut state_buf =
                                     self.instances.state(&target).cloned().unwrap_or_default();
+                                let parent_rect = self.parent_rect_for(&target, viewport);
                                 let mut wctx = WidgetEventCtx {
                                     author_id: &target.author_id,
                                     kind: &ir_node.kind,
                                     rect,
+                                    parent_rect,
                                     props: &props,
                                     state: &mut state_buf,
                                     hovered: self.hovered.contains(&target),
@@ -2213,10 +2412,12 @@ impl UnifiedUiEngine {
                 let clip_copy = self.clipboard_text.clone();
                 let measurer = Arc::clone(&self.text_measurer);
                 let mut state_buf = self.instances.state(&inst_id).cloned().unwrap_or_default();
+                let parent_rect = self.parent_rect_for(&inst_id, viewport);
                 let mut wctx = WidgetEventCtx {
                     author_id: &inst_id.author_id,
                     kind: &ir_node.kind,
                     rect,
+                    parent_rect,
                     props: &props,
                     state: &mut state_buf,
                     hovered: self.hovered.contains(&inst_id),
@@ -2385,10 +2586,12 @@ impl UnifiedUiEngine {
                     let clip_copy = self.clipboard_text.clone();
                     let measurer = Arc::clone(&self.text_measurer);
                     let mut state_buf = self.instances.state(&inst_id).cloned().unwrap_or_default();
+                    let parent_rect = self.parent_rect_for(&inst_id, viewport);
                     let mut wctx = WidgetEventCtx {
                         author_id: &inst_id.author_id,
                         kind: &ir_node.kind,
                         rect,
+                        parent_rect,
                         props: &props,
                         state: &mut state_buf,
                         hovered: self.hovered.contains(&inst_id),
@@ -2515,10 +2718,12 @@ impl UnifiedUiEngine {
                 .state(&focused_id)
                 .cloned()
                 .unwrap_or_default();
+            let parent_rect = self.parent_rect_for(&focused_id, viewport);
             let mut wctx = WidgetEventCtx {
                 author_id: &focused_id.author_id,
                 kind: &ir_node.kind,
                 rect,
+                parent_rect,
                 props: &props,
                 state: &mut state_buf,
                 hovered: self.hovered.contains(&focused_id),
@@ -4019,10 +4224,14 @@ impl UnifiedUiEngine {
                 props.and_then(|p| p.get("viewport_hole")),
                 Some(TypedValue::Bool(true))
             );
-            let is_drop = matches!(
-                props.and_then(|p| p.get("drop_target")),
-                Some(TypedValue::Bool(true))
-            ) || is_hole;
+            let explicit_drop = props
+                .and_then(|p| p.get("drop_target"))
+                .and_then(TypedValue::as_bool);
+            let has_accept = props
+                .and_then(|p| p.get("drop_accept"))
+                .and_then(TypedValue::as_str)
+                .is_some_and(|s| !s.is_empty());
+            let is_drop = explicit_drop.unwrap_or(has_accept) || is_hole;
             if is_drop {
                 let accept_spec = props
                     .and_then(|p| p.get("drop_accept"))
@@ -4577,31 +4786,160 @@ fn emit_active_drag_overlay(drag: &ActiveDrag, out: &mut Vec<DisplayCmd>) {
     });
 }
 
-/// Emit a viewport-clamped plain or rich multi-line Tooltip overlay (`C3`, `G-43`).
+/// Word- and CJK-aware line wrapping for auto-wrapping tooltips (`A1`, `G-100`).
+fn wrap_tooltip_line(
+    line: &str,
+    max_w: f32,
+    font_family: &str,
+    size: f32,
+    weight: u16,
+    measurer: &dyn TextMeasurer,
+) -> Vec<String> {
+    if line.is_empty() {
+        return vec![String::new()];
+    }
+    if measurer
+        .measure_text_weighted(line, font_family, size, weight, None)
+        .0
+        <= max_w
+    {
+        return vec![line.to_string()];
+    }
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut token = String::new();
+    let flush_token = |tok: &mut String, cur: &mut String, out: &mut Vec<String>| {
+        if tok.is_empty() {
+            return;
+        }
+        let candidate = if cur.is_empty() {
+            tok.clone()
+        } else {
+            format!("{cur}{tok}")
+        };
+        if measurer
+            .measure_text_weighted(&candidate, font_family, size, weight, None)
+            .0
+            <= max_w
+        {
+            *cur = candidate;
+        } else if !cur.is_empty()
+            && measurer
+                .measure_text_weighted(tok.trim_start(), font_family, size, weight, None)
+                .0
+                <= max_w
+        {
+            out.push(cur.trim_end().to_string());
+            *cur = tok.trim_start().to_string();
+        } else {
+            // Token itself is wider than `max_w` (e.g. CJK run or long URL/identifier) -> wrap per char.
+            for ch in tok.chars() {
+                if cur.is_empty() && ch.is_whitespace() {
+                    continue;
+                }
+                let mut next = cur.clone();
+                next.push(ch);
+                if !cur.is_empty()
+                    && measurer
+                        .measure_text_weighted(&next, font_family, size, weight, None)
+                        .0
+                        > max_w
+                {
+                    out.push(cur.trim_end().to_string());
+                    cur.clear();
+                    if !ch.is_whitespace() {
+                        cur.push(ch);
+                    }
+                } else {
+                    *cur = next;
+                }
+            }
+        }
+        tok.clear();
+    };
+    for ch in line.chars() {
+        if ch.is_whitespace() || (!ch.is_ascii() && !token.is_empty() && token.is_ascii()) {
+            flush_token(&mut token, &mut cur, &mut out);
+        }
+        token.push(ch);
+    }
+    flush_token(&mut token, &mut cur, &mut out);
+    if !cur.is_empty() || out.is_empty() {
+        out.push(cur.trim_end().to_string());
+    }
+    out
+}
+
+/// Build a standalone validated `DisplayList` containing only an auto-wrapped tooltip overlay,
+/// suitable for rendering a clipped panel session's tooltip on an unclipped window pass (`A1`, `G-100`, `G-84`).
+pub fn build_tooltip_display_list(
+    text: &str,
+    pointer_pos: [f32; 2],
+    viewport: Rect,
+    theme: &str,
+    max_width: Option<f32>,
+    color_profile: ColorProfile,
+    measurer: &dyn TextMeasurer,
+) -> DisplayList {
+    let mut dl = DisplayList::new(viewport.w.max(1.0), viewport.h.max(1.0), color_profile);
+    emit_tooltip_overlay(
+        text,
+        pointer_pos,
+        viewport,
+        theme,
+        max_width,
+        measurer,
+        &mut dl.commands,
+    );
+    dl
+}
+
+/// Emit a viewport-clamped, auto-wrapped plain or rich multi-line Tooltip overlay (`C3`, `G-43`, `A1`, `G-100`).
 fn emit_tooltip_overlay(
     text: &str,
     pointer_pos: [f32; 2],
     viewport: Rect,
     theme: &str,
+    max_width_override: Option<f32>,
     measurer: &dyn TextMeasurer,
     out: &mut Vec<DisplayCmd>,
 ) {
-    let lines: Vec<&str> = text.lines().collect();
-    if lines.is_empty() {
+    let raw_lines: Vec<&str> = text.lines().collect();
+    if raw_lines.is_empty() {
         return;
     }
-    let is_rich = lines.len() > 1;
+    let is_rich = raw_lines.len() > 1;
     let pad_x = 10.0f32;
     let pad_y = 7.0f32;
     let line_h = 16.0f32;
+    let max_text_w = max_width_override
+        .unwrap_or(360.0)
+        .min((viewport.w - pad_x * 2.0 - 16.0).max(80.0))
+        .max(80.0);
+
+    // Wrap each paragraph to `max_text_w` while preserving title / shortcut styling (`A1`, `G-100`).
+    let mut visual_lines: Vec<(String, bool, bool)> = Vec::new();
     let mut max_line_w = 0.0f32;
-    for (idx, line) in lines.iter().enumerate() {
-        let sz = if is_rich && idx == 0 { 12.0 } else { 11.5 };
-        let w = measurer.measure_text(line, "sans", sz, None).0;
-        max_line_w = max_line_w.max(w);
+    for (idx, raw) in raw_lines.iter().enumerate() {
+        let is_title = is_rich && idx == 0;
+        let is_shortcut = raw.starts_with("Shortcut:") || raw.starts_with("Key:");
+        let sz = if is_title { 12.0 } else { 11.5 };
+        let weight = if is_title { 700 } else { 400 };
+        let fam = if is_shortcut { "mono" } else { "sans" };
+        for wline in wrap_tooltip_line(raw, max_text_w, fam, sz, weight, measurer) {
+            let w = measurer
+                .measure_text_weighted(&wline, fam, sz, weight, None)
+                .0;
+            max_line_w = max_line_w.max(w);
+            visual_lines.push((wline, is_title, is_shortcut));
+        }
     }
-    let box_w = (max_line_w + pad_x * 2.0 + 4.0).clamp(64.0, (viewport.w - 16.0).max(64.0));
-    let box_h = (lines.len() as f32 * line_h + pad_y * 2.0).max(26.0);
+    if visual_lines.is_empty() {
+        return;
+    }
+    let box_w =
+        (max_line_w + pad_x * 2.0 + 4.0).clamp(64.0, (max_text_w + pad_x * 2.0 + 4.0).max(64.0));
+    let box_h = (visual_lines.len() as f32 * line_h + pad_y * 2.0).max(26.0);
     let mut x = pointer_pos[0] + 14.0;
     let mut y = pointer_pos[1] + 18.0;
     if x + box_w > viewport.right() - 6.0 {
@@ -4652,27 +4990,25 @@ fn emit_tooltip_overlay(
         }),
         antialias: true,
     });
-    for (idx, line) in lines.iter().enumerate() {
-        let is_title = is_rich && idx == 0;
-        let is_shortcut = line.starts_with("Shortcut:") || line.starts_with("Key:");
+    for (idx, (line, is_title, is_shortcut)) in visual_lines.iter().enumerate() {
         let ly = y + pad_y + idx as f32 * line_h + line_h * 0.5;
-        let color = if is_shortcut {
+        let color = if *is_shortcut {
             Color::rgb(112, 186, 255)
-        } else if is_title || !is_rich {
+        } else if *is_title || !is_rich {
             fg_title
         } else {
             fg_body
         };
         out.push(DisplayCmd::DrawGlyphRun {
-            font_family: if is_shortcut { "mono" } else { "sans" }.into(),
-            text: (*line).to_string(),
+            font_family: if *is_shortcut { "mono" } else { "sans" }.into(),
+            text: line.clone(),
             x: x + pad_x,
             y: ly,
-            size: if is_title { 12.0 } else { 11.5 },
-            weight: if is_title { 700 } else { 400 },
+            size: if *is_title { 12.0 } else { 11.5 },
+            weight: if *is_title { 700 } else { 400 },
             color,
             align: TextAlign::Left,
-            max_width: Some((box_w - pad_x * 2.0).max(16.0)),
+            max_width: Some((box_w - pad_x * 2.0 + 2.0).max(16.0)),
             glyphs: Vec::new(),
         });
     }
@@ -4727,23 +5063,41 @@ pub fn apply_resolved_props_to_layout_style(
     if let Some(TypedValue::Enum(dir) | TypedValue::String(dir)) = props.get("direction") {
         style.rtl = dir == "rtl";
     }
-    if let Some(TypedValue::Length(l)) = props.get("width") {
-        style.width = *l;
+    match props.get("width") {
+        Some(TypedValue::Length(l)) => style.width = *l,
+        Some(TypedValue::Float(f)) if f.is_finite() => style.width = Length::Px(*f as f32),
+        Some(TypedValue::Int(i)) => style.width = Length::Px(*i as f32),
+        _ => {}
     }
-    if let Some(TypedValue::Length(l)) = props.get("height") {
-        style.height = *l;
+    match props.get("height") {
+        Some(TypedValue::Length(l)) => style.height = *l,
+        Some(TypedValue::Float(f)) if f.is_finite() => style.height = Length::Px(*f as f32),
+        Some(TypedValue::Int(i)) => style.height = Length::Px(*i as f32),
+        _ => {}
     }
-    if let Some(TypedValue::Length(Length::Px(v))) = props.get("min_width") {
-        style.min_width = *v;
+    match props.get("min_width") {
+        Some(TypedValue::Length(Length::Px(v))) => style.min_width = *v,
+        Some(TypedValue::Float(f)) if f.is_finite() => style.min_width = *f as f32,
+        Some(TypedValue::Int(i)) => style.min_width = *i as f32,
+        _ => {}
     }
-    if let Some(TypedValue::Length(Length::Px(v))) = props.get("max_width") {
-        style.max_width = *v;
+    match props.get("max_width") {
+        Some(TypedValue::Length(Length::Px(v))) => style.max_width = *v,
+        Some(TypedValue::Float(f)) if f.is_finite() => style.max_width = *f as f32,
+        Some(TypedValue::Int(i)) => style.max_width = *i as f32,
+        _ => {}
     }
-    if let Some(TypedValue::Length(Length::Px(v))) = props.get("min_height") {
-        style.min_height = *v;
+    match props.get("min_height") {
+        Some(TypedValue::Length(Length::Px(v))) => style.min_height = *v,
+        Some(TypedValue::Float(f)) if f.is_finite() => style.min_height = *f as f32,
+        Some(TypedValue::Int(i)) => style.min_height = *i as f32,
+        _ => {}
     }
-    if let Some(TypedValue::Length(Length::Px(v))) = props.get("max_height") {
-        style.max_height = *v;
+    match props.get("max_height") {
+        Some(TypedValue::Length(Length::Px(v))) => style.max_height = *v,
+        Some(TypedValue::Float(f)) if f.is_finite() => style.max_height = *f as f32,
+        Some(TypedValue::Int(i)) => style.max_height = *i as f32,
+        _ => {}
     }
     if let Some(v) = props.get("padding") {
         match v {

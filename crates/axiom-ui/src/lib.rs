@@ -56,15 +56,16 @@ pub use axiom_ui_authoring::{
     compile_aul, compile_document, parse_aul, AiInspector, DocumentStore, WhyAspect,
 };
 pub use axiom_ui_core::{
-    ActionRef, ActiveDrag, Affine2D, AxisMapping, BlendMode, Catalog, Color, ColorProfile,
-    CommandPermissions, Constraints, CoreAccessibleNode, CustomLayoutAlgorithm, DisplayCmd,
-    DisplayList, DragDropEvent, DragPayload, DropShadow, FileDialogRequest, FillRule, FilterOp,
-    FrameInputOutcome, GlyphItem, GradientStop, HeuristicTextMeasurer, Insets, KeyModifiers,
-    LayoutNode, LayoutRegistry, LayoutStyle, Length, LinearGradient, MeshVertex, NineSlice,
-    NineSliceCenter, NodeKindSpec, PaintFill, PointerButton, PropValue, Rect, ResourceHandle,
-    Shape, SkinDef, SkinSlotDef, SourceSpan, StrokeStyle, TextAlign, TextMeasurer, TypedValue,
-    UiError, UiHitResult, UiKeyEvent, UnifiedFrameCounters, UnifiedUiEngine, ValueType,
-    WidgetEventCtx, WidgetPaintCtx, WidgetPaintProvider, WidgetPaintRegistry, SCHEMA_VERSION,
+    build_tooltip_display_list, ActionRef, ActiveDrag, Affine2D, AxisMapping, BlendMode, Catalog,
+    Color, ColorProfile, CommandPermissions, Constraints, CoreAccessibleNode,
+    CustomLayoutAlgorithm, DisplayCmd, DisplayList, DragDropEvent, DragPayload, DropShadow,
+    FileDialogRequest, FillRule, FilterOp, FrameInputOutcome, GlyphItem, GradientStop,
+    HeuristicTextMeasurer, Insets, KeyModifiers, LayoutNode, LayoutRegistry, LayoutStyle, Length,
+    LinearGradient, MeshVertex, NineSlice, NineSliceCenter, NodeKindSpec, PaintFill, PointerButton,
+    PropValue, Rect, ResourceHandle, Shape, SkinDef, SkinSlotDef, SourceSpan, StrokeStyle,
+    TextAlign, TextMeasurer, TooltipOverlay, TypedValue, UiError, UiHitResult, UiKeyEvent,
+    UnifiedFrameCounters, UnifiedUiEngine, ValueType, WidgetEventCtx, WidgetPaintCtx,
+    WidgetPaintProvider, WidgetPaintRegistry, SCHEMA_VERSION,
 };
 #[cfg(feature = "desktop")]
 pub use axiom_ui_platform::{
@@ -1273,6 +1274,67 @@ impl UiSession {
     /// Inspect the currently visible tooltip text on `surface_id`, if any (`C3`, `G-43`).
     pub fn active_tooltip(&self, surface_id: u64) -> Option<String> {
         self.engine_for_surface(surface_id).active_tooltip()
+    }
+
+    /// Inspect the currently visible tooltip overlay (text + pointer anchor + max_width) so a
+    /// full-window host overlay session can render it outside clipped panel bounds (`A1`, `G-100`, `G-84`).
+    pub fn active_tooltip_overlay(&self, surface_id: u64) -> Option<TooltipOverlay> {
+        self.engine_for_surface(surface_id).active_tooltip_overlay()
+    }
+
+    /// Suppress in-session tooltip drawing (when a host overlay session draws tooltips across the
+    /// full window instead, `A1`, `G-100`, `G-84`).
+    pub fn set_suppress_tooltip_overlay(&mut self, suppress: bool) {
+        self.engine.suppress_tooltip_overlay = suppress;
+        self.engine.mark_dirty_paint();
+        for eng in self.secondary_engines.values_mut() {
+            eng.suppress_tooltip_overlay = suppress;
+            eng.mark_dirty_paint();
+        }
+    }
+
+    /// Set or clear an external tooltip overlay rendered over `surface_id`'s full viewport (`A1`, `G-100`, `G-84`).
+    pub fn set_external_tooltip(&mut self, surface_id: u64, overlay: Option<TooltipOverlay>) {
+        self.ensure_surface_engine(surface_id)
+            .set_external_tooltip(overlay);
+    }
+
+    /// Take ownership of any in-flight drag started on `surface_id` for cross-session delivery (`A3`, `G-102`).
+    pub fn take_active_drag(&mut self, surface_id: u64) -> Option<ActiveDrag> {
+        self.ensure_surface_engine(surface_id).take_active_drag()
+    }
+
+    /// Set or clear an external drag ghost pill rendered over `surface_id`'s full viewport (`A3`, `G-102`).
+    pub fn set_external_drag_overlay(&mut self, surface_id: u64, drag: Option<ActiveDrag>) {
+        self.ensure_surface_engine(surface_id)
+            .set_external_drag_overlay(drag);
+    }
+
+    /// Preview an external drag payload hovering `(x, y)` inside `surface_id` (`A3`, `G-102`).
+    pub fn external_drag_over(
+        &mut self,
+        surface_id: u64,
+        payload: &DragPayload,
+        x: f32,
+        y: f32,
+    ) -> FrameInputOutcome {
+        self.ensure_surface_engine(surface_id)
+            .external_drag_over(payload, x, y)
+    }
+
+    /// Deliver an external drag payload dropped at `(x, y)` inside `surface_id` (`A3`, `G-102`).
+    pub fn external_drop(
+        &mut self,
+        surface_id: u64,
+        payload: DragPayload,
+        x: f32,
+        y: f32,
+    ) -> FrameInputOutcome {
+        let outcome = self
+            .ensure_surface_engine(surface_id)
+            .external_drop(payload, x, y);
+        self.process_input_outcome(&outcome);
+        outcome
     }
 
     /// Explicitly authorize an authored `on <event>: emit <action>` command on all surfaces (`G-70`).
@@ -2616,6 +2678,31 @@ impl HeadlessApp {
 
     pub fn active_tooltip(&self) -> Option<String> {
         self.session.active_tooltip(1)
+    }
+
+    pub fn active_tooltip_overlay(&self) -> Option<TooltipOverlay> {
+        self.session.active_tooltip_overlay(1)
+    }
+
+    pub fn set_suppress_tooltip_overlay(&mut self, suppress: bool) {
+        self.session.set_suppress_tooltip_overlay(suppress);
+    }
+
+    pub fn set_external_tooltip(&mut self, overlay: Option<TooltipOverlay>) {
+        self.session.set_external_tooltip(1, overlay);
+    }
+
+    pub fn external_drag_over(
+        &mut self,
+        payload: &DragPayload,
+        x: f32,
+        y: f32,
+    ) -> FrameInputOutcome {
+        self.session.external_drag_over(1, payload, x, y)
+    }
+
+    pub fn external_drop(&mut self, payload: DragPayload, x: f32, y: f32) -> FrameInputOutcome {
+        self.session.external_drop(1, payload, x, y)
     }
 
     pub fn accessibility_tree(&self) -> (u64, u64, Vec<CoreAccessibleNode>) {

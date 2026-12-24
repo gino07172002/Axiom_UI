@@ -23,18 +23,18 @@ Axiom UI 將三大類產品目標統一在**同一套強型別 UI IR、單一保
 ```toml
 [dependencies]
 # 完整桌面 SDK（Standalone winit + Embedded wgpu + Headless）
-axiom-ui = { git = "https://github.com/gino07172002/Axiom_UI", tag = "v0.11.0-m11" }
+axiom-ui = { git = "https://github.com/gino07172002/Axiom_UI", tag = "v0.11.0-m11b" }
 
 # 輕量嵌入 / 無頭模式（不含 winit / rfd / arboard 依賴！）
-# axiom-ui = { git = "https://github.com/gino07172002/Axiom_UI", tag = "v0.11.0-m11", default-features = false }
+# axiom-ui = { git = "https://github.com/gino07172002/Axiom_UI", tag = "v0.11.0-m11b", default-features = false }
 ```
 
-> **嵌入 `wgpu 24`、完整浮動 Dock、內嵌 IME 與引擎遷移對齊（`v0.11.0-m11`）**：
+> **嵌入 `wgpu 24`、完整浮動 Dock、內嵌 IME 與引擎遷移對齊（`v0.11.0-m11b`）**：
 > - **引擎嵌入與渲染最佳化（`M10a`）**：`UiSession` 支援 `prepare(...)`（預熱管線與字形圖集，release 第 0 幀 `2.04 ms`）、`encode_to_view(...)`（直接錄進宿主 `&mut wgpu::CommandEncoder`、`&wgpu::TextureView` 與選配 GPU timestamp writes，內建持久化 GPU Buffer 與 `DisplayList` 繪製快取，release 快取重播平均 `0.11 ms`）、無派送 `hit_test(surface_id, x, y)`、HDR `Rgba16Float` 目標、跨裝置自動重建、共用 `App::fonts(Arc<FontSystem>)`、無外框 `Overlay` 根節點、`WrapRow`、`pointer_events=none` 與 `:focus-visible`。
 > - **互動式編輯器控制項與執行期能力（`M10b`）**：結構化 `TableView` 儲存格（顏色/徽章/圖示/連結/按鈕/多選/`stick_to_bottom`）搭配增量串列寫入（`push_list_item`/`extend_list`/`splice_list`）與零複製串列借用（4,000 列結構化 Console 增量追加＋重繪 release 平均 `0.959 ms`）、執行期 `for` 迴圈指令參數插值、`TreeView`（穩定 ID、展開收合、自訂圖示、多選、`F2`/雙擊行內改名、拖曳重排/換父節點）、框架層 Drag & Drop 與 `ViewportHole` 拖放、互動式 `Dock`/`DockView`（`DockController` JSON 儲存/載入、即時分割拖曳、分頁拖放停靠）、多層巢狀 `MenuBar`/`ContextMenu`、`FloatingWindow`、2D `ScrollView`、錨定 `Popup`、`Button`/`Tabs` 貼圖圖示，以及 `G-50`..`G-54` 轉譯/渲染追蹤修正。
 > - **精細編輯器控制項、任意網格與輸入補齊（`M10c`）**：全域純文字/多行富文本/停用態 `tooltip`（`disabled_tooltip`、`tooltip_delay_ms`）、可拖曳與行內輸入 `NumberInput`（`speed`/`step`/`unit`/`prefix`/多選混合值 `"—"`/放開單次提交）、`Collapsible` 收合區塊與 `Grid striped=true`、`TextArea` 逐 span 語法著色（WGSL/Rust/自訂）＋波浪錯誤底線＋不換行水平捲動、RGBA/HSV 彈出式 `ColorPicker`、三態 `Checkbox`（`indeterminate`）、`Spinner`、`Link`、`Text truncate=true` 省略號、任意索引三角網格 `DisplayCmd::DrawMesh`（GPU＋CPU 參考一致）、`UiKeyEvent::physical_key`＋純修飾鍵捕捉（`capture_modifiers=true`）、`needs_repaint()`，以及 `G-55` 非 modal 頁面與底層面板統一 `z` 排序。
 > - **引擎實測回饋修正與零複製最佳化（`M10d`–`M10e`）**：字重感知文字量測與快取（`G-58`/`G-61`）、`Text` 排版與繪製內距一致（`G-64`）、實測寬度 `Button`/`Badge`/`Link`/`Checkbox`（`G-65`）、純色與置中標籤 `Progress`（`G-66`）、精確 `i64` 條件比較（`G-56`）、純透明度 `Layer` 直接合成（`G-63`）、極小視窗捲軸防當機保護（`G-62`/`G-68`）、ADV session bar 單行量測對齊（`G-67`）、`on press: emit` 指令權限自動授權與 `CommandPermissions` API（`G-70`），以及 `encode_to_view`/`render_to_texture` 零複製 `resolve_frame_ref` 快取借用（`G-69`）。
-> - **Dock 浮動視窗與溢出選單、內嵌 IME、鍵盤/可捲動選單與文字整形快取（`M11`）**：`Dock` 完整繪製與操作浮動視窗（`DockWorkspace::windows` 移動/縮放/分頁拖出成窗/拖回主區，`G-82`）、逐分頁 `DockPaneMeta`（獨立標題/圖示/個別 `closable`）與可點擊捲動「…」溢出選單（`G-83`）、無 `desktop` feature 下亦可用的 `UiSession::{ime_preedit, ime_commit, ime_cursor_area}`（`G-85`）、連續文字輸入免先排版同步（`G-86`）、`MenuBar`/`ContextMenu` 完整鍵盤導覽＋超長選單捲動＋`disabled_tooltip`（`G-77`/`G-78`/`G-88`）、`screen_rect`/`visible_rect`/`scroll_into_view`（`G-76`）、綁定 `Slider` 跟隨宿主改值與 `decimals`/`show_value`（`G-74`/`G-75`）、`Button` `text_align`＋右側圖示（`G-73`/`G-81`）、`seguisym.ttf` 符號字型備援（`G-72`）、非互動 `Image` 元件＋`0..1` 正規化 UV（`G-79`/`G-80`）、`NineSlice`/`GlyphItem` 再匯出（`G-71`），以及 `FontSystem::shape_text_styled_cached` 文字整形快取（`G-87`）。
+> - **Dock 浮動視窗與溢出選單、內嵌 IME、鍵盤/可捲動選單與文字整形快取（`M11`–`M11b`）**：`Dock` 完整繪製與操作浮動視窗（`DockWorkspace::windows` 移動/縮放/分頁拖出成窗/拖回主區，`G-82`）、逐分頁 `DockPaneMeta`（獨立標題/圖示/個別 `closable`）與可點擊捲動「…」溢出選單（`G-83`）、無 `desktop` feature 下亦可用的 `UiSession::{ime_preedit, ime_commit, ime_cursor_area}`（`G-85`）、連續文字輸入免先排版同步（`G-86`）、`MenuBar`/`ContextMenu` 完整鍵盤導覽＋超長選單捲動＋`disabled_tooltip`（`G-77`/`G-78`/`G-88`）、`screen_rect`/`visible_rect`/`scroll_into_view`（`G-76`）、綁定 `Slider` 跟隨宿主改值與 `decimals`/`show_value`（`G-74`/`G-75`）、`Button` `text_align`＋右側圖示（`G-73`/`G-81`）、`seguisym.ttf` 符號字型備援（`G-72`）、非互動 `Image` 元件＋`0..1` 正規化 UV（`G-79`/`G-80`）、`NineSlice`/`GlyphItem` 再匯出（`G-71`）、`FontSystem::shape_text_styled_cached` 文字整形快取（`G-87`）、提示框自動折行與跨 session `TooltipOverlay`（`G-100`/`G-84`）、依實際容器寬度換算＋像素位置 `Splitter`（`G-101`），以及虛擬化 `TileGrid`/`GridView`＋拖出面板 `DropExternal` 跨 session 拖放（`G-102`）。
 
 ```rust
 use axiom_ui::App;

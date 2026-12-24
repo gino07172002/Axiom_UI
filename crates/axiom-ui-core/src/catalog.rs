@@ -1477,6 +1477,54 @@ impl Catalog {
                 DirtyFlags::LAYOUT | DirtyFlags::PAINT,
             ),
             (
+                "tooltip_max_width",
+                ValueType::Length,
+                TypedValue::Length(Length::Px(360.0)),
+                DirtyFlags::PAINT,
+            ),
+            (
+                "orientation",
+                ValueType::Enum(vec!["horizontal".into(), "vertical".into()]),
+                TypedValue::Enum("horizontal".into()),
+                DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::HIT,
+            ),
+            (
+                "invert",
+                ValueType::Bool,
+                TypedValue::Bool(false),
+                DirtyFlags::PAINT | DirtyFlags::HIT,
+            ),
+            (
+                "mode",
+                ValueType::String,
+                TypedValue::String(String::new()),
+                DirtyFlags::PAINT | DirtyFlags::HIT,
+            ),
+            (
+                "items",
+                ValueType::Any,
+                TypedValue::List(Vec::new()),
+                DirtyFlags::PAINT | DirtyFlags::HIT,
+            ),
+            (
+                "tile_w",
+                ValueType::Length,
+                TypedValue::Length(Length::Px(96.0)),
+                DirtyFlags::PAINT | DirtyFlags::HIT,
+            ),
+            (
+                "tile_h",
+                ValueType::Length,
+                TypedValue::Length(Length::Px(108.0)),
+                DirtyFlags::PAINT | DirtyFlags::HIT,
+            ),
+            (
+                "drag_type",
+                ValueType::String,
+                TypedValue::String("tile".into()),
+                DirtyFlags::HIT,
+            ),
+            (
                 "anchor_id",
                 ValueType::String,
                 TypedValue::String(String::new()),
@@ -1854,6 +1902,8 @@ impl Catalog {
                 false,
                 Some("flex_column"),
             ),
+            ("TileGrid", Some("items"), Some("grid"), false, false, None),
+            ("GridView", Some("items"), Some("grid"), false, false, None),
             (
                 "MenuBar",
                 Some("options"),

@@ -42,9 +42,10 @@ pub use layout::{
     TextMeasurer,
 };
 pub use pipeline::{
-    apply_resolved_props_to_layout_style, resolve_theme_token, ActiveDrag, DragDropEvent,
-    DragPayload, FileDialogRequest, FrameInputOutcome, UiHitResult, UnifiedFrameCounters,
-    UnifiedUiEngine, WidgetEventCtx, WidgetPaintCtx, WidgetPaintProvider, WidgetPaintRegistry,
+    apply_resolved_props_to_layout_style, build_tooltip_display_list, resolve_theme_token,
+    ActiveDrag, DragDropEvent, DragPayload, FileDialogRequest, FrameInputOutcome, TooltipOverlay,
+    UiHitResult, UnifiedFrameCounters, UnifiedUiEngine, WidgetEventCtx, WidgetPaintCtx,
+    WidgetPaintProvider, WidgetPaintRegistry,
 };
 pub use runtime::{
     dispatch_event, resolve_property, state_map, AnimComposeMode, AnimOverlay, CascadeInput,

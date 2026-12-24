@@ -373,3 +373,22 @@ Toolchain: `rustc 1.99.1` / `cargo 1.99.1` (Windows GNU / MinGW64, caches pinned
 - **Verification Results:**
   - `.\scripts\check-deps.ps1` (7/7 crates, 0 forbidden), `cargo fmt --all` clean, `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings in both `D:\Axiom_UI` and `D:\Axiom_UI_Samples`), `cargo clippy -p axiom-ui --no-default-features --offline -- -D warnings` (0 warnings).
   - `cargo test --workspace --offline` (**88/88** main tests including new `m11_gaps_and_dock` 9/9 + **5/5** external sample tests = **93/93 PASS**), live `standalone_app --smoke 3` (PASS). Tagged **`v0.11.0-m11`**.
+
+---
+
+## M11b — Auto-Wrapping & Cross-Session Tooltips, Container-Aware Pixel `Splitter`, and Virtualized `TileGrid` with Drag-Out (`A1` `G-100`/`G-84`, `A2` `G-101`, `A3` `G-102`, Tag `v0.11.0-m11b`, 2026-12-24)
+
+- **Scope:** Closed the three newly added `A+D` items in `GAPS.md` (`A1` `G-100`/`G-84`, `A2` `G-101`, `A3` `G-102`).
+- **Highlights:**
+  - **`A1` (`G-100`, `G-84`) — Auto-Wrapping Tooltips + Cross-Session Overlay (`pipeline.rs`, `axiom-ui`):**
+    - Upgraded `emit_tooltip_overlay` with word- & CJK-aware line wrapping (`tooltip_max_width`, default `360 px`) and exact multi-line height calculation so 300–600 char descriptions display completely without manual `\n` breaks.
+    - Added `TooltipOverlay`, `build_tooltip_display_list`, `UiSession::set_suppress_tooltip_overlay`, `active_tooltip_overlay`, and `set_external_tooltip` so a clipped panel session can hand off its active tooltip to a full-window host overlay session without clipping to panel bounds.
+  - **`A2` (`G-101`) — Container-Aware & Pixel-Mode `Splitter` (`pipeline.rs`, `standard_widgets.rs`, `catalog.rs`):**
+    - Added `WidgetEventCtx::parent_rect` so `Splitter` computes ratio mode against its actual parent container span (instead of hardcoded `1200 px`) and supports `orientation="vertical"`.
+    - Added pixel mode (`unit="px"` / `mode="px"`, `min`/`max`, and `invert=true` for right/bottom sidebars) writing exact pixel deltas, and updated `apply_resolved_props_to_layout_style` so numeric `Float`/`Int` bindings on `width`/`height`/`min_*`/`max_*` resolve directly to `Length::Px` (keeping fixed pixel columns unchanged when the window resizes).
+  - **`A3` (`G-102`) — Virtualized `TileGrid`/`GridView` & Cross-Session Drag-Out (`standard_widgets.rs`, `pipeline.rs`, `axiom-ui`, `catalog.rs`):**
+    - Registered `TileGrid` (alias `GridView`) with true O(visible) 2D row virtualization (verified 600 items emit `<= 35` visible images), thumbnail texture/icon + badge + centered label, single/multi select, double-click (`tile_activate`), right-click (`tile_context` + `context_menu`), wheel scroll + safe scrollbar, keyboard navigation, and drag start (`start_drag`).
+    - Added `DragDropEvent::DropExternal` (+ `"drop_external"` action) when releasing a drag outside a session's viewport, plus `take_active_drag`, `set_external_drag_overlay`, `external_drag_over`, and `external_drop` (and implicit `drop_target` whenever `drop_accept` is set) for full cross-session / host drag-and-drop.
+- **Verification Results:**
+  - `.\scripts\check-deps.ps1` (7/7 crates, 0 forbidden), `cargo fmt --all` clean, `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings in both `D:\Axiom_UI` and `D:\Axiom_UI_Samples`), `cargo clippy -p axiom-ui --no-default-features --offline -- -D warnings` (0 warnings).
+  - `cargo test --workspace --offline` (**91/91** main tests including new `m11b_tooltip_splitter_tilegrid` 3/3 + **5/5** external sample tests = **96/96 PASS**), live `standalone_app --smoke 3` (PASS). Tagged **`v0.11.0-m11b`**.

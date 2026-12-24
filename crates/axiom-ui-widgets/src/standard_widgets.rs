@@ -68,6 +68,8 @@ pub fn register_standard_widgets(reg: &mut WidgetPaintRegistry) {
     reg.register("Spinner", Arc::new(SpinnerWidget));
     reg.register("Link", Arc::new(LinkWidget));
     reg.register("Image", Arc::new(ImageWidget));
+    reg.register("TileGrid", Arc::new(TileGridWidget));
+    reg.register("GridView", Arc::new(TileGridWidget));
 }
 
 // ============================================================================
@@ -10522,6 +10524,22 @@ impl WidgetPaintProvider for TabGroupWidget {
 
 struct SplitterWidget;
 
+impl SplitterWidget {
+    fn is_vertical(props: &IndexMap<String, TypedValue>) -> bool {
+        matches!(
+            prop_str(props, "orientation").or_else(|| prop_str(props, "axis")),
+            Some("vertical" | "row" | "y")
+        )
+    }
+
+    fn is_pixel_mode(props: &IndexMap<String, TypedValue>) -> bool {
+        matches!(
+            prop_str(props, "unit").or_else(|| prop_str(props, "mode")),
+            Some("px" | "pixel" | "pixels")
+        )
+    }
+}
+
 impl WidgetPaintProvider for SplitterWidget {
     fn preferred_size(
         &self,
@@ -10533,10 +10551,14 @@ impl WidgetPaintProvider for SplitterWidget {
 
     fn cursor_icon(
         &self,
-        _props: &IndexMap<String, TypedValue>,
+        props: &IndexMap<String, TypedValue>,
         _state: &IndexMap<String, TypedValue>,
     ) -> Option<&'static str> {
-        Some("ew-resize")
+        if Self::is_vertical(props) {
+            Some("ns-resize")
+        } else {
+            Some("ew-resize")
+        }
     }
 
     fn emit_display_cmds(
@@ -10583,22 +10605,96 @@ impl WidgetPaintProvider for SplitterWidget {
         kind: &str,
         button: PointerButton,
         x: f32,
-        _y: f32,
+        y: f32,
     ) -> bool {
+        let vertical = Self::is_vertical(ctx.props);
+        let pixel_mode = Self::is_pixel_mode(ctx.props);
+        let invert = prop_bool(ctx.props, "invert").unwrap_or(false);
+        let pos = if vertical { y } else { x };
+        let parent_origin = if vertical {
+            ctx.parent_rect.y
+        } else {
+            ctx.parent_rect.x
+        };
+        let parent_span = if vertical {
+            ctx.parent_rect.h
+        } else {
+            ctx.parent_rect.w
+        }
+        .max(1.0);
+
         match kind {
             "pointerdown" if button == PointerButton::Left => {
                 ctx.request_capture = Some(true);
                 ctx.state
-                    .insert("drag_x0".into(), TypedValue::Float(x as f64));
+                    .insert("drag_pos0".into(), TypedValue::Float(pos as f64));
+                let cur_val = ctx
+                    .props
+                    .get("value")
+                    .and_then(TypedValue::as_f64)
+                    .or_else(|| ctx.state.get("value").and_then(TypedValue::as_f64))
+                    .unwrap_or_else(|| {
+                        if pixel_mode {
+                            let bar_pos = if vertical { ctx.rect.y } else { ctx.rect.x };
+                            if invert {
+                                ((parent_origin + parent_span) - bar_pos).max(0.0) as f64
+                            } else {
+                                (bar_pos - parent_origin).max(0.0) as f64
+                            }
+                        } else {
+                            ((pos - parent_origin) / parent_span).clamp(0.0, 1.0) as f64
+                        }
+                    });
+                ctx.state
+                    .insert("drag_val0".into(), TypedValue::Float(cur_val));
                 true
             }
             "pointermove" if ctx.pressed => {
-                let ratio = (x / 1200.0).clamp(0.15, 0.85);
-                ctx.propose_bind_write(TypedValue::Float(ratio as f64));
+                if pixel_mode {
+                    let pos0 = ctx
+                        .state
+                        .get("drag_pos0")
+                        .and_then(TypedValue::as_f64)
+                        .unwrap_or(pos as f64) as f32;
+                    let val0 = ctx
+                        .state
+                        .get("drag_val0")
+                        .and_then(TypedValue::as_f64)
+                        .unwrap_or(0.0) as f32;
+                    let raw_delta = pos - pos0;
+                    let delta = if invert { -raw_delta } else { raw_delta };
+                    let lo = prop_f32(ctx.props, "min").unwrap_or(40.0);
+                    let hi = prop_f32(ctx.props, "max")
+                        .unwrap_or_else(|| parent_span.max(lo))
+                        .max(lo);
+                    let next_px = (val0 + delta).clamp(lo, hi);
+                    if ctx.bind_path.is_none() {
+                        ctx.state
+                            .insert("value".into(), TypedValue::Float(next_px as f64));
+                    }
+                    ctx.propose_bind_write(TypedValue::Float(next_px as f64));
+                } else {
+                    // Ratio mode computed against actual parent container width/height (`A2`, `G-101`)
+                    let lo = prop_f32(ctx.props, "min").unwrap_or(0.15);
+                    let hi = prop_f32(ctx.props, "max").unwrap_or(0.85).max(lo);
+                    let raw = (pos - parent_origin) / parent_span;
+                    let ratio = if invert { 1.0 - raw } else { raw }.clamp(lo, hi);
+                    if ctx.bind_path.is_none() {
+                        ctx.state
+                            .insert("value".into(), TypedValue::Float(ratio as f64));
+                    }
+                    ctx.propose_bind_write(TypedValue::Float(ratio as f64));
+                }
                 ctx.dirty_layout = true;
+                ctx.dirty_paint = true;
                 true
             }
             "pointerup" => {
+                ctx.request_capture = Some(false);
+                ctx.emit_node_action();
+                true
+            }
+            "pointercancel" => {
                 ctx.request_capture = Some(false);
                 true
             }
@@ -13879,6 +13975,636 @@ impl WidgetPaintProvider for ImageWidget {
         _x: f32,
         _y: f32,
     ) -> bool {
+        false
+    }
+}
+
+// ============================================================================
+// 27. TileGrid / GridView (Virtualized Thumbnail Grid with Drag-Out — A3 / G-102)
+// ============================================================================
+
+struct TileItemSpec {
+    id: String,
+    label: String,
+    icon: Option<String>,
+    icon_texture: Option<u32>,
+    icon_uv: Rect,
+    icon_tint: Option<Color>,
+    badge: Option<String>,
+    drag_type: Option<String>,
+    drag_payload: Option<String>,
+    tooltip: Option<String>,
+}
+
+impl TileItemSpec {
+    fn from_typed_value(idx: usize, v: &TypedValue) -> Self {
+        match v {
+            TypedValue::Record(rec) => {
+                let id = rec_str(rec, "id")
+                    .or_else(|| rec_str(rec, "path"))
+                    .or_else(|| rec_str(rec, "label"))
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("tile_{idx}"));
+                let label = rec_str(rec, "label")
+                    .or_else(|| rec_str(rec, "name"))
+                    .or_else(|| rec_str(rec, "text"))
+                    .map(str::to_string)
+                    .unwrap_or_else(|| id.clone());
+                let icon_texture = rec
+                    .get("icon_texture")
+                    .or_else(|| rec.get("texture"))
+                    .and_then(TypedValue::as_f64)
+                    .map(|n| n as u32)
+                    .filter(|&id| id > 0);
+                let icon_uv = parse_uv_value(rec.get("icon_uv").or_else(|| rec.get("uv")));
+                let icon_tint = rec
+                    .get("icon_tint")
+                    .or_else(|| rec.get("tint"))
+                    .and_then(|tv| match tv {
+                        TypedValue::Color(c) => Some(*c),
+                        TypedValue::String(s) => Color::parse(s).ok(),
+                        _ => None,
+                    });
+                Self {
+                    id,
+                    label,
+                    icon: rec_str(rec, "icon").map(str::to_string),
+                    icon_texture,
+                    icon_uv,
+                    icon_tint,
+                    badge: rec_str(rec, "badge").map(str::to_string),
+                    drag_type: rec_str(rec, "drag_type").map(str::to_string),
+                    drag_payload: rec_str(rec, "drag_payload").map(str::to_string),
+                    tooltip: rec_str(rec, "tooltip").map(str::to_string),
+                }
+            }
+            other => {
+                let s = other.as_str().unwrap_or("").to_string();
+                let id = if s.is_empty() {
+                    format!("tile_{idx}")
+                } else {
+                    s.clone()
+                };
+                Self {
+                    id,
+                    label: s,
+                    icon: None,
+                    icon_texture: None,
+                    icon_uv: Rect::new(0.0, 0.0, 1.0, 1.0),
+                    icon_tint: None,
+                    badge: None,
+                    drag_type: None,
+                    drag_payload: None,
+                    tooltip: None,
+                }
+            }
+        }
+    }
+}
+
+struct TileGridWidget;
+
+impl TileGridWidget {
+    fn items_slice(props: &IndexMap<String, TypedValue>) -> &[TypedValue] {
+        match props.get("items").or_else(|| props.get("rows")) {
+            Some(TypedValue::List(list)) => list.as_slice(),
+            _ => &[],
+        }
+    }
+
+    fn grid_metrics(
+        rect: Rect,
+        props: &IndexMap<String, TypedValue>,
+    ) -> (f32, f32, f32, f32, usize) {
+        let tile_w = prop_f32(props, "tile_w").unwrap_or(96.0).max(40.0);
+        let tile_h = prop_f32(props, "tile_h").unwrap_or(108.0).max(48.0);
+        let gap = prop_f32(props, "gap").unwrap_or(8.0).max(2.0);
+        let pad = prop_f32(props, "padding").unwrap_or(8.0).max(2.0);
+        let usable_w = (rect.w - pad * 2.0 - 12.0).max(tile_w);
+        let cols = (((usable_w + gap) / (tile_w + gap)).floor() as usize).max(1);
+        (tile_w, tile_h, gap, pad, cols)
+    }
+
+    fn scroll_bounds(
+        rect: Rect,
+        props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+        item_count: usize,
+    ) -> (f32, f32, f32) {
+        let (_, tile_h, gap, pad, cols) = Self::grid_metrics(rect, props);
+        let total_rows = item_count.div_ceil(cols);
+        let total_h = if total_rows == 0 {
+            pad * 2.0
+        } else {
+            pad * 2.0 + total_rows as f32 * tile_h + (total_rows.saturating_sub(1)) as f32 * gap
+        };
+        let max_s = (total_h - rect.h).max(0.0);
+        let sy = (state
+            .get("scroll_y")
+            .and_then(TypedValue::as_f64)
+            .unwrap_or(0.0) as f32)
+            .clamp(0.0, max_s);
+        (sy, max_s, total_h)
+    }
+
+    fn hit_tile_index(
+        rect: Rect,
+        props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+        item_count: usize,
+        x: f32,
+        y: f32,
+    ) -> Option<usize> {
+        if !rect.contains(x, y) || item_count == 0 {
+            return None;
+        }
+        let (tile_w, tile_h, gap, pad, cols) = Self::grid_metrics(rect, props);
+        let (scroll_y, _, _) = Self::scroll_bounds(rect, props, state, item_count);
+        let lx = x - (rect.x + pad);
+        let ly = (y - (rect.y + pad)) + scroll_y;
+        if lx < 0.0 || ly < 0.0 {
+            return None;
+        }
+        let col_stride = tile_w + gap;
+        let row_stride = tile_h + gap;
+        let col = (lx / col_stride).floor() as usize;
+        let row = (ly / row_stride).floor() as usize;
+        if col >= cols {
+            return None;
+        }
+        let in_col = lx - col as f32 * col_stride;
+        let in_row = ly - row as f32 * row_stride;
+        if in_col > tile_w || in_row > tile_h {
+            return None;
+        }
+        let idx = row * cols + col;
+        (idx < item_count).then_some(idx)
+    }
+
+    fn selected_id(
+        props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+    ) -> Option<String> {
+        props
+            .get("value")
+            .and_then(TypedValue::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                state
+                    .get("selected_id")
+                    .and_then(TypedValue::as_str)
+                    .filter(|s| !s.is_empty())
+            })
+            .map(str::to_string)
+    }
+}
+
+impl WidgetPaintProvider for TileGridWidget {
+    fn preferred_size(
+        &self,
+        _props: &IndexMap<String, TypedValue>,
+        _state: &IndexMap<String, TypedValue>,
+    ) -> Option<(f32, f32)> {
+        Some((420.0, 260.0))
+    }
+
+    fn is_focusable(&self) -> bool {
+        true
+    }
+
+    fn accessible_role(&self) -> Option<&'static str> {
+        Some("grid")
+    }
+
+    fn cursor_icon(
+        &self,
+        _props: &IndexMap<String, TypedValue>,
+        _state: &IndexMap<String, TypedValue>,
+    ) -> Option<&'static str> {
+        Some("pointer")
+    }
+
+    fn emit_display_cmds(
+        &self,
+        rect: Rect,
+        props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+        out: &mut Vec<DisplayCmd>,
+    ) {
+        let ctx = WidgetPaintCtx {
+            author_id: "",
+            kind: "TileGrid",
+            rect,
+            props,
+            state,
+            hovered: false,
+            pressed: false,
+            focused: false,
+            focus_visible: false,
+            disabled: false,
+            theme: "Studio",
+            elapsed_time_s: 0.0,
+            ime_preedit: "",
+            text_measurer: &FALLBACK_MEASURER,
+        };
+        self.emit_display_cmds_ctx(&ctx, out);
+    }
+
+    fn emit_display_cmds_ctx(&self, ctx: &WidgetPaintCtx<'_>, out: &mut Vec<DisplayCmd>) {
+        let pal = WidgetPalette::for_theme(ctx.theme);
+        push_rect(
+            out,
+            ctx.rect,
+            4.0,
+            Some(PaintFill::Solid(
+                prop_color(ctx.props, "background").unwrap_or(pal.bg),
+            )),
+            Some(StrokeStyle {
+                color: if ctx.focus_visible {
+                    pal.accent
+                } else {
+                    pal.border
+                },
+                width: 1.0,
+            }),
+            None,
+        );
+
+        let raw_items = Self::items_slice(ctx.props);
+        let item_count = raw_items.len();
+        let (tile_w, tile_h, gap, pad, cols) = Self::grid_metrics(ctx.rect, ctx.props);
+        let (scroll_y, max_s, total_h) =
+            Self::scroll_bounds(ctx.rect, ctx.props, ctx.state, item_count);
+        let row_stride = tile_h + gap;
+        let total_rows = item_count.div_ceil(cols);
+        let first_row = ((scroll_y - pad).max(0.0) / row_stride).floor() as usize;
+        let last_row = (((scroll_y + ctx.rect.h - pad).max(0.0) / row_stride).ceil() as usize + 1)
+            .min(total_rows);
+
+        let sel_id = Self::selected_id(ctx.props, ctx.state);
+        let multi_sel = state_string_list(ctx.state, "selected_ids");
+        let hovered_idx = ctx
+            .state
+            .get("hovered_tile")
+            .and_then(TypedValue::as_f64)
+            .map(|n| n as usize);
+
+        let mut inner = Vec::new();
+        for row in first_row..last_row {
+            let ty = ctx.rect.y + pad + row as f32 * row_stride - scroll_y;
+            if ty + tile_h < ctx.rect.y - 2.0 || ty > ctx.rect.bottom() + 2.0 {
+                continue;
+            }
+            for col in 0..cols {
+                let idx = row * cols + col;
+                if idx >= item_count {
+                    break;
+                }
+                let item = TileItemSpec::from_typed_value(idx, &raw_items[idx]);
+                let tx = ctx.rect.x + pad + col as f32 * (tile_w + gap);
+                let tr = Rect::new(tx, ty, tile_w, tile_h);
+                let is_selected = sel_id.as_deref() == Some(item.id.as_str())
+                    || multi_sel.iter().any(|s| s == &item.id);
+                let is_hovered = hovered_idx == Some(idx);
+
+                let card_bg = if is_selected {
+                    with_alpha(pal.accent, 75)
+                } else if is_hovered {
+                    pal.surface_hover
+                } else {
+                    pal.surface
+                };
+                let card_border = if is_selected {
+                    pal.accent_hover
+                } else if is_hovered {
+                    pal.border_strong
+                } else {
+                    pal.border
+                };
+                push_rect(
+                    &mut inner,
+                    tr,
+                    6.0,
+                    Some(PaintFill::Solid(card_bg)),
+                    Some(StrokeStyle {
+                        color: card_border,
+                        width: if is_selected { 1.5 } else { 1.0 },
+                    }),
+                    None,
+                );
+
+                // Top thumbnail region
+                let label_h = 24.0f32;
+                let thumb_area_h = (tr.h - label_h - 10.0).max(20.0);
+                let thumb_sz = thumb_area_h.min(tr.w - 14.0).max(18.0);
+                let thumb_r = Rect::new(
+                    tr.x + (tr.w - thumb_sz) * 0.5,
+                    tr.y + 6.0 + (thumb_area_h - thumb_sz) * 0.5,
+                    thumb_sz,
+                    thumb_sz,
+                );
+                let tint = item.icon_tint.unwrap_or(Color::WHITE);
+                let fallback_icon = item.icon.as_deref().or(Some("◻"));
+                emit_icon_cmd(
+                    &mut inner,
+                    thumb_r,
+                    item.icon_texture,
+                    item.icon_uv,
+                    if item.icon_texture.is_some() {
+                        tint
+                    } else {
+                        pal.text_muted
+                    },
+                    fallback_icon,
+                    (thumb_sz * 0.45).clamp(14.0, 28.0),
+                );
+
+                // Optional corner badge
+                if let Some(ref b) = item.badge {
+                    if !b.is_empty() {
+                        let bw = (b.chars().count() as f32 * 6.5 + 8.0).clamp(22.0, tr.w - 8.0);
+                        let br = Rect::new(tr.right() - bw - 4.0, tr.y + 4.0, bw, 15.0);
+                        push_rect(
+                            &mut inner,
+                            br,
+                            3.0,
+                            Some(PaintFill::Solid(with_alpha(pal.bg, 215))),
+                            None,
+                            None,
+                        );
+                        push_text(
+                            &mut inner,
+                            b,
+                            br.x + br.w * 0.5,
+                            br.y + br.h * 0.5,
+                            9.5,
+                            700,
+                            pal.accent_hover,
+                            TextAlign::Center,
+                            None,
+                            "sans",
+                        );
+                    }
+                }
+
+                // Bottom centered label
+                push_text(
+                    &mut inner,
+                    &item.label,
+                    tr.x + tr.w * 0.5,
+                    tr.bottom() - label_h * 0.5 - 2.0,
+                    11.5,
+                    if is_selected { 600 } else { 400 },
+                    if is_selected {
+                        pal.text
+                    } else {
+                        pal.text_muted
+                    },
+                    TextAlign::Center,
+                    Some((tr.w - 10.0).max(16.0)),
+                    "sans",
+                );
+            }
+        }
+
+        // Safe G-68-guarded vertical scrollbar when overflowing
+        let v_track_h = (ctx.rect.h - 8.0).max(0.0);
+        if total_h > ctx.rect.h + 0.5 && v_track_h > 2.0 {
+            let track_x = ctx.rect.right() - 9.0;
+            push_rect(
+                &mut inner,
+                Rect::new(track_x, ctx.rect.y + 4.0, 7.0, v_track_h),
+                3.5,
+                Some(PaintFill::Solid(with_alpha(pal.surface, 140))),
+                None,
+                None,
+            );
+            let min_thumb = 24.0_f32.min(v_track_h);
+            let thumb_h = (v_track_h * (ctx.rect.h / total_h.max(1.0))).clamp(min_thumb, v_track_h);
+            let ty = ctx.rect.y
+                + 4.0
+                + (scroll_y / max_s.max(1.0)).clamp(0.0, 1.0) * (v_track_h - thumb_h).max(0.0);
+            push_rect(
+                &mut inner,
+                Rect::new(track_x + 1.0, ty, 5.0, thumb_h),
+                2.5,
+                Some(PaintFill::Solid(with_alpha(pal.border_strong, 215))),
+                None,
+                None,
+            );
+        }
+
+        out.push(DisplayCmd::Clip {
+            shape: Shape::rect(
+                ctx.rect.x + 1.0,
+                ctx.rect.y + 1.0,
+                (ctx.rect.w - 2.0).max(1.0),
+                (ctx.rect.h - 2.0).max(1.0),
+            ),
+            rule: FillRule::EvenOdd,
+            children: inner,
+        });
+    }
+
+    fn on_pointer_event(
+        &self,
+        ctx: &mut WidgetEventCtx<'_>,
+        kind: &str,
+        button: PointerButton,
+        x: f32,
+        y: f32,
+    ) -> bool {
+        let raw_items = Self::items_slice(ctx.props);
+        let item_count = raw_items.len();
+        let hit = Self::hit_tile_index(ctx.rect, ctx.props, ctx.state, item_count, x, y);
+
+        match kind {
+            "pointermove" => {
+                let prev = ctx
+                    .state
+                    .get("hovered_tile")
+                    .and_then(TypedValue::as_f64)
+                    .map(|n| n as usize);
+                if prev != hit {
+                    match hit {
+                        Some(idx) => {
+                            ctx.state
+                                .insert("hovered_tile".into(), TypedValue::Int(idx as i64));
+                            let spec = TileItemSpec::from_typed_value(idx, &raw_items[idx]);
+                            if let Some(tt) = spec.tooltip.as_deref().filter(|s| !s.is_empty()) {
+                                ctx.state.insert(
+                                    "__hover_tooltip".into(),
+                                    TypedValue::String(tt.to_string()),
+                                );
+                            } else {
+                                ctx.state.shift_remove("__hover_tooltip");
+                            }
+                        }
+                        None => {
+                            ctx.state.shift_remove("hovered_tile");
+                            ctx.state.shift_remove("__hover_tooltip");
+                        }
+                    }
+                    ctx.dirty_paint = true;
+                }
+                false
+            }
+            "pointerdown" if button == PointerButton::Left => {
+                if let Some(idx) = hit {
+                    let spec = TileItemSpec::from_typed_value(idx, &raw_items[idx]);
+                    ctx.state
+                        .insert("selected_id".into(), TypedValue::String(spec.id.clone()));
+                    if prop_bool(ctx.props, "multi_select").unwrap_or(false) && ctx.modifiers.ctrl {
+                        let mut list = state_string_list(ctx.state, "selected_ids");
+                        if let Some(pos) = list.iter().position(|s| s == &spec.id) {
+                            list.remove(pos);
+                        } else {
+                            list.push(spec.id.clone());
+                        }
+                        ctx.state.insert(
+                            "selected_ids".into(),
+                            TypedValue::List(list.into_iter().map(TypedValue::String).collect()),
+                        );
+                    } else {
+                        ctx.state.insert(
+                            "selected_ids".into(),
+                            TypedValue::List(vec![TypedValue::String(spec.id.clone())]),
+                        );
+                    }
+                    ctx.propose_bind_write(TypedValue::String(spec.id.clone()));
+                    ctx.emitted_actions.push(ActionRef {
+                        name: "tile_select".into(),
+                        args: vec![spec.id.clone()],
+                    });
+                    if prop_bool(ctx.props, "draggable").unwrap_or(true) {
+                        let drag_kind = spec
+                            .drag_type
+                            .or_else(|| prop_str(ctx.props, "drag_type").map(str::to_string))
+                            .unwrap_or_else(|| "tile".into());
+                        let data = spec.drag_payload.unwrap_or_else(|| spec.id.clone());
+                        ctx.start_drag = Some(DragPayload {
+                            kind: drag_kind,
+                            data,
+                            label: spec.label,
+                        });
+                    }
+                    ctx.dirty_paint = true;
+                    return true;
+                }
+                false
+            }
+            "doubleclick" if button == PointerButton::Left => {
+                if let Some(idx) = hit {
+                    let spec = TileItemSpec::from_typed_value(idx, &raw_items[idx]);
+                    ctx.state
+                        .insert("selected_id".into(), TypedValue::String(spec.id.clone()));
+                    ctx.propose_bind_write(TypedValue::String(spec.id.clone()));
+                    ctx.emitted_actions.push(ActionRef {
+                        name: "tile_activate".into(),
+                        args: vec![spec.id],
+                    });
+                    ctx.emit_node_action();
+                    ctx.dirty_paint = true;
+                    return true;
+                }
+                false
+            }
+            "pointerup" if button == PointerButton::Right && ctx.press_matched => {
+                if let Some(idx) = hit {
+                    let spec = TileItemSpec::from_typed_value(idx, &raw_items[idx]);
+                    ctx.state
+                        .insert("selected_id".into(), TypedValue::String(spec.id.clone()));
+                    ctx.propose_bind_write(TypedValue::String(spec.id.clone()));
+                    ctx.emitted_actions.push(ActionRef {
+                        name: "tile_context".into(),
+                        args: vec![spec.id],
+                    });
+                    if let Some(menu_id) =
+                        prop_str(ctx.props, "context_menu").filter(|s| !s.is_empty())
+                    {
+                        ctx.open_context_menu = Some((menu_id.to_string(), x, y));
+                    }
+                    ctx.dirty_paint = true;
+                    return true;
+                }
+                false
+            }
+            "pointerdown" if button == PointerButton::Right => hit.is_some(),
+            _ => false,
+        }
+    }
+
+    fn on_wheel(&self, ctx: &mut WidgetEventCtx<'_>, _dx: f32, dy: f32) -> bool {
+        let item_count = Self::items_slice(ctx.props).len();
+        let (cur, max_s, _) = Self::scroll_bounds(ctx.rect, ctx.props, ctx.state, item_count);
+        let next = (cur - dy).clamp(0.0, max_s);
+        ctx.state
+            .insert("scroll_y".into(), TypedValue::Float(next as f64));
+        ctx.dirty_paint = true;
+        true
+    }
+
+    fn on_key(&self, ctx: &mut WidgetEventCtx<'_>, key: &UiKeyEvent) -> bool {
+        let raw_items = Self::items_slice(ctx.props);
+        let n = raw_items.len();
+        if n == 0 {
+            return false;
+        }
+        let (_, tile_h, gap, pad, cols) = Self::grid_metrics(ctx.rect, ctx.props);
+        let sel = Self::selected_id(ctx.props, ctx.state);
+        let cur_idx = sel
+            .as_deref()
+            .and_then(|sid| {
+                raw_items
+                    .iter()
+                    .enumerate()
+                    .position(|(i, v)| TileItemSpec::from_typed_value(i, v).id == sid)
+            })
+            .unwrap_or(0);
+        let next_idx = match key.key.as_str() {
+            "ArrowRight" => Some((cur_idx + 1).min(n - 1)),
+            "ArrowLeft" => Some(cur_idx.saturating_sub(1)),
+            "ArrowDown" => Some((cur_idx + cols).min(n - 1)),
+            "ArrowUp" => Some(cur_idx.saturating_sub(cols)),
+            "Home" => Some(0),
+            "End" => Some(n - 1),
+            "Enter" | "Space" => {
+                let spec = TileItemSpec::from_typed_value(cur_idx, &raw_items[cur_idx]);
+                ctx.emitted_actions.push(ActionRef {
+                    name: "tile_activate".into(),
+                    args: vec![spec.id],
+                });
+                ctx.emit_node_action();
+                ctx.dirty_paint = true;
+                return true;
+            }
+            _ => None,
+        };
+        if let Some(ni) = next_idx {
+            let spec = TileItemSpec::from_typed_value(ni, &raw_items[ni]);
+            ctx.state
+                .insert("selected_id".into(), TypedValue::String(spec.id.clone()));
+            ctx.propose_bind_write(TypedValue::String(spec.id.clone()));
+            ctx.emitted_actions.push(ActionRef {
+                name: "tile_select".into(),
+                args: vec![spec.id],
+            });
+            // Keep selected tile scrolled into view
+            let row = ni / cols;
+            let row_stride = tile_h + gap;
+            let top = pad + row as f32 * row_stride;
+            let bot = top + tile_h;
+            let (mut sy, max_s, _) = Self::scroll_bounds(ctx.rect, ctx.props, ctx.state, n);
+            if top < sy {
+                sy = top.clamp(0.0, max_s);
+            } else if bot > sy + ctx.rect.h {
+                sy = (bot - ctx.rect.h).clamp(0.0, max_s);
+            }
+            ctx.state
+                .insert("scroll_y".into(), TypedValue::Float(sy as f64));
+            ctx.dirty_paint = true;
+            return true;
+        }
         false
     }
 }
