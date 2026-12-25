@@ -842,3 +842,45 @@ fn what_is_not_drawn_needs_no_texture() {
     let list = Bench::list(vec![image(seen)], ColorProfile::SrgbCompatibility);
     assert!(bench.renderer.preflight_display_list(&list).is_err());
 }
+
+#[test]
+fn a_thin_part_of_an_outline_does_not_get_wider() {
+    let mut bench = Bench::new();
+    // Two blocks joined by a strip that covers the centre of no pixel.
+    let blocks = vec![
+        [0.0, 0.0],
+        [10.0, 0.0],
+        [10.0, 9.8],
+        [20.0, 9.8],
+        [20.0, 0.0],
+        [30.0, 0.0],
+        [30.0, 20.0],
+        [20.0, 20.0],
+        [20.0, 9.95],
+        [10.0, 9.95],
+        [10.0, 20.0],
+        [0.0, 20.0],
+    ];
+    for reversed in [false, true] {
+        let mut pts = blocks.clone();
+        if reversed {
+            pts.reverse();
+        }
+        let img = bench.draw(vec![fill(Shape::polygon(pts), true)], 1.0);
+        let reds = reds(&img);
+        assert_eq!((reds[9][15], reds[10][15]), (0, 0));
+        assert_eq!((reds[9][5], reds[9][25]), (255, 255));
+    }
+    // A notch is outside: the sides around it stay smooth.
+    let notched = vec![
+        [2.0, 2.0],
+        [40.0, 5.0],
+        [40.0, 40.0],
+        [20.3, 40.0],
+        [20.2, 20.0],
+        [20.1, 40.0],
+        [2.0, 40.0],
+    ];
+    let img = bench.draw(vec![fill(Shape::polygon(notched), true)], 1.0);
+    assert!(between(&img) > 30, "{}", between(&img));
+}

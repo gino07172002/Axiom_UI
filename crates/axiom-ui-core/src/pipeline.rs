@@ -606,6 +606,8 @@ pub struct UnifiedUiEngine {
     last_repeat_revs: IndexMap<String, u64>,
     /// The lists of computed bindings the repeats were expanded from.
     last_computed_lists: IndexMap<String, TypedValue>,
+    /// A field was reset and no frame has shown yet what it edits now.
+    reset_since_frame: bool,
     cancel_outcome: FrameInputOutcome,
     borrowed_list_props: IndexMap<InstanceId, Vec<(String, String)>>,
     /// Revision snapshot `(bind_path, path_revision)` of borrowed list properties on non-fixed-box
@@ -650,6 +652,8 @@ pub struct UnifiedUiEngine {
     /// Direct children omitted by a container's `composite_child_layers_ctx` during the latest
     /// paint pass so focus traversal, `visible_rect`, and keyboard routing treat them as hidden.
     composite_hidden_nodes: IndexSet<String>,
+    /// Nodes with a layer that has no room: nothing of it is drawn or can be hit.
+    collapsed_layers: IndexSet<String>,
     /// Pairs `(parent_author_id, child_author_id)` emitted inside an unclipped composite layer
     /// during the latest paint pass so `visible_rect` skips the parent's clip while preserving
     /// clips from higher ancestors.
@@ -721,6 +725,7 @@ impl UnifiedUiEngine {
             repeat_sources,
             last_repeat_revs: IndexMap::new(),
             last_computed_lists: IndexMap::new(),
+            reset_since_frame: false,
             cancel_outcome: FrameInputOutcome::default(),
             borrowed_list_props: IndexMap::new(),
             last_borrowed_list_revs: IndexMap::new(),
@@ -755,6 +760,7 @@ impl UnifiedUiEngine {
             external_tooltip: None,
             hidden_override_nodes: IndexSet::new(),
             composite_hidden_nodes: IndexSet::new(),
+            collapsed_layers: IndexSet::new(),
             unclipped_layer_children: IndexSet::new(),
             synced_prop_backups: IndexMap::new(),
             has_resolved_props_snapshot: false,
@@ -913,8 +919,23 @@ impl UnifiedUiEngine {
             self.ime_preedit.clear();
             self.ime_preedit_cursor = None;
         }
+        self.reset_since_frame = true;
         self.dirty_paint = true;
         true
+    }
+
+    /// An event right after a reset must not go by what the last frame showed: bring that up to date.
+    fn catch_up_after_reset(&mut self) -> Result<(), UiError> {
+        let (Some(viewport), Some(profile)) = (self.last_viewport, self.last_color_profile) else {
+            return Ok(());
+        };
+        if std::mem::take(&mut self.reset_since_frame) {
+            let measurer = Arc::clone(&self.text_measurer);
+            self.resolve_frame_ref(viewport, 0.0, 0.0, profile, measurer.as_ref())?;
+            // The host has not painted it yet.
+            self.dirty_paint = true;
+        }
+        Ok(())
     }
 
     /// Properties of `id` by the bindings as they are now: the last frame may have seen older ones.
@@ -965,13 +986,15 @@ impl UnifiedUiEngine {
         self.dirty_paint |= self.pressed.len() != held;
     }
 
-    /// The button this pointer's capture goes by, or else the one it has held for the longest time.
+    /// The button this pointer's capture goes by, or else the one it has held for the longest time
+    /// (one that went down on nothing comes last).
     fn held_button(&self, pointer: (u64, u32)) -> Option<PointerButton> {
         let held = || {
             self.active_press_chains
-                .keys()
-                .find(|(sid, pid, _)| (*sid, *pid) == pointer)
-                .map(|(_, _, button)| *button)
+                .iter()
+                .filter(|((sid, pid, _), _)| (*sid, *pid) == pointer)
+                .min_by_key(|(_, chain)| chain.is_empty())
+                .map(|((_, _, button), _)| *button)
         };
         self.capture_buttons.get(&pointer).copied().or_else(held)
     }
@@ -2793,6 +2816,7 @@ impl UnifiedUiEngine {
     fn sync_template_reconcile(&mut self) -> Result<Vec<LifecycleEvent>, UiError> {
         self.has_resolved_props_snapshot = false;
         self.composite_hidden_nodes.clear();
+        self.collapsed_layers.clear();
         self.unclipped_layer_children.clear();
         self.last_borrowed_list_revs.clear();
         self.last_borrowed_intrinsic_sizes.clear();
@@ -3035,6 +3059,7 @@ impl UnifiedUiEngine {
         let mut overlay = PaintLayerBuffers::default();
         let mut unclipped_children: IndexSet<(String, String)> = IndexSet::new();
         let mut composite_hidden: IndexSet<String> = IndexSet::new();
+        let mut collapsed_layers: IndexSet<String> = IndexSet::new();
         let mut uses_time_materials = false;
         let mut has_spinners = false;
         let mut borrowed_pool = std::mem::take(self.reactive.inputs_mut());
@@ -3051,12 +3076,14 @@ impl UnifiedUiEngine {
             &mut overlay,
             &mut unclipped_children,
             &mut composite_hidden,
+            &mut collapsed_layers,
             &mut uses_time_materials,
             &mut has_spinners,
         );
         *self.reactive.inputs_mut() = borrowed_pool;
         self.unclipped_layer_children = unclipped_children;
         self.composite_hidden_nodes = composite_hidden;
+        self.collapsed_layers = collapsed_layers;
         if !self.overlay_restore_focus_stack.is_empty() {
             self.reconcile_hidden_overlay_focus();
         }
@@ -3116,6 +3143,7 @@ impl UnifiedUiEngine {
         self.dirty_paint = false;
         self.last_viewport = Some(viewport);
         self.last_color_profile = Some(color_profile);
+        self.reset_since_frame = false;
         if pseudo_changed || resolved_focus != self.last_focus {
             self.last_hovered = self.hovered.clone();
             self.last_pressed = self.pressed.clone();
@@ -3154,6 +3182,7 @@ impl UnifiedUiEngine {
         y: f32,
         now_ms: u64,
     ) -> Result<FrameInputOutcome, UiError> {
+        self.catch_up_after_reset()?;
         let outcome =
             self.pointer_event_inner(surface_id, pointer_id, kind, button, x, y, now_ms)?;
         Ok(outcome.after(self.take_cancel_outcome()))
@@ -3177,11 +3206,11 @@ impl UnifiedUiEngine {
         }
 
         let pointer = (surface_id, pointer_id);
-        if self
+        let captured_before = self
             .instances
             .capture_owner(surface_id, pointer_id)
-            .is_none()
-        {
+            .cloned();
+        if captured_before.is_none() {
             self.capture_buttons.shift_remove(&pointer);
         }
         // A press can move the focus: what is painted while it arrives belongs to the widget before.
@@ -3264,7 +3293,11 @@ impl UnifiedUiEngine {
             }
         }
 
-        // The button that drags goes down again: its release never came.
+        // The button that drags or was about to goes down again: its release never came.
+        if kind == "pointerdown" {
+            self.drag_candidate
+                .take_if(|c| (c.surface_id, c.pointer_id) == pointer && c.button == button);
+        }
         if kind == "pointerdown" && button == self.drag_button {
             if let Some(drag) = self
                 .active_drag
@@ -3593,6 +3626,8 @@ impl UnifiedUiEngine {
                         y,
                         now_ms,
                     ));
+                } else if names_no_button {
+                    self.gestures.cancel_pointer(pointer_id);
                 }
             }
             "pointercancel" => {
@@ -4104,6 +4139,10 @@ impl UnifiedUiEngine {
             }
         }
 
+        // A widget that took over the capture did not take it with the button of the one before.
+        if self.instances.capture_owner(surface_id, pointer_id) != captured_before.as_ref() {
+            self.capture_buttons.shift_remove(&pointer);
+        }
         if kind == "pointerup" && ends_capture {
             self.instances
                 .release_capture_on_surface(surface_id, pointer_id);
@@ -4300,6 +4339,7 @@ impl UnifiedUiEngine {
 
     /// Keyboard event routing to focused widget + `Tab` / `Shift+Tab` focus traversal + fallback actions (`M8.1`, `N14`).
     pub fn key_event(&mut self, key: &UiKeyEvent) -> Result<FrameInputOutcome, UiError> {
+        self.catch_up_after_reset()?;
         let mut outcome = FrameInputOutcome::default();
         self.current_modifiers = key.modifiers;
         let focused_captures_modifiers = self
@@ -4481,6 +4521,7 @@ impl UnifiedUiEngine {
 
     /// Deliver committed printable text or IME text to the currently focused widget (`M8.1`).
     pub fn text_input_event(&mut self, text: &str) -> Result<FrameInputOutcome, UiError> {
+        self.catch_up_after_reset()?;
         let mut outcome = FrameInputOutcome::default();
         if text.is_empty() {
             return Ok(outcome);
@@ -5178,6 +5219,23 @@ impl UnifiedUiEngine {
             .unwrap_or(true)
     }
 
+    /// Whether `id` belongs to a layer without room. A `z_layer` of its own is drawn elsewhere.
+    fn is_in_collapsed_layer(&self, id: &InstanceId) -> bool {
+        for id in self.ancestor_chain(id) {
+            if self.collapsed_layers.contains(&id.author_id) {
+                return true;
+            }
+            let props = self.resolved_props.get(&id);
+            let layer = props.and_then(|p| p.get("z_layer"));
+            if layer.is_some_and(
+                |v| !matches!(v, TypedValue::Enum(s) | TypedValue::String(s) if s == "normal"),
+            ) {
+                return false;
+            }
+        }
+        false
+    }
+
     fn deepest_container_at(&self, x: f32, y: f32) -> Option<InstanceId> {
         let mut found: Option<InstanceId> = None;
         for id in self.id_to_node_index.keys() {
@@ -5185,6 +5243,7 @@ impl UnifiedUiEngine {
                 if r.contains(x, y)
                     && self.is_hit_author_live(&id.author_id)
                     && self.takes_pointer_events(id)
+                    && !self.is_in_collapsed_layer(id)
                 {
                     found = Some(id.clone());
                 }
@@ -5645,6 +5704,7 @@ impl UnifiedUiEngine {
         overlay: &mut PaintLayerBuffers,
         unclipped_children: &mut IndexSet<(String, String)>,
         composite_hidden: &mut IndexSet<String>,
+        collapsed_layers: &mut IndexSet<String>,
         uses_time_materials: &mut bool,
         has_spinners: &mut bool,
     ) {
@@ -6314,6 +6374,7 @@ impl UnifiedUiEngine {
                             overlay,
                             unclipped_children,
                             composite_hidden,
+                            collapsed_layers,
                             uses_time_materials,
                             has_spinners,
                         );
@@ -6364,6 +6425,7 @@ impl UnifiedUiEngine {
                     overlay,
                     unclipped_children,
                     composite_hidden,
+                    collapsed_layers,
                     uses_time_materials,
                     has_spinners,
                 );
@@ -6373,6 +6435,7 @@ impl UnifiedUiEngine {
 
         if needs_layer && !rect.is_positive() {
             // Nothing of a layer without room is drawn: nothing of it can be hit.
+            collapsed_layers.insert(inst_id.author_id.clone());
             (self_hit_shape, self_query_shape, self_drop_shape) = (None, None, None);
             child_buf = PaintLayerBuffers::default();
             for (_, run) in ordered_composite.iter_mut().flatten() {

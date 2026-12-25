@@ -2762,3 +2762,148 @@ fn g122_hovering_a_long_scrolled_text_does_not_measure_all_of_it() {
         assert!(measured < 300 || new, "{step}: {measured}");
     }
 }
+
+#[test]
+fn g89_a_release_without_a_button_ends_every_gesture() {
+    let aul = "use Studio\nColumn #root:\n  Button #b text=\"b\" w=100 h=40 -> go";
+    for (blank, on_button) in [
+        (PointerButton::Right, PointerButton::Left),
+        (PointerButton::Left, PointerButton::Right),
+    ] {
+        let mut app = App::new().load_aul(aul).into_headless().expect("headless");
+        app.frame(300.0, 200.0).expect("frame");
+        down(&mut app, blank, 30.0, 150.0);
+        down(&mut app, on_button, 30.0, 20.0);
+        up(&mut app, PointerButton::None, 30.0, 20.0);
+        let late = app.session.engine.tick_gestures(1_000_000);
+        assert!(late.is_empty(), "{late:?}");
+    }
+    // The button that went down on a widget and has it captured is not the left one.
+    let mut app = takes_app("pointerdown", PointerButton::Right, "");
+    down(&mut app, PointerButton::Left, 30.0, 20.0);
+    down(&mut app, PointerButton::Right, 30.0, 20.0);
+    up(&mut app, PointerButton::None, 30.0, 20.0);
+    let late = app.session.engine.tick_gestures(1_000_000);
+    assert!(late.is_empty(), "{late:?}");
+}
+
+/// Takes the pointer with the first button and lets go of it with the second.
+struct HandsOver {
+    takes: PointerButton,
+    lets_go: Option<PointerButton>,
+}
+
+impl axiom_ui::WidgetPaintProvider for HandsOver {
+    fn emit_display_cmds(
+        &self,
+        _rect: Rect,
+        _props: &indexmap::IndexMap<String, axiom_ui::TypedValue>,
+        _state: &indexmap::IndexMap<String, axiom_ui::TypedValue>,
+        _out: &mut Vec<DisplayCmd>,
+    ) {
+    }
+
+    fn on_pointer_event(
+        &self,
+        ctx: &mut axiom_ui::WidgetEventCtx<'_>,
+        kind: &str,
+        button: PointerButton,
+        _x: f32,
+        _y: f32,
+    ) -> bool {
+        if kind == "pointerdown" && button == self.takes {
+            ctx.request_capture = Some(true);
+        } else if kind == "pointerdown" && Some(button) == self.lets_go {
+            ctx.request_capture = Some(false);
+        }
+        false
+    }
+}
+
+#[test]
+fn g89_a_capture_handed_to_the_parent_goes_by_the_button_that_did_it() {
+    let child = HandsOver {
+        takes: PointerButton::Right,
+        lets_go: Some(PointerButton::Left),
+    };
+    let parent = HandsOver {
+        takes: PointerButton::Left,
+        lets_go: None,
+    };
+    let mut app = App::new()
+        .register_widget("Inner", std::sync::Arc::new(child))
+        .register_widget("Outer", std::sync::Arc::new(parent))
+        .load_aul("use Studio\nColumn #root:\n  Outer #o w=200 h=100:\n    Inner #i w=100 h=40")
+        .into_headless()
+        .expect("headless");
+    app.frame(400.0, 200.0).expect("frame");
+    let owner = |app: &HeadlessApp| {
+        let owner = app.session.engine.instances.capture_owner(1, 1);
+        owner.map(|id| id.author_id.clone())
+    };
+    down(&mut app, PointerButton::Right, 30.0, 20.0);
+    assert_eq!(owner(&app).as_deref(), Some("i"));
+    down(&mut app, PointerButton::Left, 30.0, 20.0);
+    assert_eq!(owner(&app).as_deref(), Some("o"));
+    up(&mut app, PointerButton::Right, 30.0, 20.0);
+    assert_eq!(owner(&app).as_deref(), Some("o"));
+    up(&mut app, PointerButton::Left, 30.0, 20.0);
+    assert_eq!(owner(&app), None);
+}
+
+#[test]
+fn g89_a_press_elsewhere_disarms_a_drag_whose_release_was_lost() {
+    let aul = "use Studio\nColumn #root:\n  Box #d hit draggable=true drag_kind=\"x\" drag_payload=\"p\" w=100 h=40";
+    let mut app = App::new().load_aul(aul).into_headless().expect("headless");
+    app.frame(300.0, 200.0).expect("frame");
+    down(&mut app, PointerButton::Left, 30.0, 20.0);
+    down(&mut app, PointerButton::Left, 30.0, 150.0);
+    mv(&mut app, 80.0, 150.0);
+    assert!(app.session.take_active_drag(1).is_none());
+}
+
+#[test]
+fn g92_an_undo_right_after_a_reset_stays_in_the_document_shown_now() {
+    use axiom_ui::TypedValue;
+    let mut app = App::new()
+        .load_aul("use Studio\nColumn #root:\n  TextArea #f <-> v doc_id=@doc w=200 h=60")
+        .state("v", "a")
+        .state("tab", "a")
+        .into_headless()
+        .expect("headless");
+    let reactive = &mut app.session.engine.reactive;
+    reactive.define_computed("doc", vec!["tab".into()], |deps| {
+        let tab = deps[0].as_str().unwrap_or_default();
+        Ok(TypedValue::String(format!("doc-{tab}")))
+    });
+    app.frame(300.0, 100.0).expect("frame");
+    app.click(150.0, 15.0).expect("focus");
+    app.type_text("!").expect("type");
+    app.set_state("tab", "b");
+    app.set_state("v", "b");
+    assert!(app.session.reset_edit_state(1, "f"));
+    let ctrl = KeyModifiers {
+        ctrl: true,
+        ..KeyModifiers::default()
+    };
+    let undo = UiKeyEvent::press("z").with_modifiers(ctrl);
+    app.session.key_event(&undo).expect("undo");
+    assert_eq!(app.state_str("v"), Some("b"));
+    // The host still has to show the new document.
+    assert!(app.session.needs_repaint());
+}
+
+#[test]
+fn g94_a_field_in_a_layer_without_room_takes_no_wheel() {
+    let text = "line|".repeat(60).replace('|', "\\n");
+    for (w, takes) in [(0, false), (150, true)] {
+        let aul = format!(
+            "use Studio\nOverlay #root:\n  Box w={w} h=100 opacity=0.5:\n    TextArea #f text=\"{text}\" w=120 h=100"
+        );
+        let mut app = App::new().load_aul(aul).into_headless().expect("headless");
+        app.frame(300.0, 200.0).expect("frame");
+        app.wheel(20.0, 20.0, 0.0, -50.0).expect("wheel");
+        let scrolled = widget_state(&app, "f", "scroll_y").unwrap_or(0.0);
+        assert_eq!(scrolled > 0.0, takes, "w={w} scrolled {scrolled}");
+    }
+}

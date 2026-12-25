@@ -441,6 +441,33 @@ fn snapped_round_rect(shape: &Shape, transform: Affine2D, grow: f32) -> Option<V
     Some(pts)
 }
 
+/// Whether opposite sides of a simple outline come closer to each other than `width` somewhere.
+/// Always false for a convex one, which is only that thin at its corners.
+fn has_thinner_part(pts: &[[f32; 2]], outwards: f32, width: f32) -> bool {
+    let n = pts.len();
+    let turn = |i: usize| cross2(pts[(i + n - 1) % n], pts[i], pts[(i + 1) % n]) * outwards;
+    if (0..n).all(|i| turn(i) >= -1e-4) {
+        return false;
+    }
+    let outside = |i: usize| normal(pts[i], pts[(i + 1) % n]).map(|v| v * outwards);
+    (0..n).any(|i| {
+        let (p, n0, n1) = (pts[i], outside((i + n - 1) % n), outside(i));
+        (0..n).filter(|&j| j != i && (j + 1) % n != i).any(|j| {
+            let (a, b, facing) = (pts[j], pts[(j + 1) % n], outside(j));
+            let ab = [b[0] - a[0], b[1] - a[1]];
+            let along = ((p[0] - a[0]) * ab[0] + (p[1] - a[1]) * ab[1])
+                / (ab[0] * ab[0] + ab[1] * ab[1]).max(1e-12);
+            let along = along.clamp(0.0, 1.0);
+            let to = [a[0] + ab[0] * along - p[0], a[1] + ab[1] * along - p[1]];
+            to[0].hypot(to[1]) < width
+                && [n0, n1].iter().any(|side| {
+                    side[0] * facing[0] + side[1] * facing[1] < -0.5
+                        && side[0] * to[0] + side[1] * to[1] < 0.0
+                })
+        })
+    })
+}
+
 /// Fill a closed outline given in device pixels.
 fn fill_outline_aa(
     mut pts: Vec<[f32; 2]>,
@@ -463,8 +490,11 @@ fn fill_outline_aa(
     }
     let outwards = if area >= 0.0 { 1.0 } else { -1.0 };
     let area = area.abs() * 0.5;
-    if area < 1e-4 {
+    // Something thinner than a pixel has no solid inside: fade it by the part it covers.
+    let inset = (area / around).min(HALF_BAND);
+    if area < 1e-4 || has_thinner_part(&pts, outwards, inset * 1.9) {
         // Lobes of an outline that crosses itself can cancel out: those have no outside to fade to.
+        // The two sides of a part much thinner than the rest would change places.
         let double_area = |t: &[usize; 3]| cross2(pts[t[0]], pts[t[1]], pts[t[2]]).abs();
         let triangles = ear_clip_polygon(&pts);
         if triangles.iter().map(double_area).sum::<f32>() > 1e-2 {
@@ -478,8 +508,6 @@ fn fill_outline_aa(
         }
         return;
     }
-    // Something thinner than a pixel has no solid inside: fade it by the part it covers.
-    let inset = (area / around).min(HALF_BAND);
     let strength = 4.0 * inset / (2.0 * inset + 1.0);
 
     let base = verts.len() as u32;
