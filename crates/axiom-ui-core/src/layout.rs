@@ -513,6 +513,10 @@ fn resolve_dim(len: Length, avail: f32, min_v: f32, max_v: f32) -> Option<f32> {
     Some(resolved.clamp(min_v, max_v.max(min_v)))
 }
 
+/// `LayoutStyle::algorithm` of a text that is cut off with an ellipsis: as wide as its lines would be
+/// if it wrapped, so that it leaves room for its neighbours, but one line high.
+pub(crate) const CUT_OFF_LINE: &str = "cut_off_line";
+
 fn measure_node(
     node: &LayoutNode,
     constraints: Constraints,
@@ -542,7 +546,14 @@ fn measure_node(
             // The lines break at the width the text ends up with, so `max_w` counts too.
             let widest = inner_max_w.min((s.max_width - pad_h).max(0.0));
             let wrap_w = widest.is_finite().then_some(widest);
-            measurer.measure_text_weighted(txt, fam, sz, node.text_weight, wrap_w)
+            let measure =
+                |wrap_w| measurer.measure_text_weighted(txt, fam, sz, node.text_weight, wrap_w);
+            let (w, h) = measure(wrap_w);
+            if s.algorithm == CUT_OFF_LINE {
+                (w, measure(None).1)
+            } else {
+                (w, h)
+            }
         } else {
             (0.0, 0.0)
         };
@@ -679,7 +690,8 @@ fn fit_heights(
         // broke them and the container does not go by it.
         let widest = resolve_dim(s.width, width, s.min_width, s.max_width).unwrap_or(s.max_width);
         let fits = width + 0.01 >= measured_w && width <= widest + 0.01;
-        if explicit_h.is_some() || node.intrinsic_size.is_some() || fits {
+        let one_line = node.intrinsic_size.is_some() || s.algorithm == CUT_OFF_LINE;
+        if explicit_h.is_some() || one_line || fits {
             return measured_h;
         }
         let Some((ref txt, ref fam, sz)) = node.text else {
@@ -913,13 +925,14 @@ fn measure_flex_wrap(node: &LayoutNode, max_w: f32, child_sizes: &[(f32, f32)]) 
     let mut max_line_w = 0.0f32;
     let mut total_h = 0.0f32;
     let mut lines = 0usize;
+    let mut line_empty = true;
 
     for (c, &(cw, ch)) in node.children.iter().zip(child_sizes) {
         if !c.style.visible {
             continue;
         }
-        let need_w = if line_w > 0.0 { line_w + gap + cw } else { cw };
-        if line_w > 0.0 && need_w > limit + 0.5 {
+        let need_w = if line_empty { cw } else { line_w + gap + cw };
+        if !line_empty && need_w > limit + 0.5 {
             max_line_w = max_line_w.max(line_w);
             total_h += line_h;
             lines += 1;
@@ -929,8 +942,9 @@ fn measure_flex_wrap(node: &LayoutNode, max_w: f32, child_sizes: &[(f32, f32)]) 
             line_w = need_w;
             line_h = line_h.max(ch);
         }
+        line_empty = false;
     }
-    if line_w > 0.0 || line_h > 0.0 {
+    if !line_empty {
         max_line_w = max_line_w.max(line_w);
         total_h += line_h;
         lines += 1;

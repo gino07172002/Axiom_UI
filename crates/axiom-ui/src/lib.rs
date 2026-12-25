@@ -1902,14 +1902,15 @@ impl UiSession {
 
     /// Cancel active presses, captures, gestures, and IME preedit on `surface_id` (e.g. window blur or mouse capture).
     pub fn cancel_pointer_on_surface(&mut self, surface_id: u64) {
-        self.ensure_surface_engine(surface_id)
-            .cancel_surface_interactions(surface_id);
         let [x, y] = self
             .surface_cursors
             .get(&surface_id)
             .copied()
             .unwrap_or(self.cursor_pos);
+        // While it still has its capture: the widget must hear that its drag is over.
         let _ = self.pointer_event(surface_id, "pointercancel", PointerButton::None, x, y);
+        self.ensure_surface_engine(surface_id)
+            .cancel_surface_interactions(surface_id);
     }
 
     pub fn pointer_event(

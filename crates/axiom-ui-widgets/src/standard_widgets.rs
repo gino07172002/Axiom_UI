@@ -2389,7 +2389,8 @@ struct TextAreaView<'a> {
     lines: Vec<(usize, usize, usize, bool)>,
     /// Offsets of the shown part, never past the end of the text.
     scroll: [f32; 2],
-    longest: std::cell::OnceCell<f32>,
+    /// Width of the longest line and its row.
+    longest: std::cell::OnceCell<(f32, usize)>,
     composing: Option<ComposingLine>,
     measurer: &'a dyn TextMeasurer,
 }
@@ -2444,7 +2445,8 @@ impl<'a> TextAreaView<'a> {
         let x = stored(&TextAreaWidget::scroll_x_key(props), "scroll_x");
         let y = stored(&TextAreaWidget::scroll_key(props), "scroll_y");
         if x > 0.0 {
-            view.scroll[0] = if view.reaches(x) {
+            let known_row = state.get("__longest_row").and_then(TypedValue::as_f64);
+            view.scroll[0] = if view.reaches(x, known_row.map(|row| row as usize)) {
                 x
             } else {
                 x.min(view.max_scroll(0))
@@ -2476,17 +2478,22 @@ impl<'a> TextAreaView<'a> {
         self.composing = Some(line);
     }
 
-    /// Whether the text can be scrolled sideways as far as `x`, going by its line with the most bytes:
-    /// that saves measuring all of them. `false` when that line does not tell.
-    fn reaches(&self, x: f32) -> bool {
+    /// Whether the text can be scrolled sideways as far as `x`, going by the row that was the longest
+    /// one and the row with the most bytes: that saves measuring all of them. `false` when these two
+    /// do not tell.
+    fn reaches(&self, x: f32, known_row: Option<usize>) -> bool {
         if self.wrap {
             return false;
         }
-        let most_bytes = self.lines.iter().max_by_key(|&&(_, s, e, _)| e - s);
-        most_bytes.is_some_and(|&(_, s, e, _)| {
-            let w = self.line_w(s, e);
-            w > self.code_w() && x <= w - self.code_w() + Self::SPACE_AT_END
-        })
+        let most_bytes = || self.lines.iter().max_by_key(|&&(_, s, e, _)| e - s);
+        let known = known_row.and_then(|row| self.lines.get(row));
+        known
+            .into_iter()
+            .chain(std::iter::once_with(most_bytes).flatten())
+            .any(|&(_, s, e, _)| {
+                let w = self.line_w(s, e);
+                w > self.code_w() && x <= w - self.code_w() + Self::SPACE_AT_END
+            })
     }
 
     fn line_w(&self, start: usize, end: usize) -> f32 {
@@ -2504,12 +2511,17 @@ impl<'a> TextAreaView<'a> {
     }
 
     fn longest(&self) -> f32 {
-        *self.longest.get_or_init(|| {
-            self.lines
-                .iter()
-                .map(|&(_, s, e, _)| self.line_w(s, e))
-                .fold(0.0, f32::max)
-        })
+        let measure = || {
+            let mut longest = (0.0, 0);
+            for (row, &(_, s, e, _)) in self.lines.iter().enumerate() {
+                let w = self.line_w(s, e);
+                if w > longest.0 {
+                    longest = (w, row);
+                }
+            }
+            longest
+        };
+        self.longest.get_or_init(measure).0
     }
 
     /// How far the text can be scrolled along `axis` (0 across, 1 down).
@@ -3823,8 +3835,19 @@ impl WidgetPaintProvider for TextAreaWidget {
                 ctx.state.shift_remove("__hover_tooltip");
                 return false;
             }
-            let text = Self::current_text(ctx.props, ctx.state);
-            let view = Self::view(ctx, &text);
+            let (text, caret) = if preedit.is_empty() {
+                (Self::current_text(ctx.props, ctx.state), 0)
+            } else {
+                let (text, caret, _) = Self::sync_from_props(ctx);
+                (text, caret)
+            };
+            let mut view = Self::view(ctx, &text);
+            view.compose(caret, preedit);
+            if let Some((_, row)) = view.longest.get() {
+                // The next move finds it at once.
+                ctx.state
+                    .insert("__longest_row".into(), TypedValue::Int(*row as i64));
+            }
             let mut found_msg: Option<String> = None;
             if y >= ctx.rect.y + TextAreaView::PAD_Y && x >= ctx.rect.x + TextAreaView::GUTTER_W {
                 if let Some(&(li, seg_start, seg_end, _)) = view.lines.get(view.row_at(y)) {

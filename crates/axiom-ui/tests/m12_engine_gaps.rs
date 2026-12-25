@@ -324,6 +324,64 @@ Column #root:
 }
 
 #[test]
+fn g89_a_drop_leaves_what_another_button_holds() {
+    let aul = r#"
+use Studio
+Row #root:
+  DragsOnRight #d w=100 h=100
+  Panel #slot hit drop_target=true drop_accept="asset" w=80 h=60
+  Slider #s <-> v min=0 max=100 w=200 h=30
+"#;
+    let mut app = App::new()
+        .register_widget("DragsOnRight", std::sync::Arc::new(DragsOnRight))
+        .load_aul(aul)
+        .state("v", 0.0)
+        .into_headless()
+        .expect("headless");
+    app.frame(500.0, 200.0).expect("frame");
+    let s = app.layout_rect("s").expect("s");
+    down(&mut app, PointerButton::Right, 30.0, 30.0);
+    mv(&mut app, 60.0, 30.0);
+    assert!(app.active_drag().is_some());
+    down(&mut app, PointerButton::Left, s.x + 50.0, 15.0);
+    mv(&mut app, 140.0, 30.0);
+    let out = app
+        .session
+        .pointer_event(1, "pointerup", PointerButton::Right, 140.0, 30.0)
+        .expect("pointerup");
+    assert!(matches!(
+        out.drag_drop_events.as_slice(),
+        [axiom_ui::DragDropEvent::Drop { .. }]
+    ));
+    // Below the slider: only its capture brings the move there.
+    mv(&mut app, s.x + 150.0, 150.0);
+    let v = app.state_f64("v").expect("v");
+    assert!(v > 60.0, "{v}");
+    up(&mut app, PointerButton::Left, s.x + 150.0, 150.0);
+    mv(&mut app, s.x + 20.0, 15.0);
+    assert_eq!(app.state_f64("v"), Some(v));
+}
+
+#[test]
+fn g89_a_pointer_of_another_surface_leaves_a_captured_field_alone() {
+    let mut app = input_app("hello world", 220);
+    let r = app.layout_rect("f").expect("f");
+    let y = r.y + 15.0;
+    let engine = &mut app.session.engine;
+    let mut send = |surface, kind, button, x| {
+        engine
+            .pointer_event_ex(surface, 1, kind, button, x, y, 0)
+            .expect(kind);
+    };
+    send(1, "pointerdown", PointerButton::Left, r.x + 8.0);
+    send(2, "pointermove", PointerButton::None, r.x + 60.0);
+    send(2, "pointerup", PointerButton::Left, r.x + 60.0);
+    send(1, "pointermove", PointerButton::None, r.right() + 50.0);
+    send(1, "pointerup", PointerButton::Left, r.right() + 50.0);
+    assert_eq!(copied(&mut app).as_deref(), Some("hello world"));
+}
+
+#[test]
 fn g89_a_disabled_part_of_a_card_leaves_its_click_alone() {
     let aul = r#"
 use Studio
@@ -750,6 +808,42 @@ fn g91_text_cut_off_with_an_ellipsis_stays_one_line_high() {
 }
 
 #[test]
+fn g91_a_text_that_is_cut_off_leaves_room_for_its_neighbour() {
+    let aul = r#"
+use Studio
+Column #root align=start:
+  Row #r w=200 align=start:
+    Text #label "wwwwwwwwwwww mmmmmmmmmm" truncate=true pad=0
+    Button #ok "ok" w=60 h=24
+"#;
+    let mut app = App::new().load_aul(aul).into_headless().expect("headless");
+    app.frame(200.0, 100.0).expect("frame");
+    let (label, ok) = (app.layout_rect("label"), app.layout_rect("ok"));
+    let (label, ok) = (label.expect("label"), ok.expect("ok"));
+    assert!(ok.right() <= 200.5, "{label:?} {ok:?}");
+    let fonts: &FontSystem = app.session.fonts.as_ref();
+    let (_, one) = fonts.measure_text("w", "sans", 14.0, None);
+    assert!(label.h < one * 1.5, "{label:?}");
+}
+
+#[test]
+fn g91_a_box_without_width_counts_in_a_wrapping_row() {
+    let aul = r#"
+use Studio
+Column #root gap=0:
+  WrapRow #r w=200 gap=10:
+    Box #a w=0 h=30
+    Box #b w=195 h=30
+  Box #next w=200 h=20
+"#;
+    let mut app = App::new().load_aul(aul).into_headless().expect("headless");
+    app.frame(300.0, 300.0).expect("frame");
+    let b = app.layout_rect("b").expect("b");
+    let next = app.layout_rect("next").expect("next");
+    assert!(next.y >= b.bottom() - 0.01, "{b:?} {next:?}");
+}
+
+#[test]
 fn g91_a_wrapping_row_in_a_narrow_cell_reserves_the_lines_it_breaks_into() {
     for w in ["w=100", ""] {
         let aul = format!(
@@ -883,6 +977,26 @@ Overlay #root w=300 h=200:
         app.wheel(20.0, 10.0, 0.0, -50.0).expect("wheel");
         let y = app.scroll_offset("list").map_or(0.0, |(_, y)| y);
         assert_eq!(y, at, "{events} {inner}");
+    }
+}
+
+#[test]
+fn g93_the_wheel_does_not_scroll_a_hidden_field() {
+    let aul = r#"
+use Studio
+Overlay #root w=300 h=200:
+  TextArea #t <-> v visible=@on w=300 h=160
+"#;
+    for on in [true, false] {
+        let mut app = App::new()
+            .load_aul(aul)
+            .state("v", code(60))
+            .state("on", on)
+            .into_headless()
+            .expect("headless");
+        app.frame(300.0, 200.0).expect("frame");
+        app.wheel(100.0, 50.0, 0.0, -80.0).expect("wheel");
+        assert_eq!(scroll_y(&app) > 0.0, on);
     }
 }
 
@@ -1482,13 +1596,64 @@ fn g122_shift_arrows_still_select_after_a_drag() {
     assert_eq!(copied(&mut app).as_deref(), Some("one"));
 }
 
+fn mono(app: &HeadlessApp, text: &str) -> f32 {
+    let fonts: &FontSystem = app.session.fonts.as_ref();
+    fonts.cursor_x_for_byte(text, text.len(), "monospace", 13.0, 400)
+}
+
+#[test]
+fn g122_a_hint_is_found_where_it_is_painted_while_composing() {
+    use axiom_ui::TypedValue;
+    let text = "0123456789012345678901234567890123456789";
+    let mut hint = indexmap::IndexMap::new();
+    for (key, at) in [("line", 0), ("col", 15), ("end_col", 17)] {
+        hint.insert(key.to_string(), TypedValue::Int(at));
+    }
+    hint.insert("message".to_string(), TypedValue::String("here".into()));
+    let mut app = App::new()
+        .load_aul(
+            "use Studio\nColumn #root pad=10:\n  TextArea #t <-> v diagnostics=@hints w=300 h=160",
+        )
+        .state("v", text)
+        .state("hints", TypedValue::List(vec![TypedValue::Record(hint)]))
+        .into_headless()
+        .expect("headless");
+    app.frame(500.0, 300.0).expect("frame");
+    let r = app.layout_rect("t").expect("t");
+    let y = r.y + 8.0 + LINE_H * 0.5;
+    let digit = mono(&app, "0");
+    app.click(r.x + 54.0 + 20.0 * digit, y).expect("click");
+    let preedit = "a rather long composition";
+    app.session.ime_preedit(1, preedit, None);
+    let dl = app.frame(500.0, 300.0).expect("frame");
+    let mut lines = Vec::new();
+    caret_lines(&dl.commands, None, &mut lines);
+    let caret = lines.last().expect("caret").0.x;
+    let text_x = caret - mono(&app, &format!("{}{preedit}", &text[..20]));
+    assert!(text_x < r.x + 50.0, "the composition scrolls: {text_x}");
+    mv(&mut app, text_x + 16.0 * digit, y);
+    app.step_ms(900.0, 500.0, 300.0).expect("wait");
+    let shown = app.session.engine.active_tooltip();
+    assert_eq!(shown.as_deref(), Some("here"));
+}
+
+#[test]
+fn g122_a_field_lets_go_of_its_bar_when_the_window_loses_the_pointer() {
+    let mut app = area_app(&code(60), "");
+    let r = app.layout_rect("t").expect("t");
+    down(&mut app, PointerButton::Left, r.right() - 5.0, r.y + 6.0);
+    mv(&mut app, r.right() + 80.0, r.y + 40.0);
+    let held = scroll_y(&app);
+    assert!(held > 0.0);
+    app.session.cancel_pointer_on_surface(1);
+    down(&mut app, PointerButton::Right, r.x + 100.0, r.y + 60.0);
+    mv(&mut app, r.x + 100.0, r.y + 100.0);
+    assert_eq!(scroll_y(&app), held);
+}
+
 #[test]
 fn g122_a_click_while_composing_goes_by_what_is_painted() {
     let text = "0123456789012345678901234567890123456789";
-    let mono = |app: &HeadlessApp, text: &str| {
-        let fonts: &FontSystem = app.session.fonts.as_ref();
-        fonts.cursor_x_for_byte(text, text.len(), "monospace", 13.0, 400)
-    };
     // The long composition scrolls the text; the third click is behind the composed text.
     for (preedit, digits_from_composition, expected) in [
         ("a rather long composition", -3, 17),
@@ -1549,14 +1714,15 @@ fn g122_a_field_disabled_while_its_bar_is_held_lets_go_of_it() {
     assert_eq!(scroll_y(&app), held);
 }
 
-/// Counts what is measured. Every character is 8 wide.
+/// Counts what is measured. A `W` is 16 wide, every other character 8.
 #[derive(Default)]
 struct Counting(std::sync::atomic::AtomicUsize);
 
 impl TextMeasurer for Counting {
     fn measure_text(&self, text: &str, _: &str, size: f32, _: Option<f32>) -> (f32, f32) {
         self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        (text.chars().count() as f32 * 8.0, size)
+        let widths = text.chars().map(|c| if c == 'W' { 16.0 } else { 8.0 });
+        (widths.sum(), size)
     }
 }
 
@@ -1568,19 +1734,25 @@ fn g122_hovering_a_long_scrolled_text_does_not_measure_all_of_it() {
     axiom_ui_widgets::register_standard_widgets(&mut registry);
     let area = registry.get("TextArea").expect("TextArea");
     let measurer = Counting::default();
-    let text: Vec<String> = (0..5000).map(|i| format!("{i:0>90}")).collect();
+    let mut text: Vec<String> = (0..5000).map(|i| format!("{i:0>90}")).collect();
     let mut props = indexmap::IndexMap::new();
     props.insert("value".to_string(), TypedValue::String(text.join("\n")));
     let mut hint = indexmap::IndexMap::new();
     hint.insert("line".to_string(), TypedValue::Int(1));
     hint.insert("message".to_string(), TypedValue::String("here".into()));
     let with_hint = TypedValue::List(vec![TypedValue::Record(hint)]);
-    for diagnostics in [None, Some(with_hint)] {
-        if let Some(list) = diagnostics {
-            props.insert("diagnostics".into(), list);
+    // The longest line has fewer bytes than the others in the end, and is scrolled to.
+    text.insert(3000, "W".repeat(60));
+    let wide = TypedValue::String(text.join("\n"));
+    let mut state = indexmap::IndexMap::new();
+    for (step, scroll) in [60.0, 60.0, 740.0, 740.0].into_iter().enumerate() {
+        if step == 1 {
+            props.insert("diagnostics".into(), with_hint.clone());
         }
-        let mut state = indexmap::IndexMap::new();
-        state.insert("scroll_x".to_string(), TypedValue::Float(60.0));
+        if step == 2 {
+            props.insert("value".into(), wide.clone());
+        }
+        state.insert("scroll_x".to_string(), TypedValue::Float(scroll));
         let rect = Rect::new(0.0, 0.0, 300.0, 200.0);
         let mut ctx = axiom_ui::WidgetEventCtx {
             author_id: "t",
@@ -1614,6 +1786,7 @@ fn g122_hovering_a_long_scrolled_text_does_not_measure_all_of_it() {
         measurer.0.store(0, std::sync::atomic::Ordering::Relaxed);
         area.on_pointer_event(&mut ctx, "pointermove", PointerButton::None, 100.0, 50.0);
         let measured = measurer.0.load(std::sync::atomic::Ordering::Relaxed);
-        assert!(measured < 300, "{measured}");
+        // The first move over the new text has to look for its longest line.
+        assert!(measured < 300 || step == 2, "{step}: {measured}");
     }
 }

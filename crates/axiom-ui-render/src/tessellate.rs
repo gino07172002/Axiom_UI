@@ -198,7 +198,7 @@ fn paint_gradient(
         .chain(grad.stops.iter().map(|s| s.offset))
         .collect();
     cuts.sort_by(f32::total_cmp);
-    // What is closer is never as wide as the 1/256 pixel a GPU places corners by.
+    // What is closer is thinner than the 1/256 pixel a GPU places corners by, up to 3900 pixels.
     cuts.dedup_by(|b, a| *b - *a < 1e-6);
     cuts.push(f32::INFINITY);
 

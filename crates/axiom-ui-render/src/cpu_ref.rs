@@ -491,10 +491,9 @@ impl<'a> CpuReferenceRenderer<'a> {
                     y2,
                     stroke,
                 } => {
-                    self.raster_segment(
+                    self.raster_path(
                         canvas,
-                        [*x1, *y1],
-                        [*x2, *y2],
+                        &[[*x1, *y1], [*x2, *y2]],
                         stroke.color,
                         stroke.width,
                         world,
@@ -752,22 +751,12 @@ impl<'a> CpuReferenceRenderer<'a> {
         if width <= 0.0 || color.a == 0 {
             return;
         }
-        let pts = shape.to_polygon_points(48);
+        let mut pts = shape.to_polygon_points(48);
         if pts.len() < 2 {
             return;
         }
-        for i in 0..pts.len() {
-            self.raster_segment(
-                canvas,
-                pts[i],
-                pts[(i + 1) % pts.len()],
-                color,
-                width,
-                world,
-                clips,
-                antialias,
-            );
-        }
+        pts.push(pts[0]);
+        self.raster_path(canvas, &pts, color, width, world, clips, antialias);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -785,64 +774,74 @@ impl<'a> CpuReferenceRenderer<'a> {
         clips: &[ClipEntry],
     ) {
         let steps = 40usize;
-        let mut prev = None;
-        for i in 0..=steps {
-            let t = i as f32 / steps as f32;
-            let a = (start_deg + (end_deg - start_deg) * t).to_radians();
-            let cur = [cx + r * a.cos(), cy + r * a.sin()];
-            if let Some(p) = prev {
-                self.raster_segment(canvas, p, cur, color, width, world, clips, true);
-            }
-            prev = Some(cur);
-        }
+        let pts: Vec<[f32; 2]> = (0..=steps)
+            .map(|i| {
+                let t = i as f32 / steps as f32;
+                let a = (start_deg + (end_deg - start_deg) * t).to_radians();
+                [cx + r * a.cos(), cy + r * a.sin()]
+            })
+            .collect();
+        self.raster_path(canvas, &pts, color, width, world, clips, true);
     }
 
+    /// Stroke the line through `pts`. Every pixel is painted once, also where two segments meet.
     #[allow(clippy::too_many_arguments)]
-    fn raster_segment(
+    fn raster_path(
         &self,
         canvas: &mut FloatCanvas,
-        a: [f32; 2],
-        b: [f32; 2],
+        pts: &[[f32; 2]],
         color: Color,
         width: f32,
         world: Affine2D,
         clips: &[ClipEntry],
         antialias: bool,
     ) {
-        let wa = world.transform_point(a);
-        let wb = world.transform_point(b);
+        let pts: Vec<[f32; 2]> = pts.iter().map(|p| world.transform_point(*p)).collect();
         let scale_est = world.determinant().abs().sqrt().max(0.5);
         let half = (width * scale_est * 0.5).max(0.5);
-        let min_x = (wa[0].min(wb[0]) - half - 1.0).floor().max(0.0) as u32;
-        let min_y = (wa[1].min(wb[1]) - half - 1.0).floor().max(0.0) as u32;
-        let max_x = ((wa[0].max(wb[0]) + half + 1.0).ceil() as u32).min(canvas.width);
-        let max_y = ((wa[1].max(wb[1]) + half + 1.0).ceil() as u32).min(canvas.height);
-
-        let dx = wb[0] - wa[0];
-        let dy = wb[1] - wa[1];
-        let len2 = dx * dx + dy * dy;
-
-        for y in min_y..max_y {
-            for x in min_x..max_x {
-                let px = x as f32 + 0.5;
-                let py = y as f32 + 0.5;
-                if !in_clips(clips, px, py) {
-                    continue;
+        let size = [canvas.width, canvas.height];
+        // Pixels that the line from `a` to `b` can reach along `axis`.
+        let reached = |a: [f32; 2], b: [f32; 2], axis: usize| {
+            let from = (a[axis].min(b[axis]) - half - 1.0).floor().max(0.0) as u32;
+            let to = (a[axis].max(b[axis]) + half + 1.0).ceil() as u32;
+            from..to.min(size[axis])
+        };
+        let corner = |pick: fn(f32, f32) -> f32| {
+            let first = pts.first().copied().unwrap_or_default();
+            pts.iter()
+                .fold(first, |c, p| [pick(c[0], p[0]), pick(c[1], p[1])])
+        };
+        let (least, most) = (corner(f32::min), corner(f32::max));
+        let (columns, rows) = (reached(least, most, 0), reached(least, most, 1));
+        let line_len = columns.len();
+        let mut coverage = vec![0.0f32; line_len * rows.len()];
+        for ends in pts.windows(2) {
+            let (a, b) = (ends[0], ends[1]);
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let len2 = dx * dx + dy * dy;
+            for y in reached(a, b, 1) {
+                for x in reached(a, b, 0) {
+                    let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                    let t = if len2 > 1e-6 {
+                        (((px - a[0]) * dx + (py - a[1]) * dy) / len2).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let dist = (px - a[0] - dx * t).hypot(py - a[1] - dy * t);
+                    let cov = if antialias {
+                        (half + 0.5 - dist).clamp(0.0, 1.0)
+                    } else {
+                        f32::from(u8::from(dist <= half))
+                    };
+                    let at = (y - rows.start) as usize * line_len + (x - columns.start) as usize;
+                    coverage[at] = coverage[at].max(cov);
                 }
-                let t = if len2 > 1e-6 {
-                    (((px - wa[0]) * dx + (py - wa[1]) * dy) / len2).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                let cx = wa[0] + dx * t;
-                let cy = wa[1] + dy * t;
-                let dist = (px - cx).hypot(py - cy);
-                let cov = if antialias {
-                    (half + 0.5 - dist).clamp(0.0, 1.0)
-                } else {
-                    f32::from(u8::from(dist <= half))
-                };
-                if cov > 0.0 {
+            }
+        }
+        let mut coverage = coverage.into_iter();
+        for y in rows {
+            for (x, cov) in columns.clone().zip(&mut coverage) {
+                if cov > 0.0 && in_clips(clips, x as f32 + 0.5, y as f32 + 0.5) {
                     let src = canvas.to_working(color, cov);
                     canvas.blend_pixel(x, y, src, BlendMode::SourceOver);
                 }

@@ -3252,9 +3252,16 @@ impl UnifiedUiEngine {
                     self.dirty_paint = true;
                     if !is_self_drop {
                         outcome.consumed = true;
+                        let owner = self.instances.capture_owner(surface_id, pointer_id);
+                        let still_held = owner.filter(|_| !ends_capture).cloned();
                         self.clear_pressed(pointer);
-                        self.instances
-                            .release_capture_on_surface(surface_id, pointer_id);
+                        if let Some(owner) = still_held {
+                            // By another button than the one that dragged.
+                            self.pressed.insert(owner);
+                        } else {
+                            self.instances
+                                .release_capture_on_surface(surface_id, pointer_id);
+                        }
                         outcome.write_proposals = self.commit_and_sync_writes();
                         return Ok(outcome);
                     }
@@ -4954,7 +4961,10 @@ impl UnifiedUiEngine {
         let mut found: Option<InstanceId> = None;
         for id in self.id_to_node_index.keys() {
             if let Some(r) = self.layout.rects.get(&id.author_id) {
-                if r.contains(x, y) && self.takes_pointer_events(id) {
+                if r.contains(x, y)
+                    && self.is_hit_author_live(&id.author_id)
+                    && self.takes_pointer_events(id)
+                {
                     found = Some(id.clone());
                 }
             }
@@ -5375,15 +5385,11 @@ impl UnifiedUiEngine {
             }
         });
 
-        // Text cut off with an ellipsis is one line high in any width.
         let truncate =
             props.is_some_and(|p| matches!(p.get("truncate"), Some(TypedValue::Bool(true))));
-        let intrinsic_size = match (&text, intrinsic_size) {
-            (Some((txt, fam, size)), None) if truncate && node.children.is_empty() => {
-                Some(measurer.measure_text_weighted(txt, fam, *size, text_weight, None))
-            }
-            (_, size) => size,
-        };
+        if truncate && node.children.is_empty() {
+            style.algorithm = crate::layout::CUT_OFF_LINE.into();
+        }
 
         let mut children = Vec::with_capacity(node.children.len());
         if style.visible && !collapsible_collapsed {

@@ -339,9 +339,23 @@ fn a_translucent_outline_has_no_beads_and_a_gradient_fades_to_its_own_colour() {
     {
         st.color = Color::rgba(255, 255, 255, 128);
     }
-    let img = b.draw(vec![cmd], 1.0);
-    let top = reds(&img).into_iter().flatten().max().unwrap();
-    assert!((126..=130).contains(&top), "blended once: {top}");
+    let place = |x, y| DisplayCmd::Group {
+        matrix: Affine2D::translate(x, y),
+        children: vec![cmd.clone()],
+    };
+    for (x, y) in [(0.0, 0.0), (0.7, 0.5)] {
+        let img = b.draw(vec![place(x, y)], 1.0);
+        let dl = Bench::list(vec![place(x, y)], ColorProfile::SrgbCompatibility);
+        let cpu = CpuReferenceRenderer::new(&b.fonts)
+            .render(&dl)
+            .expect("cpu");
+        // The reference starts from a transparent picture: its alpha is what it blended.
+        let cpu_top = (0..64 * 64).map(|i| cpu.pixel(i % 64, i / 64)[3]).max();
+        let top = reds(&img).into_iter().flatten().max();
+        for top in [top, cpu_top] {
+            assert!(top.is_some_and(|t| (126..=130).contains(&t)), "{top:?}");
+        }
+    }
 
     let img = b.draw(
         vec![DisplayCmd::DrawGeometry {
