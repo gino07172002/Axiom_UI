@@ -675,8 +675,10 @@ fn fit_heights(
     let inner_w = (width - s.padding.horizontal()).max(0.0);
     let pad_v = s.padding.vertical();
     let content_h = if node.children.is_empty() {
-        // As wide as its longest line or wider: the lines break where they did.
-        if explicit_h.is_some() || node.intrinsic_size.is_some() || width + 0.01 >= measured_w {
+        // As wide as its longest line or wider: the lines break where they did, unless `max_w` broke
+        // them and the container does not go by it.
+        let fits = width + 0.01 >= measured_w && width <= s.max_width + 0.01;
+        if explicit_h.is_some() || node.intrinsic_size.is_some() || fits {
             return measured_h;
         }
         let Some((ref txt, ref fam, sz)) = node.text else {

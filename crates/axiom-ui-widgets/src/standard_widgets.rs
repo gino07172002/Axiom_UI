@@ -1695,35 +1695,53 @@ impl InputWidget {
         text: &str,
         measurer: &dyn TextMeasurer,
     ) -> f32 {
-        let stored = state
-            .get("scroll_x")
-            .and_then(TypedValue::as_f64)
-            .unwrap_or(0.0) as f32;
-        if stored <= 0.0 {
+        let number = |key: &str| state.get(key).and_then(TypedValue::as_f64);
+        let stored = number("scroll_x").unwrap_or(0.0) as f32;
+        let view_w = (rect.w - 2.0 * Self::PAD).max(1.0);
+        // The offset was chosen for another width of the field: go to the caret again.
+        let resized = number("__scroll_view_w").is_some_and(|w| (w as f32 - view_w).abs() > 0.01);
+        if stored <= 0.0 && !resized {
             return 0.0;
         }
         let (fam, size) = Self::font(props);
-        let width = measurer.cursor_x_for_byte(text, text.len(), fam, size, 400);
-        stored.min((width - (rect.w - 2.0 * Self::PAD).max(1.0)).max(0.0))
+        let x_of = |byte| measurer.cursor_x_for_byte(text, byte, fam, size, 400);
+        let scroll = stored.clamp(0.0, (x_of(text.len()) - view_w).max(0.0));
+        match number("caret") {
+            Some(caret) if resized => {
+                scroll_to_caret(scroll, x_of(clamp_boundary(text, caret as usize)), view_w)
+            }
+            _ => scroll,
+        }
     }
 
-    /// [`Self::scroll_x`] while `preedit` is composed at `caret`: its end stays in view.
-    fn composing_scroll_x(
+    fn store_scroll(ctx: &mut WidgetEventCtx<'_>, scroll: f32) {
+        let view_w = (ctx.rect.w - 2.0 * Self::PAD).max(1.0);
+        for (key, value) in [("scroll_x", scroll), ("__scroll_view_w", view_w)] {
+            ctx.state
+                .insert(key.into(), TypedValue::Float(value as f64));
+        }
+    }
+
+    /// Scroll offset ([`Self::scroll_x`]) and caret (from the start of the text) while `preedit` is
+    /// composed at `caret`: its end is the caret and stays in view.
+    fn composing_caret(
         rect: Rect,
         props: &IndexMap<String, TypedValue>,
         state: &IndexMap<String, TypedValue>,
         (text, caret): (&str, usize),
         preedit: &str,
         measurer: &dyn TextMeasurer,
-    ) -> f32 {
+    ) -> (f32, f32) {
         let scroll = Self::scroll_x(rect, props, state, text, measurer);
-        if preedit.is_empty() {
-            return scroll;
-        }
         let (fam, size) = Self::font(props);
+        if preedit.is_empty() {
+            let caret_x = measurer.cursor_x_for_byte(text, caret, fam, size, 400);
+            return (scroll, caret_x);
+        }
         let shown = format!("{}{preedit}{}", &text[..caret], &text[caret..]);
         let end_x = measurer.cursor_x_for_byte(&shown, caret + preedit.len(), fam, size, 400);
-        scroll_to_caret(scroll, end_x, rect.w - 2.0 * Self::PAD)
+        let scroll = scroll_to_caret(scroll, end_x, rect.w - 2.0 * Self::PAD);
+        (scroll, end_x)
     }
 
     fn follow_caret(ctx: &mut WidgetEventCtx<'_>, text: &str, caret: usize) {
@@ -1733,11 +1751,13 @@ impl InputWidget {
             .cursor_x_for_byte(text, caret, fam, size, 400);
         let scroll = Self::scroll_x(ctx.rect, ctx.props, ctx.state, text, ctx.text_measurer);
         let next = scroll_to_caret(scroll, caret_x, ctx.rect.w - 2.0 * Self::PAD);
-        ctx.state
-            .insert("scroll_x".into(), TypedValue::Float(next as f64));
+        Self::store_scroll(ctx, next);
     }
 
-    fn place_caret(ctx: &mut WidgetEventCtx<'_>, caret: usize, select: bool) {
+    /// Put the caret at `caret` without moving the text.
+    fn place_caret(ctx: &mut WidgetEventCtx<'_>, text: &str, caret: usize, select: bool) {
+        let scroll = Self::scroll_x(ctx.rect, ctx.props, ctx.state, text, ctx.text_measurer);
+        Self::store_scroll(ctx, scroll);
         ctx.state
             .insert("caret".into(), TypedValue::Int(caret as i64));
         if !select {
@@ -1748,7 +1768,7 @@ impl InputWidget {
     }
 
     fn move_caret(ctx: &mut WidgetEventCtx<'_>, text: &str, caret: usize, select: bool) {
-        Self::place_caret(ctx, caret, select);
+        Self::place_caret(ctx, text, caret, select);
         Self::follow_caret(ctx, text, caret);
     }
 
@@ -1923,11 +1943,9 @@ impl WidgetPaintProvider for InputWidget {
                 .map(|n| n as usize)
                 .unwrap_or(text.len()),
         );
-        let (fam, size) = Self::font(props);
-        let scroll =
-            Self::composing_scroll_x(rect, props, state, (&text, caret), preedit, measurer);
-        let cx =
-            rect.x + Self::PAD + measurer.cursor_x_for_byte(&text, caret, fam, size, 400) - scroll;
+        let (scroll, caret_x) =
+            Self::composing_caret(rect, props, state, (&text, caret), preedit, measurer);
+        let cx = rect.x + Self::PAD + caret_x - scroll;
         Some(Rect::new(
             cx.max(rect.x).min(rect.right() - 4.0),
             rect.y + 4.0,
@@ -2012,7 +2030,7 @@ impl WidgetPaintProvider for InputWidget {
         } else {
             text.clone()
         };
-        let scroll = Self::composing_scroll_x(
+        let (scroll, caret_x) = Self::composing_caret(
             ctx.rect,
             ctx.props,
             ctx.state,
@@ -2071,15 +2089,7 @@ impl WidgetPaintProvider for InputWidget {
         }
 
         if ctx.focused {
-            let caret_byte_in_display = caret + ctx.ime_preedit.len();
-            let caret_x = tx
-                + ctx.text_measurer.cursor_x_for_byte(
-                    &display_str,
-                    caret_byte_in_display,
-                    fam,
-                    size,
-                    400,
-                );
+            let caret_x = tx + caret_x;
             if !ctx.ime_preedit.is_empty() {
                 let px0 = tx
                     + ctx
@@ -2133,7 +2143,7 @@ impl WidgetPaintProvider for InputWidget {
             "pointerdown" if button == PointerButton::Left => {
                 let (text, _, _) = Self::sync_from_props(ctx);
                 let caret = Self::byte_at(ctx, &text, x);
-                Self::place_caret(ctx, caret, false);
+                Self::place_caret(ctx, &text, caret, false);
                 ctx.state
                     .insert("__selecting".into(), TypedValue::Bool(true));
                 ctx.request_capture = Some(true);
@@ -2142,7 +2152,7 @@ impl WidgetPaintProvider for InputWidget {
             "pointermove" if ctx.pressed && ctx.state.contains_key("__selecting") => {
                 let (text, _, _) = Self::sync_from_props(ctx);
                 let caret = Self::byte_at(ctx, &text, x);
-                Self::place_caret(ctx, caret, true);
+                Self::place_caret(ctx, &text, caret, true);
                 // Only a pointer past the edge scrolls: the text under it stays put otherwise.
                 if x < ctx.rect.x + Self::PAD || x > ctx.rect.right() - Self::PAD {
                     Self::follow_caret(ctx, &text, caret);
@@ -2175,6 +2185,7 @@ impl WidgetPaintProvider for InputWidget {
             "caret",
             "sel_anchor",
             "scroll_x",
+            "__scroll_view_w",
             "__selecting",
         ] {
             state.shift_remove(key);

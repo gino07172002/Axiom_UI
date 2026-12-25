@@ -185,6 +185,90 @@ Row #root:
     assert!(app.active_drag().is_none());
 }
 
+#[test]
+fn g89_a_press_of_another_pointer_leaves_a_drag_and_a_capture_alone() {
+    let aul = r#"
+use Studio
+Row #root:
+  DragsOnRight #d w=100 h=100
+  Panel #card hit draggable=true w=80 h=60
+  Panel #slot hit drop_target=true drop_accept="asset" w=80 h=60
+  Slider #s <-> v min=0 max=100 w=100 h=30
+"#;
+    let mut app = App::new()
+        .register_widget("DragsOnRight", std::sync::Arc::new(DragsOnRight))
+        .load_aul(aul)
+        .state("v", 0.0)
+        .into_headless()
+        .expect("headless");
+    app.frame(500.0, 200.0).expect("frame");
+    let send = |app: &mut HeadlessApp, pointer, kind, button, x, y| {
+        app.session
+            .engine
+            .pointer_event_ex(1, pointer, kind, button, x, y, 0)
+            .expect(kind)
+    };
+    send(&mut app, 1, "pointerdown", PointerButton::Right, 30.0, 30.0);
+    send(&mut app, 1, "pointermove", PointerButton::None, 60.0, 30.0);
+    send(&mut app, 2, "pointerdown", PointerButton::Left, 120.0, 30.0);
+    send(&mut app, 1, "pointermove", PointerButton::None, 200.0, 30.0);
+    let out = send(&mut app, 1, "pointerup", PointerButton::Right, 200.0, 30.0);
+    assert!(
+        out.drag_drop_events.iter().any(
+            |e| matches!(e, axiom_ui::DragDropEvent::Drop { target_id, .. } if target_id == "slot")
+        ),
+        "{:?}",
+        out.drag_drop_events
+    );
+    send(&mut app, 2, "pointerup", PointerButton::Left, 120.0, 30.0);
+    // A cancelled pointer lets go of its own things only.
+    down(&mut app, PointerButton::Left, 280.0, 15.0);
+    send(&mut app, 2, "pointermove", PointerButton::None, 120.0, 30.0);
+    send(
+        &mut app,
+        2,
+        "pointercancel",
+        PointerButton::None,
+        120.0,
+        30.0,
+    );
+    mv(&mut app, 340.0, 15.0);
+    let v = app.state_f64("v").expect("v");
+    assert!(v > 60.0, "{v}");
+}
+
+/// Starts its drag with the right button.
+struct DragsOnRight;
+
+impl axiom_ui::WidgetPaintProvider for DragsOnRight {
+    fn emit_display_cmds(
+        &self,
+        _rect: Rect,
+        _props: &indexmap::IndexMap<String, axiom_ui::TypedValue>,
+        _state: &indexmap::IndexMap<String, axiom_ui::TypedValue>,
+        _out: &mut Vec<DisplayCmd>,
+    ) {
+    }
+
+    fn on_pointer_event(
+        &self,
+        ctx: &mut axiom_ui::WidgetEventCtx<'_>,
+        kind: &str,
+        button: PointerButton,
+        _x: f32,
+        _y: f32,
+    ) -> bool {
+        if kind == "pointerdown" && button == PointerButton::Right {
+            ctx.start_drag = Some(axiom_ui::DragPayload {
+                kind: "asset".into(),
+                data: "a".into(),
+                label: "a".into(),
+            });
+        }
+        true
+    }
+}
+
 /// Asks for its drag while the pointer moves, as a widget with its own threshold does.
 struct DragsOnMove;
 
@@ -361,6 +445,36 @@ fn g91_text_with_a_largest_width_breaks_at_that_width() {
     let below = app.layout_rect("below").expect("below");
     assert!(t.h > one * 1.7, "{t:?}");
     assert!(below.y + 0.01 >= t.bottom(), "{below:?} {t:?}");
+    // A track that is wider than `max_w` is used in full: one line, and no room for a second one.
+    let aul = aul
+        .replace("cols=2", "cols=[240px,120px]")
+        .replace("w=240", "w=360");
+    let mut app = App::new().load_aul(aul).into_headless().expect("headless");
+    app.frame(400.0, 200.0).expect("frame");
+    let t = app.layout_rect("t").expect("t");
+    assert!(t.w > 200.0 && t.h < one * 1.7, "{t:?}");
+}
+
+#[test]
+fn g91_the_layout_follows_a_bound_truncate_and_weight() {
+    let aul = "use Studio\nColumn #root:\n  Text #t \"some words that need more lines\" w=100 truncate=@short weight=@weight\n  Row:\n    Text #r \"some words\" weight=@weight";
+    let mut app = App::new()
+        .load_aul(aul)
+        .state("short", true)
+        .state("weight", 400.0)
+        .into_headless()
+        .expect("headless");
+    app.frame(400.0, 200.0).expect("frame");
+    let one = app.layout_rect("t").expect("t").h;
+    let thin = app.layout_rect("r").expect("r").w;
+    app.set_state("short", false);
+    app.frame(400.0, 200.0).expect("frame");
+    let t = app.layout_rect("t").expect("t").h;
+    assert!(t > one * 1.7, "{one} {t}");
+    app.set_state("weight", 700.0);
+    app.frame(400.0, 200.0).expect("frame");
+    let bold = app.layout_rect("r").expect("r").w;
+    assert!(bold > thin + 0.5, "{thin} {bold}");
 }
 
 #[test]
@@ -725,7 +839,40 @@ fn g96_the_ime_rect_follows_a_long_composition() {
     app.session.ime_preedit(1, "a long composition here", None);
     let after = app.ime_cursor_area().expect("area");
     assert!(before.x > r.x + 7.0);
-    assert!(after.x < before.x && after.x >= r.x, "{before:?} {after:?}");
+    let dl = app.frame(500.0, 200.0).expect("frame");
+    let mut lines = Vec::new();
+    caret_lines(&dl.commands, None, &mut lines);
+    let painted = lines.last().expect("caret").0.x;
+    assert!((after.x - painted).abs() < 4.5, "{after:?} {painted}");
+    assert!(after.x > before.x + 30.0, "{before:?} {after:?}");
+}
+
+#[test]
+fn g96_the_caret_stays_in_view_when_the_field_gets_narrower() {
+    let aul = "use Studio\nRow #root:\n  Input #f <-> v fill h=30";
+    for text in ["0123456789".repeat(12), "0123456789".repeat(4)] {
+        for by_key in [true, false] {
+            let mut app = App::new()
+                .load_aul(aul)
+                .state("v", text.as_str())
+                .into_headless()
+                .expect("headless");
+            app.frame(500.0, 100.0).expect("frame");
+            app.click(250.0, 15.0).expect("focus");
+            if by_key {
+                app.shortcut("End").expect("end");
+            }
+            for w in [500.0, 180.0, 90.0, 400.0] {
+                assert!(caret_seen(&mut app, w, 100.0), "{w} {by_key}");
+            }
+            // Clicking goes by what is painted.
+            app.frame(120.0, 100.0).expect("frame");
+            let at = app.ime_cursor_area().expect("area").x;
+            app.click(at + 1.0, 15.0).expect("click");
+            let again = app.ime_cursor_area().expect("area").x;
+            assert!((at - again).abs() < 0.6, "{at} {again} {by_key}");
+        }
+    }
 }
 
 #[test]

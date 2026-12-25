@@ -186,6 +186,8 @@ struct DragCandidate {
     source_author_id: String,
     payload: DragPayload,
     start_pos: [f32; 2],
+    /// Button that ends it.
+    button: PointerButton,
 }
 
 /// Mutable interaction context delivered to `WidgetPaintProvider` event hooks (`M8.1`, `M8.5`, `M10b`).
@@ -627,7 +629,7 @@ pub struct UnifiedUiEngine {
     active_press_chains: IndexMap<(u64, u32, PointerButton), Vec<InstanceId>>,
     /// Button that took each `(surface_id, pointer_id)` capture: only its release ends it (`G-89`).
     capture_buttons: IndexMap<(u64, u32), PointerButton>,
-    /// Button that started `drag_candidate` / `active_drag`.
+    /// Button that ends `active_drag`.
     drag_button: PointerButton,
     id_to_node_index: IndexMap<InstanceId, Vec<usize>>,
     author_to_instance_id: IndexMap<String, InstanceId>,
@@ -815,6 +817,14 @@ impl UnifiedUiEngine {
         self.active_press_chains
             .keys()
             .any(|(sid, pid, _)| (*sid, *pid) == (surface_id, pointer_id))
+    }
+
+    /// Nothing is pressed any more, except what other pointers have captured.
+    fn clear_pressed(&mut self, pointer: (u64, u32)) {
+        let (instances, held) = (&self.instances, self.pressed.len());
+        self.pressed
+            .retain(|id| instances.is_captured_by_other(pointer, id));
+        self.dirty_paint |= self.pressed.len() != held;
     }
 
     /// The button this pointer's capture goes by, or else the one it holds (the left one first).
@@ -2995,7 +3005,6 @@ impl UnifiedUiEngine {
         } else {
             button
         };
-        let ends_drag = names_no_button || button == self.drag_button;
         let ends_capture = names_no_button
             || self
                 .capture_buttons
@@ -3073,6 +3082,7 @@ impl UnifiedUiEngine {
                     && (x - cand.start_pos[0]).hypot(y - cand.start_pos[1]) >= 5.0
                 {
                     self.drag_candidate = None;
+                    self.drag_button = cand.button;
                     let (ht, hr, is_hole, acc) = self.resolve_drop_target_at(
                         x,
                         y,
@@ -3130,15 +3140,15 @@ impl UnifiedUiEngine {
                 }
             }
         } else if kind == "pointerup" {
-            if self
-                .drag_candidate
-                .as_ref()
-                .is_some_and(|c| (c.surface_id, c.pointer_id) == pointer && ends_drag)
-            {
+            if self.drag_candidate.as_ref().is_some_and(|c| {
+                (c.surface_id, c.pointer_id) == pointer && (names_no_button || button == c.button)
+            }) {
                 self.drag_candidate = None;
             }
             if let Some(drag) = self.active_drag.take() {
-                if (drag.surface_id, drag.pointer_id) == pointer && ends_drag {
+                if (drag.surface_id, drag.pointer_id) == pointer
+                    && (names_no_button || button == self.drag_button)
+                {
                     let is_self_drop = hit_at_point
                         .as_ref()
                         .is_some_and(|h| h.author_id == drag.source_author_id);
@@ -3207,7 +3217,7 @@ impl UnifiedUiEngine {
                     self.dirty_paint = true;
                     if !is_self_drop {
                         outcome.consumed = true;
-                        self.pressed.clear();
+                        self.clear_pressed(pointer);
                         self.instances
                             .release_capture_on_surface(surface_id, pointer_id);
                         outcome.write_proposals = self.commit_and_sync_writes();
@@ -3261,12 +3271,7 @@ impl UnifiedUiEngine {
                     self.dirty_paint = true;
                 }
             } else if kind == "pointerup" || kind == "pointercancel" {
-                if !self.pressed.is_empty() {
-                    let instances = &self.instances;
-                    self.pressed
-                        .retain(|id| instances.is_captured_by_other(pointer, id));
-                    self.dirty_paint = true;
-                }
+                self.clear_pressed(pointer);
                 self.instances
                     .release_capture_on_surface(surface_id, pointer_id);
                 if kind == "pointercancel" {
@@ -3371,10 +3376,7 @@ impl UnifiedUiEngine {
                 }
             }
             "pointercancel" => {
-                if !self.pressed.is_empty() {
-                    self.pressed.clear();
-                    self.dirty_paint = true;
-                }
+                self.clear_pressed(pointer);
                 self.instances
                     .release_capture_on_surface(surface_id, pointer_id);
                 self.gestures.cancel_pointer(pointer_id);
@@ -3440,7 +3442,6 @@ impl UnifiedUiEngine {
                     Some(TypedValue::Bool(true))
                 );
                 if is_draggable {
-                    self.drag_button = button;
                     let props = self.resolved_props.get(cand_id);
                     let drag_kind = props
                         .and_then(|p| p.get("drag_kind"))
@@ -3469,6 +3470,7 @@ impl UnifiedUiEngine {
                             label,
                         },
                         start_pos: [x, y],
+                        button,
                     });
                     break;
                 }
@@ -3592,7 +3594,7 @@ impl UnifiedUiEngine {
                         self.restore_focus_for_closed_overlay(&inst_id);
                     }
                     if let Some(payload) = req_drag {
-                        self.drag_button = match button {
+                        let button = match button {
                             // Asked for while moving.
                             PointerButton::None => {
                                 self.held_button(pointer).unwrap_or(PointerButton::Left)
@@ -3605,6 +3607,7 @@ impl UnifiedUiEngine {
                             source_author_id: inst_id.author_id.clone(),
                             payload,
                             start_pos: [x, y],
+                            button,
                         });
                     }
                     if let Some((menu_id, mx, my)) = req_ctx_menu {
@@ -7666,6 +7669,9 @@ const LAYOUT_KEYS: &[&str] = &[
     "font",
     "font_size",
     "font_family",
+    "weight",
+    "truncate",
+    "direction",
     "tabs",
     "options",
 ];

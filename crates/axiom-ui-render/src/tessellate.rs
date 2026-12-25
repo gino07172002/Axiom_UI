@@ -27,14 +27,19 @@ pub fn color_to_profile_rgba(c: Color, profile: ColorProfile) -> [f32; 4] {
 /// Shared linear-gradient projection honoring `angle_deg` (`0°` = +X left->right, `45°` = TL->BR,
 /// `90°` = +Y top->bottom, `180°` = right->left) used identically on CPU and GPU (`P2.7`).
 pub fn project_gradient_t(px: f32, py: f32, rect: axiom_ui_core::Rect, angle_deg: f32) -> f32 {
+    gradient_position([px, py], rect, angle_deg).clamp(0.0, 1.0)
+}
+
+/// [`project_gradient_t`] without its limits: below 0 or above 1 outside of the gradient's rect.
+fn gradient_position(p: [f32; 2], rect: axiom_ui_core::Rect, angle_deg: f32) -> f32 {
     let rad = angle_deg.to_radians();
     let ux = rad.cos();
     let uy = rad.sin();
     let cx = rect.x + rect.w * 0.5;
     let cy = rect.y + rect.h * 0.5;
     let half_span = (rect.w * 0.5 * ux.abs() + rect.h * 0.5 * uy.abs()).max(1e-4);
-    let proj = (px - cx) * ux + (py - cy) * uy;
-    (proj / (2.0 * half_span) + 0.5).clamp(0.0, 1.0)
+    let proj = (p[0] - cx) * ux + (p[1] - cy) * uy;
+    proj / (2.0 * half_span) + 0.5
 }
 
 /// Triangulate any simple polygon (convex or concave) via ear clipping.
@@ -149,7 +154,7 @@ pub fn tessellate_shape_fill(
     }
 }
 
-/// Push a multi-stop linear gradient rect/shape with vertex-interpolated colors across subdivided strips.
+/// Push a shape filled with a multi-stop linear gradient, without antialiasing.
 pub fn tessellate_gradient_fill(
     shape: &Shape,
     rect: axiom_ui_core::Rect,
@@ -159,61 +164,95 @@ pub fn tessellate_gradient_fill(
     verts: &mut Vec<UiVertex>,
     indices: &mut Vec<u32>,
 ) {
-    let sample_at = |px: f32, py: f32| -> [f32; 4] {
-        let t = project_gradient_t(px, py, rect, grad.angle_deg);
-        color_to_profile_rgba(grad.sample(t), profile)
-    };
+    let (mut v, mut i) = (Vec::new(), Vec::new());
+    tessellate_shape_fill(shape, transform, Color::WHITE, profile, &mut v, &mut i);
+    paint_gradient((&v, &i), rect, grad, transform, profile, verts, indices);
+}
 
-    // Subdivide grid inside rect if rect shape for accurate multi-stop interpolation
-    if let Shape::Rect { x, y, w, h, radius } = *shape {
-        if radius <= 0.01 {
-            let steps = 16usize;
-            let base = verts.len() as u32;
-            for iy in 0..=steps {
-                let fy = iy as f32 / steps as f32;
-                let py = y + h * fy;
-                for ix in 0..=steps {
-                    let fx = ix as f32 / steps as f32;
-                    let px = x + w * fx;
-                    let tp = transform.transform_point([px, py]);
-                    verts.push(UiVertex {
-                        pos: tp,
-                        uv: [fx, fy],
-                        color: sample_at(px, py),
-                    });
-                }
-            }
-            let row = (steps + 1) as u32;
-            for iy in 0..steps as u32 {
-                for ix in 0..steps as u32 {
-                    let i0 = base + iy * row + ix;
-                    let i1 = i0 + 1;
-                    let i2 = i0 + row;
-                    let i3 = i2 + 1;
-                    indices.extend_from_slice(&[i0, i1, i3, i0, i3, i2]);
-                }
-            }
-            return;
-        }
-    }
-
-    let pts = shape.to_polygon_points(48);
-    if pts.len() < 3 {
+/// Push the white triangles of `white` (in device pixels) in the colours of a gradient. They are cut
+/// where the colours do not run straight on, so that every stop is seen wherever the corners of the
+/// shape are.
+fn paint_gradient(
+    white: (&[UiVertex], &[u32]),
+    rect: axiom_ui_core::Rect,
+    grad: &LinearGradient,
+    transform: Affine2D,
+    profile: ColorProfile,
+    verts: &mut Vec<UiVertex>,
+    indices: &mut Vec<u32>,
+) {
+    let Some(inverse) = transform.inverse() else {
         return;
-    }
-    let base = verts.len() as u32;
-    for p in &pts {
-        let tp = transform.transform_point(*p);
-        verts.push(UiVertex {
-            pos: tp,
-            uv: [0.0, 0.0],
-            color: sample_at(p[0], p[1]),
-        });
-    }
-    for [a, b, c] in ear_clip_polygon(&pts) {
-        indices.push(base + a as u32);
-        indices.push(base + b as u32);
-        indices.push(base + c as u32);
+    };
+    // Stops are mixed in sRGB: in a linear target only short pieces come out straight.
+    let steps = match profile {
+        ColorProfile::SrgbCompatibility => 1,
+        ColorProfile::LinearPremultiplied => 16,
+    };
+    let mut cuts: Vec<f32> = (0..=steps)
+        .map(|i| i as f32 / steps as f32)
+        .chain(grad.stops.iter().map(|s| s.offset))
+        .collect();
+    cuts.sort_by(f32::total_cmp);
+    cuts.dedup_by(|b, a| *b - *a < 1e-3);
+    cuts.push(f32::INFINITY);
+
+    // Corners of a piece: position in device pixels, coverage, position along the gradient.
+    type Corner = ([f32; 2], f32, f32);
+    let mut piece: Vec<Corner> = Vec::with_capacity(8);
+    let mut before: Vec<Corner> = Vec::with_capacity(8);
+    let mut after: Vec<Corner> = Vec::with_capacity(8);
+    for triangle in white.1.as_chunks::<3>().0 {
+        piece.clear();
+        piece.extend(triangle.iter().map(|&i| {
+            let v = &white.0[i as usize];
+            let t = gradient_position(inverse.transform_point(v.pos), rect, grad.angle_deg);
+            (v.pos, v.color[3], t)
+        }));
+        let mut start = f32::NEG_INFINITY;
+        for &cut in &cuts {
+            before.clear();
+            after.clear();
+            for (k, &a) in piece.iter().enumerate() {
+                let b = piece[(k + 1) % piece.len()];
+                if a.2 <= cut {
+                    before.push(a);
+                }
+                if a.2 >= cut {
+                    after.push(a);
+                }
+                if (a.2 < cut && b.2 > cut) || (a.2 > cut && b.2 < cut) {
+                    // From the same end for both triangles of an edge, so that no gap opens.
+                    let (lo, hi) = if a.2 < b.2 { (a, b) } else { (b, a) };
+                    let f = (cut - lo.2) / (hi.2 - lo.2);
+                    let mix = |x: f32, y: f32| x + (y - x) * f;
+                    let pos = [mix(lo.0[0], hi.0[0]), mix(lo.0[1], hi.0[1])];
+                    let middle = (pos, mix(lo.1, hi.1), cut);
+                    before.push(middle);
+                    after.push(middle);
+                }
+            }
+            if before.len() >= 3 {
+                let base = verts.len() as u32;
+                verts.extend(before.iter().map(|&(pos, coverage, t)| {
+                    // Inside of the piece, for the right side of two stops at one offset.
+                    let color = grad.sample(t.clamp(start + 1e-4, cut - 1e-4));
+                    UiVertex {
+                        pos,
+                        uv: [0.0, 0.0],
+                        color: faded(color_to_profile_rgba(color, profile), coverage, profile),
+                    }
+                }));
+                for k in 2..before.len() as u32 {
+                    indices.extend_from_slice(&[base, base + k - 1, base + k]);
+                }
+            }
+            if after.len() < 3 {
+                break;
+            }
+            std::mem::swap(&mut piece, &mut after);
+            start = cut;
+        }
     }
 }
 
@@ -372,35 +411,33 @@ fn snap(edge: f32) -> f32 {
     (edge - 0.5).ceil()
 }
 
-/// A rect with round corners in device pixels, with its straight sides on whole pixels. `grow` is
-/// the distance of the outline from the rect's edge band (half the stroke width, 0 for a fill).
-fn snapped_round_rect(shape: &Shape, transform: Affine2D, grow: f32) -> Option<Shape> {
-    let Shape::Rect { x, y, w, h, radius } = *shape else {
+/// Outline of a rect with round corners in device pixels, with its straight sides on whole pixels.
+/// `grow` is how far its painted edge lies outside of the outline (half the width of a stroke, 0 for
+/// a fill).
+fn snapped_round_rect(shape: &Shape, transform: Affine2D, grow: f32) -> Option<Vec<[f32; 2]>> {
+    let Shape::Rect { x, y, w, h, .. } = *shape else {
         return None;
     };
     if !is_axis_aligned(transform) {
         return None;
     }
     let r = transform.transform_rect_bounds(axiom_ui_core::Rect::new(x, y, w, h));
-    let (left, top) = (snap(r.x - grow) + grow, snap(r.y - grow) + grow);
-    let (right, bottom) = (
-        snap(r.right() - grow) + grow,
-        snap(r.bottom() - grow) + grow,
-    );
-    Some(Shape::Rect {
-        x: left,
-        y: top,
-        w: (right - left).max(0.0),
-        h: (bottom - top).max(0.0),
-        radius: radius * transform.determinant().abs().sqrt(),
-    })
+    let place = |v: f32, from: f32, to: f32| {
+        let (start, end) = (snap(from - grow) + grow, snap(to - grow) + grow);
+        start + (v - from) * (end - start).max(0.0) / (to - from).max(1e-6)
+    };
+    let mut pts = device_points(shape, transform);
+    for p in &mut pts {
+        *p = [place(p[0], r.x, r.right()), place(p[1], r.y, r.bottom())];
+    }
+    Some(pts)
 }
 
-/// Fill a closed outline given in device pixels; `color_at` gets the outline's own points.
+/// Fill a closed outline given in device pixels.
 fn fill_outline_aa(
     mut pts: Vec<[f32; 2]>,
+    rgba: [f32; 4],
     profile: ColorProfile,
-    color_at: impl Fn([f32; 2]) -> [f32; 4],
     verts: &mut Vec<UiVertex>,
     indices: &mut Vec<u32>,
 ) {
@@ -430,7 +467,6 @@ fn fill_outline_aa(
         let p = pts[i];
         let m = miter(normal(pts[(i + n - 1) % n], p), normal(p, pts[(i + 1) % n]));
         let m = [m[0] * outwards, m[1] * outwards];
-        let rgba = color_at(p);
         verts.push(UiVertex {
             pos: [p[0] - m[0] * inset, p[1] - m[1] * inset],
             uv: [0.0, 0.0],
@@ -462,8 +498,8 @@ fn stroke_path_aa(
     mut pts: Vec<[f32; 2]>,
     closed: bool,
     half: f32,
+    rgba: [f32; 4],
     profile: ColorProfile,
-    color_at: impl Fn([f32; 2]) -> [f32; 4],
     verts: &mut Vec<UiVertex>,
     indices: &mut Vec<u32>,
 ) {
@@ -481,7 +517,7 @@ fn stroke_path_aa(
         UiVertex {
             pos,
             uv: [0.0, 0.0],
-            color: faded(color_at(pos), alpha, profile),
+            color: faded(rgba, alpha, profile),
         }
     };
 
@@ -545,27 +581,6 @@ fn device_points(shape: &Shape, transform: Affine2D) -> Vec<[f32; 2]> {
     pts
 }
 
-/// Antialiased [`tessellate_shape_fill`].
-pub fn tessellate_shape_fill_aa(
-    shape: &Shape,
-    transform: Affine2D,
-    color: Color,
-    profile: ColorProfile,
-    verts: &mut Vec<UiVertex>,
-    indices: &mut Vec<u32>,
-) {
-    let rgba = color_to_profile_rgba(color, profile);
-    fill_shape_aa(
-        shape,
-        transform,
-        profile,
-        |_| rgba,
-        verts,
-        indices,
-        |v, i| tessellate_shape_fill(shape, transform, color, profile, v, i),
-    );
-}
-
 /// Antialiased [`tessellate_gradient_fill`].
 pub fn tessellate_gradient_fill_aa(
     shape: &Shape,
@@ -576,40 +591,27 @@ pub fn tessellate_gradient_fill_aa(
     verts: &mut Vec<UiVertex>,
     indices: &mut Vec<u32>,
 ) {
-    let Some(inverse) = transform.inverse() else {
-        return;
-    };
-    let color_at = |p: [f32; 2]| {
-        let p = inverse.transform_point(p);
-        let t = project_gradient_t(p[0], p[1], rect, grad.angle_deg);
-        color_to_profile_rgba(grad.sample(t), profile)
-    };
-    fill_shape_aa(
-        shape,
-        transform,
-        profile,
-        color_at,
-        verts,
-        indices,
-        |v, i| tessellate_gradient_fill(shape, rect, grad, transform, profile, v, i),
-    );
+    let (mut v, mut i) = (Vec::new(), Vec::new());
+    tessellate_shape_fill_aa(shape, transform, Color::WHITE, profile, &mut v, &mut i);
+    paint_gradient((&v, &i), rect, grad, transform, profile, verts, indices);
 }
 
-fn fill_shape_aa(
+/// Antialiased [`tessellate_shape_fill`].
+pub fn tessellate_shape_fill_aa(
     shape: &Shape,
     transform: Affine2D,
+    color: Color,
     profile: ColorProfile,
-    color_at: impl Fn([f32; 2]) -> [f32; 4],
     verts: &mut Vec<UiVertex>,
     indices: &mut Vec<u32>,
-    hard: impl FnOnce(&mut Vec<UiVertex>, &mut Vec<u32>),
 ) {
     if shape.is_empty() {
         return;
     }
+    let rgba = color_to_profile_rgba(color, profile);
     match *shape {
         Shape::Rect { radius, .. } if radius <= 0.01 && is_axis_aligned(transform) => {
-            hard(verts, indices);
+            tessellate_shape_fill(shape, transform, color, profile, verts, indices);
         }
         // A whole turn has no straight ends: a disc, or a ring drawn as one thick circle.
         Shape::Sector {
@@ -622,21 +624,18 @@ fn fill_shape_aa(
         } if (end_deg - start_deg).abs() >= 359.99 => {
             if inner_r <= 0.01 {
                 let pts = device_points(&Shape::circle(cx, cy, outer_r), transform);
-                fill_outline_aa(pts, profile, color_at, verts, indices);
+                fill_outline_aa(pts, rgba, profile, verts, indices);
             } else {
                 let middle = Shape::circle(cx, cy, (outer_r + inner_r) * 0.5);
                 let half = device_stroke_width(outer_r - inner_r, transform) * 0.5;
                 let pts = device_points(&middle, transform);
-                stroke_path_aa(pts, true, half, profile, color_at, verts, indices);
+                stroke_path_aa(pts, true, half, rgba, profile, verts, indices);
             }
         }
         _ => {
-            let pts = match snapped_round_rect(shape, transform, 0.0) {
-                Some(r) if r.is_empty() => return,
-                Some(r) => r.to_polygon_points(48),
-                None => device_points(shape, transform),
-            };
-            fill_outline_aa(pts, profile, color_at, verts, indices);
+            let pts = snapped_round_rect(shape, transform, 0.0)
+                .unwrap_or_else(|| device_points(shape, transform));
+            fill_outline_aa(pts, rgba, profile, verts, indices);
         }
     }
 }
@@ -663,14 +662,14 @@ pub fn tessellate_shape_stroke_aa(
     let mut half = device_stroke_width(width, transform) * 0.5;
     let whole = (half * 2.0).round() * 0.5;
     let pts = match snapped_round_rect(shape, transform, whole) {
-        Some(r) => {
+        Some(pts) => {
             half = whole;
-            r.to_polygon_points(48)
+            pts
         }
         None => device_points(shape, transform),
     };
     let rgba = color_to_profile_rgba(color, profile);
-    stroke_path_aa(pts, true, half, profile, |_| rgba, verts, indices);
+    stroke_path_aa(pts, true, half, rgba, profile, verts, indices);
 }
 
 /// Antialiased straight line. Horizontal and vertical lines keep their hard edges.
@@ -695,7 +694,7 @@ pub fn tessellate_line_aa(
     if (a[0] - b[0]).abs() < 1e-3 || (a[1] - b[1]).abs() < 1e-3 {
         push_segment_quad(a, b, half, rgba, verts, indices);
     } else {
-        stroke_path_aa(vec![a, b], false, half, profile, |_| rgba, verts, indices);
+        stroke_path_aa(vec![a, b], false, half, rgba, profile, verts, indices);
     }
 }
 
@@ -728,7 +727,7 @@ pub fn tessellate_arc_stroke_aa(
         .collect();
     let half = device_stroke_width(width, transform) * 0.5;
     let rgba = color_to_profile_rgba(color, profile);
-    stroke_path_aa(pts, whole_turn, half, profile, |_| rgba, verts, indices);
+    stroke_path_aa(pts, whole_turn, half, rgba, profile, verts, indices);
 }
 
 /// Everything of one `DisplayCmd::DrawGeometry`: shadow, fill and outline, in paint order.

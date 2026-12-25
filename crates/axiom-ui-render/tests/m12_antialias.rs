@@ -132,6 +132,25 @@ fn triangle() -> Shape {
 }
 
 #[test]
+fn pictures_read_back_on_several_threads_are_not_blank() {
+    let threads: Vec<_> = (0..8)
+        .map(|_| {
+            std::thread::spawn(|| {
+                let mut b = Bench::new();
+                for i in 0..200 {
+                    let shape = Shape::rect(5.0 + (i % 7) as f32, 5.0, 40.0, 40.0);
+                    let img = b.draw(vec![fill(shape, true)], 1.0);
+                    assert_eq!(img.pixel(25, 25), [255; 4], "{i}");
+                }
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().expect("no blank picture");
+    }
+}
+
+#[test]
 fn slanted_and_curved_edges_are_smooth_and_as_large_as_they_should_be() {
     let mut b = Bench::new();
     let pi = std::f32::consts::PI;
@@ -353,6 +372,107 @@ fn a_translucent_outline_has_no_beads_and_a_gradient_fades_to_its_own_colour() {
         for x in 0..64 {
             let p = img.pixel(x, y);
             assert_eq!((p[1], p[2]), (0, 0));
+        }
+    }
+}
+
+/// Every colour of a gradient is where the reference has it, however the shape is turned or scaled.
+#[test]
+fn turned_and_scaled_shapes_look_like_the_reference() {
+    let mut b = Bench::new();
+    let stop = |offset, r, g| GradientStop {
+        offset,
+        color: Color::rgb(r, g, 0),
+    };
+    let gradient = |rect, angle_deg| PaintFill::LinearGradient {
+        rect,
+        gradient: LinearGradient {
+            angle_deg,
+            // With a hard change of colour at 0.8.
+            stops: vec![
+                stop(0.0, 255, 0),
+                stop(0.5, 0, 255),
+                stop(0.8, 255, 0),
+                stop(0.8, 0, 255),
+                stop(1.0, 0, 255),
+            ],
+        },
+    };
+    let turned = Affine2D::translate(32.0, 32.0)
+        .compose(Affine2D::trs(0.0, 0.0, 1.0, 15.0_f32.to_radians()))
+        .compose(Affine2D::translate(-32.0, -32.0));
+    let area = Rect::new(14.0, 14.0, 36.0, 36.0);
+    let low = Rect::new(2.0, 10.0, 15.0, 40.0);
+    let cases = [
+        ("turned", turned, Shape::rect(14.0, 14.0, 36.0, 36.0), area),
+        (
+            "circle",
+            Affine2D::IDENTITY,
+            Shape::circle(32.0, 32.0, 18.0),
+            area,
+        ),
+        (
+            "round",
+            Affine2D::IDENTITY,
+            Shape::rounded_rect(14.0, 14.0, 36.0, 36.0, 8.0),
+            area,
+        ),
+        ("ring", turned, sector(10.0, 0.0, 360.0), area),
+        (
+            "stretched",
+            Affine2D::scale(4.0, 1.0),
+            Shape::rounded_rect(2.0, 10.0, 12.0, 40.0, 6.0),
+            low,
+        ),
+    ];
+    for profile in [
+        ColorProfile::SrgbCompatibility,
+        ColorProfile::LinearPremultiplied,
+    ] {
+        for (what, transform, shape, rect) in &cases {
+            for antialias in [true, false] {
+                // Known limit: a closed ring without antialiasing.
+                let ring = *what == "ring" && !antialias;
+                // An 8 bit target blends in sRGB here, the reference blends linearly.
+                let blended = profile == ColorProfile::LinearPremultiplied && antialias;
+                if ring || blended {
+                    continue;
+                }
+                for angle in [0.0, 60.0] {
+                    let cmd = DisplayCmd::Group {
+                        matrix: *transform,
+                        children: vec![DisplayCmd::DrawGeometry {
+                            shape: shape.clone(),
+                            fill: Some(gradient(*rect, angle)),
+                            stroke: None,
+                            shadow: None,
+                            antialias,
+                        }],
+                    };
+                    let mut ground = fill(Shape::rect(0.0, 0.0, 64.0, 64.0), false);
+                    if let DisplayCmd::DrawGeometry { fill, .. } = &mut ground {
+                        *fill = Some(PaintFill::Solid(BG));
+                    }
+                    let dl = Bench::list(vec![ground, cmd], profile);
+                    let cpu = CpuReferenceRenderer::new(&b.fonts)
+                        .render(&dl)
+                        .expect("cpu");
+                    let gpu = b
+                        .renderer
+                        .render_offscreen_readback(&b.gpu, &dl, &b.fonts, 1.0, None)
+                        .expect("gpu")
+                        .0;
+                    let mut far = 0;
+                    for y in 0..64 {
+                        for x in 0..64 {
+                            let (c, g) = (cpu.pixel(x, y), gpu.pixel(x, y));
+                            far += usize::from((0..4).any(|i| c[i].abs_diff(g[i]) > 80));
+                        }
+                    }
+                    println!("{profile:?} {what} {antialias} {angle}: {far}");
+                    assert!(far <= 6, "{profile:?} {what} {antialias} {angle}: {far}");
+                }
+            }
         }
     }
 }

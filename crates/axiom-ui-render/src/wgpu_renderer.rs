@@ -3798,6 +3798,10 @@ impl AxiomWgpuRenderer {
         dpi_scale: f32,
         clear_color: Option<Color>,
     ) -> Result<(CpuImage, GpuFrameStats), UiError> {
+        // One at a time: with several headless devices in use at once, some drivers now and then hand
+        // back a buffer of zeros (seen on NVIDIA with Vulkan).
+        static READBACK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _alone = READBACK.lock().unwrap_or_else(|e| e.into_inner());
         let w = (list.viewport_width * dpi_scale).round().max(1.0) as u32;
         let h = (list.viewport_height * dpi_scale).round().max(1.0) as u32;
         let target = ctx.device.create_texture(&wgpu::TextureDescriptor {
