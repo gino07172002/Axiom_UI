@@ -886,10 +886,13 @@ impl UnifiedUiEngine {
 
     /// Let a text field start afresh because it now edits something else: its undo history, selection
     /// and scroll offsets are forgotten, its text stays until the bound value changes (`G-92`).
-    /// Returns `false` when there is no such widget.
+    /// Returns `false`, and forgets nothing, when there is no such widget or a computed binding has
+    /// an error: nobody can say then what the field edits.
     pub fn reset_edit_state(&mut self, author_id: &str) -> bool {
-        // The items of a repeat may be others than in the last frame. (An error is the next frame's.)
-        let _ = self.sync_repeats();
+        // The items of a repeat may be others than in the last frame.
+        if self.sync_repeats().is_err() {
+            return false;
+        }
         let Some(id) = self.instance_id_by_author(author_id) else {
             return false;
         };
@@ -900,7 +903,9 @@ impl UnifiedUiEngine {
             .and_then(|n| self.widget_registry.get(&n.kind))
             .cloned();
         let props = self.current_props(&id);
-        let (Some(provider), Some(state)) = (provider, self.instances.state_mut(&id)) else {
+        let (Some(provider), Some(props), Some(state)) =
+            (provider, props, self.instances.state_mut(&id))
+        else {
             return false;
         };
         provider.reset_edit_state(&props, state);
@@ -913,22 +918,19 @@ impl UnifiedUiEngine {
     }
 
     /// Properties of `id` by the bindings as they are now: the last frame may have seen older ones.
-    fn current_props(&mut self, id: &InstanceId) -> IndexMap<String, TypedValue> {
+    /// `None` when they cannot be resolved.
+    fn current_props(&mut self, id: &InstanceId) -> Option<IndexMap<String, TypedValue>> {
         let last = self.resolved_props.get(id).cloned().unwrap_or_default();
         let path = self.id_to_node_index.get(id).cloned();
         let node = path
             .as_ref()
             .and_then(|p| node_at_path(&self.active_root, p));
-        let (Some(node), Some(mut path)) = (node, path) else {
-            return last;
-        };
+        let (node, mut path) = (node?, path?);
         let mut alone = node.clone();
         alone.children.clear();
         // Also while it is hidden.
         alone.condition = None;
-        let Ok(bindings) = self.reactive.evaluate_all() else {
-            return last;
-        };
+        let bindings = self.reactive.evaluate_all().ok()?;
         // Without earlier values nothing starts a transition; the frame's own values come back after.
         let resolved = self.resolve_node_recursive(
             &alone,
@@ -938,8 +940,9 @@ impl UnifiedUiEngine {
             false,
             &mut ExecutionBudget::default(),
         );
-        let now = self.resolved_props.insert(id.clone(), last.clone());
-        now.filter(|_| resolved.is_ok()).unwrap_or(last)
+        let now = self.resolved_props.insert(id.clone(), last);
+        resolved.ok()?;
+        now
     }
 
     /// Whether any button of this pointer is held on this session.
@@ -1840,7 +1843,7 @@ impl UnifiedUiEngine {
         let mut released_ids: Vec<InstanceId> = Vec::new();
         self.active_press_chains
             .retain(|(sid, pid, button), chain| {
-                if (*sid, *pid) == pointer && (captured_by_it || *button == dragged_by) {
+                if (*sid, *pid) == pointer && *button == dragged_by {
                     released_ids.extend(chain.iter().cloned());
                     false
                 } else {
@@ -3474,6 +3477,9 @@ impl UnifiedUiEngine {
                     self.dirty_paint = true;
                 }
             } else if kind == "pointerdown" {
+                // Held as well, on nothing.
+                self.active_press_chains
+                    .insert((surface_id, pointer_id, button), Vec::new());
                 if self.tooltip_visible || self.hover_started_ms.is_some() {
                     self.tooltip_visible = false;
                     self.hover_started_ms = None;
@@ -4224,6 +4230,8 @@ impl UnifiedUiEngine {
                     dirty_paint: false,
                 };
                 let handled = provider.on_wheel_at(&mut wctx, x, y, eff_dx, eff_dy);
+                // No button is held for a wheel turn, so nothing would ever end a capture.
+                wctx.request_capture = None;
                 self.apply_widget_event_side_effects(
                     surface_id,
                     0,
@@ -5024,7 +5032,7 @@ impl UnifiedUiEngine {
         staged_writes.extend(wctx.write_proposals);
         if let Some(req_cap) = wctx.request_capture {
             if req_cap {
-                // One pointer at a time (a wheel turn comes as pointer 0).
+                // One pointer at a time.
                 if !self
                     .instances
                     .is_captured_by_other((surface_id, pointer_id), inst_id)
@@ -6364,7 +6372,8 @@ impl UnifiedUiEngine {
         }
 
         if needs_layer && !rect.is_positive() {
-            // Nothing of a layer without room is drawn: nothing in it can be hit.
+            // Nothing of a layer without room is drawn: nothing of it can be hit.
+            (self_hit_shape, self_query_shape, self_drop_shape) = (None, None, None);
             child_buf = PaintLayerBuffers::default();
             for (_, run) in ordered_composite.iter_mut().flatten() {
                 *run = PaintLayerBuffers::default();

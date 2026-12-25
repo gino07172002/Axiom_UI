@@ -782,6 +782,37 @@ fn g89_a_capture_goes_by_the_named_button_even_when_it_went_down_elsewhere() {
     assert!(owner(&app).is_none());
 }
 
+#[test]
+fn g89_a_button_pressed_on_nothing_can_take_a_capture_too() {
+    let mut app = takes_app("pointermove", PointerButton::Right, "");
+    down(&mut app, PointerButton::Right, 30.0, 150.0);
+    down(&mut app, PointerButton::Left, 30.0, 20.0);
+    app.session
+        .pointer_event(1, "pointermove", PointerButton::Right, 40.0, 20.0)
+        .expect("move");
+    let owner = |app: &HeadlessApp| app.session.engine.instances.capture_owner(1, 1).cloned();
+    up(&mut app, PointerButton::Left, 40.0, 20.0);
+    assert!(owner(&app).is_some(), "the right button still holds it");
+    up(&mut app, PointerButton::Right, 40.0, 20.0);
+    assert!(owner(&app).is_none());
+}
+
+#[test]
+fn g89_a_drag_handed_over_leaves_a_press_of_another_button() {
+    let aul = "use Studio\nRow #root:\n  Box #d hit draggable=true drag_kind=\"x\" drag_payload=\"p\" w=100 h=100\n  Box #m hit context_menu=\"menu\" w=100 h=100\n  ContextMenu #menu open=false options=\"One|Two\"";
+    let mut app = App::new().load_aul(aul).into_headless().expect("headless");
+    app.frame(500.0, 200.0).expect("frame");
+    down(&mut app, PointerButton::Left, 30.0, 30.0);
+    mv(&mut app, 60.0, 30.0);
+    down(&mut app, PointerButton::Right, 150.0, 30.0);
+    assert!(app.session.take_active_drag(1).is_some());
+    up(&mut app, PointerButton::Right, 150.0, 30.0);
+    let engine = &app.session.engine;
+    let menu = engine.instance_id_by_author("menu").expect("menu");
+    let open = engine.instances.state(&menu).and_then(|s| s.get("open"));
+    assert_eq!(open, Some(&axiom_ui::TypedValue::Bool(true)));
+}
+
 /// Takes the pointer when pressed and asks for it again at every wheel turn.
 struct TakesOnWheel;
 
@@ -831,6 +862,12 @@ fn g89_a_wheel_turn_does_not_take_what_a_pointer_has() {
     engine.wheel_event(1, 30.0, 20.0, 0.0, 10.0).expect("wheel");
     mv(&mut app, 70.0, 20.0);
     assert_eq!(app.state_f64("at"), Some(70.0));
+    up(&mut app, PointerButton::Left, 70.0, 20.0);
+    // Nor does it keep a later press out.
+    let engine = &mut app.session.engine;
+    engine.wheel_event(1, 30.0, 20.0, 0.0, 10.0).expect("wheel");
+    down(&mut app, PointerButton::Left, 30.0, 20.0);
+    assert_eq!(app.state_f64("at"), Some(30.0));
 }
 
 #[test]
@@ -1644,6 +1681,63 @@ fn g92_a_repeat_over_a_computed_list_follows_it() {
 }
 
 #[test]
+fn g92_nothing_is_reset_while_a_binding_has_an_error() {
+    use axiom_ui::TypedValue;
+    for repeated in [true, false] {
+        let field = "TextArea <-> v doc_id=@item.doc w=200 h=60";
+        let aul = if repeated {
+            format!("use Studio\nColumn #root:\n  for item in @fields key=item.slot:\n    {field}")
+        } else {
+            format!(
+                "use Studio\nColumn #root:\n  {}",
+                field.replace("@item.doc", "@doc")
+            )
+        };
+        let item = |doc: &str| {
+            let of = |v: &str| TypedValue::String(v.into());
+            TypedValue::List(vec![TypedValue::Record(indexmap::IndexMap::from([
+                ("slot".to_string(), of("one")),
+                ("doc".to_string(), of(doc)),
+            ]))])
+        };
+        let mut app = App::new()
+            .load_aul(aul)
+            .state("v", "")
+            .state("doc", "a")
+            .state("fields", item("a"))
+            .state("broken", false)
+            .into_headless()
+            .expect("headless");
+        let reactive = &mut app.session.engine.reactive;
+        reactive.define_computed("other", vec!["broken".into()], |deps| match deps[0] {
+            TypedValue::Bool(true) => Err(axiom_ui_core::UiError::code("broken", "for now")),
+            _ => Ok(TypedValue::Int(1)),
+        });
+        app.frame(300.0, 100.0).expect("frame");
+        app.click(150.0, 15.0).expect("focus");
+        let focus = app.session.engine.instances.focus.as_ref();
+        let id = focus.expect("focus").author_id.clone();
+        app.type_text("!").expect("type");
+        app.set_state("doc", "b");
+        app.set_state("fields", item("b"));
+        app.set_state("broken", true);
+        assert!(!app.session.reset_edit_state(1, &id), "{repeated}");
+        // The document that was shown keeps its history.
+        for (path, value) in [
+            ("doc", TypedValue::String("a".into())),
+            ("fields", item("a")),
+        ] {
+            app.set_state(path, value);
+        }
+        app.set_state("broken", false);
+        app.frame(300.0, 100.0).expect("frame");
+        app.shortcut("Ctrl+Z").expect("undo");
+        assert_eq!(app.state_str("v"), Some(""), "{repeated}");
+        assert!(app.session.reset_edit_state(1, &id));
+    }
+}
+
+#[test]
 fn g92_a_field_hidden_by_its_condition_is_reset_too() {
     let aul = "use Studio\nColumn #root:\n  TextArea #f <-> v doc_id=\"a\" w=200 h=60";
     let mut app = App::new()
@@ -1838,9 +1932,16 @@ Column #root:
 /// Every built-in kind paints without an error in any room, down to none at all.
 #[test]
 fn g94_what_a_layer_without_room_does_not_show_cannot_be_clicked() {
-    for (w, hidden) in [(0, true), (150, false)] {
+    let child = ":\n    Button #over text=\"b\" w=100 h=40 -> over";
+    let own = " #over hit_polygon=\"0,0 100,0 100,40 0,40\" bg=#ff0000 -> over";
+    for (w, layer, hidden) in [
+        (0, child, true),
+        (150, child, false),
+        (0, own, true),
+        (150, own, false),
+    ] {
         let aul = format!(
-            "use Studio\nOverlay #root:\n  Button #under text=\"a\" w=100 h=40 -> under\n  Box w={w} h=100 opacity=0.5:\n    Button #over text=\"b\" w=100 h=40 -> over"
+            "use Studio\nOverlay #root:\n  Button #under text=\"a\" w=100 h=40 -> under\n  Box w={w} h=100 opacity=0.5{layer}"
         );
         let mut app = App::new().load_aul(aul).into_headless().expect("headless");
         app.frame(300.0, 200.0).expect("frame");
@@ -2354,6 +2455,9 @@ fn g122_a_narrow_wrapped_field_shows_the_end_of_every_line() {
         (200, 13),
         (100, 32),
         (120, 24),
+        (68, 32),
+        (84, 32),
+        (88, 32),
     ] {
         let aul = format!(
             "use Studio\nColumn #root:\n  TextArea #f <-> v w={w} h=300 font={font} word_wrap=true"
