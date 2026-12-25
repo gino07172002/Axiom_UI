@@ -570,6 +570,20 @@ pub struct FrameInputOutcome {
     pub rejected_writes: Vec<(String, String)>,
 }
 
+impl FrameInputOutcome {
+    /// Add what `later` asks the host to do.
+    fn append(&mut self, later: Self) {
+        self.emitted_actions.extend(later.emitted_actions);
+        self.write_proposals.extend(later.write_proposals);
+        self.gestures.extend(later.gestures);
+        self.file_dialog_requests.extend(later.file_dialog_requests);
+        self.drag_drop_events.extend(later.drag_drop_events);
+        self.rejected_writes.extend(later.rejected_writes);
+        self.clipboard_write = later.clipboard_write.or(self.clipboard_write.take());
+        self.consumed |= later.consumed;
+    }
+}
+
 /// One unified retained UI runtime driven strictly by canonical `CompiledTemplate`s (`P1.1`, `M8.1`).
 pub struct UnifiedUiEngine {
     pub catalog: Catalog,
@@ -774,7 +788,10 @@ impl UnifiedUiEngine {
 
     /// Cancel all active presses, pointer captures, gestures, and IME preedit for a surface
     /// (called on OS focus loss or window blur, `M8.5`).
-    pub fn cancel_surface_interactions(&mut self, surface_id: u64) {
+    /// Returns what the widgets that lost a capture did about it: the host applies it like the
+    /// outcome of a pointer event.
+    pub fn cancel_surface_interactions(&mut self, surface_id: u64) -> FrameInputOutcome {
+        let mut outcome = FrameInputOutcome::default();
         let captured: Vec<u32> = self
             .instances
             .surface_capture
@@ -782,7 +799,7 @@ impl UnifiedUiEngine {
             .filter_map(|(sid, pid)| (*sid == surface_id).then_some(*pid))
             .collect();
         for pid in captured {
-            self.cancel_capture((surface_id, pid));
+            outcome.append(self.cancel_capture((surface_id, pid)));
         }
         self.active_press_chains
             .retain(|(sid, _, _), _| *sid != surface_id);
@@ -814,6 +831,7 @@ impl UnifiedUiEngine {
         let candidate = self.drag_candidate.take_if(|c| c.surface_id == surface_id);
         let drag = self.active_drag.take_if(|d| d.surface_id == surface_id);
         self.dirty_paint |= candidate.is_some() || drag.is_some();
+        outcome
     }
 
     /// Take the capture of `pointer` away. The widget that has it hears that its drag is over.
@@ -845,6 +863,8 @@ impl UnifiedUiEngine {
     /// and scroll offsets are forgotten, its text stays until the bound value changes (`G-92`).
     /// Returns `false` when there is no such widget.
     pub fn reset_edit_state(&mut self, author_id: &str) -> bool {
+        // The items of a repeat may be others than in the last frame. (An error is the next frame's.)
+        let _ = self.sync_repeats();
         let Some(id) = self.instance_id_by_author(author_id) else {
             return false;
         };
@@ -904,11 +924,16 @@ impl UnifiedUiEngine {
             .any(|(sid, pid, _)| (*sid, *pid) == (surface_id, pointer_id))
     }
 
-    /// Nothing is pressed any more, except what other pointers have captured.
+    /// Nothing is pressed any more, except what other pointers have captured or hold.
     fn clear_pressed(&mut self, pointer: (u64, u32)) {
         let (instances, held) = (&self.instances, self.pressed.len());
-        self.pressed
-            .retain(|id| instances.is_captured_by_other(pointer, id));
+        let chains = &self.active_press_chains;
+        self.pressed.retain(|id| {
+            instances.is_captured_by_other(pointer, id)
+                || chains.iter().any(|((sid, pid, _), chain)| {
+                    (*sid, *pid) != pointer && chain.first() == Some(id)
+                })
+        });
         self.dirty_paint |= self.pressed.len() != held;
     }
 
@@ -1776,6 +1801,12 @@ impl UnifiedUiEngine {
     /// Releases the source session's corresponding pointer press chain, pressed state, capture,
     /// and gesture tracker without emitting a duplicate drop event.
     pub fn take_active_drag(&mut self) -> Option<ActiveDrag> {
+        self.take_active_drag_with_outcome().map(|(drag, _)| drag)
+    }
+
+    /// [`Self::take_active_drag`] with what the widget that had the capture did when it lost it: the
+    /// host applies it like the outcome of a pointer event.
+    pub fn take_active_drag_with_outcome(&mut self) -> Option<(ActiveDrag, FrameInputOutcome)> {
         let drag = self.active_drag.take()?;
         // What another button of this pointer holds is not part of the drag.
         let pointer = (drag.surface_id, drag.pointer_id);
@@ -1814,12 +1845,14 @@ impl UnifiedUiEngine {
                 self.pressed.shift_remove(&src_id);
             }
         }
-        if captured_by_it {
-            self.cancel_capture(pointer);
-        }
+        let outcome = if captured_by_it {
+            self.cancel_capture(pointer)
+        } else {
+            FrameInputOutcome::default()
+        };
         self.gestures.cancel_pointer(drag.pointer_id);
         self.dirty_paint = true;
-        Some(drag)
+        Some((drag, outcome))
     }
 
     /// Set or clear an external drag ghost pill rendered over this overlay session (`A3`, `G-102`).
@@ -2710,6 +2743,28 @@ impl UnifiedUiEngine {
         self.sync_template_reconcile()
     }
 
+    /// Expand the repeats again when their items changed since the last time.
+    fn expand_changed_repeats(&mut self) -> Result<(), UiError> {
+        let changed = self.has_repeat_nodes
+            && (self.repeat_sources.is_empty()
+                || self.repeat_sources.iter().any(|src| {
+                    self.last_repeat_revs.get(src).copied()
+                        != Some(self.reactive.path_revision(src))
+                }));
+        if changed {
+            self.sync_template_reconcile()?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::expand_changed_repeats`] between two frames.
+    fn sync_repeats(&mut self) -> Result<(), UiError> {
+        if self.has_repeat_nodes && self.reactive.has_computed() {
+            self.last_bindings = self.reactive.evaluate_all()?;
+        }
+        self.expand_changed_repeats()
+    }
+
     fn sync_template_reconcile(&mut self) -> Result<Vec<LifecycleEvent>, UiError> {
         self.has_resolved_props_snapshot = false;
         self.composite_hidden_nodes.clear();
@@ -2875,16 +2930,7 @@ impl UnifiedUiEngine {
                 self.last_bindings = self.reactive.evaluate_all()?;
             }
             self.last_reactive_rev = reactive_rev;
-            if self.has_repeat_nodes {
-                let repeat_dirty = self.repeat_sources.is_empty()
-                    || self.repeat_sources.iter().any(|src| {
-                        self.last_repeat_revs.get(src).copied()
-                            != Some(self.reactive.path_revision(src))
-                    });
-                if repeat_dirty {
-                    let _ = self.sync_template_reconcile()?;
-                }
-            }
+            self.expand_changed_repeats()?;
         }
 
         // Paint-only fast-path (e.g. scrolling a 100k-row TableView or blinking a caret):
@@ -3913,7 +3959,10 @@ impl UnifiedUiEngine {
                 // Deliver synthetic `doubleclick` to the same target widget if it handles it (`N3`, `M10a`)
                 if let Some(path) = self.id_to_node_index.get(&target).cloned() {
                     if let Some(ir_node) = node_at_path(&self.active_root, &path).cloned() {
-                        if !is_node_disabled(&ir_node, self.resolved_props.get(&target)) {
+                        // As with every event: not while another pointer has it captured.
+                        if !is_node_disabled(&ir_node, self.resolved_props.get(&target))
+                            && !self.instances.is_captured_by_other(pointer, &target)
+                        {
                             if let Some(provider) = self.widget_registry.get(&ir_node.kind).cloned()
                             {
                                 let rect = self
@@ -4013,7 +4062,11 @@ impl UnifiedUiEngine {
             .capture_owner(surface_id, pointer_id)
             .filter(|_| !self.capture_buttons.contains_key(&pointer))
         {
-            let taken_by = if kind == "pointerdown" {
+            // The button of the event, when it is held on that widget.
+            let named = self
+                .active_press_chains
+                .get(&(surface_id, pointer_id, button));
+            let taken_by = if named.is_some_and(|chain| chain.contains(owner)) {
                 Some(button)
             } else {
                 self.held_button_on(pointer, owner)

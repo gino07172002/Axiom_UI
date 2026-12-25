@@ -676,6 +676,127 @@ fn g89_cancelling_one_surface_leaves_a_slider_of_another() {
 }
 
 #[test]
+fn g89_cancelling_one_surface_leaves_a_press_of_another_that_took_nothing_yet() {
+    let aul = "use Studio\nColumn #root:\n  Late #w w=200 h=40\n  Slider #s <-> v min=0 max=100 w=200 h=30";
+    let mut app = App::new()
+        .register_widget("Late", std::sync::Arc::new(TakesLate))
+        .load_aul(aul)
+        .state("v", 0.0)
+        .into_headless()
+        .expect("headless");
+    app.frame(400.0, 200.0).expect("frame");
+    let s = app.layout_rect("s").expect("s");
+    let engine = &mut app.session.engine;
+    let mut send = |surface, kind, x, y| {
+        engine
+            .pointer_event_ex(surface, 1, kind, PointerButton::Left, x, y, 0)
+            .expect("event");
+    };
+    send(1, "pointerdown", 30.0, 20.0);
+    send(2, "pointerdown", s.x + 20.0, s.y + 15.0);
+    app.session.engine.cancel_surface_interactions(2);
+    mv(&mut app, 40.0, 20.0);
+    let instances = &app.session.engine.instances;
+    assert!(instances.capture_owner(1, 1).is_some());
+}
+
+/// Takes the pointer in the way its name says, and tells `dragging` about it.
+struct Takes(&'static str, PointerButton);
+
+impl axiom_ui::WidgetPaintProvider for Takes {
+    fn emit_display_cmds(
+        &self,
+        _rect: Rect,
+        _props: &indexmap::IndexMap<String, axiom_ui::TypedValue>,
+        _state: &indexmap::IndexMap<String, axiom_ui::TypedValue>,
+        _out: &mut Vec<DisplayCmd>,
+    ) {
+    }
+
+    fn on_pointer_event(
+        &self,
+        ctx: &mut axiom_ui::WidgetEventCtx<'_>,
+        kind: &str,
+        button: PointerButton,
+        _x: f32,
+        _y: f32,
+    ) -> bool {
+        let mut tell = |on| {
+            let value = axiom_ui::TypedValue::Bool(on);
+            ctx.write_proposals.push(("dragging".into(), value));
+        };
+        if kind == self.0 && button == self.1 {
+            tell(true);
+            ctx.request_capture = Some(true);
+        } else if kind == "pointercancel" {
+            tell(false);
+        }
+        true
+    }
+}
+
+fn takes_app(kind: &'static str, button: PointerButton, extra: &str) -> HeadlessApp {
+    let aul = format!("use Studio\nColumn #root:\n  Takes #w <-> dragging w=200 h=40 {extra}");
+    let mut app = App::new()
+        .register_widget("Takes", std::sync::Arc::new(Takes(kind, button)))
+        .load_aul(aul)
+        .state("dragging", false)
+        .into_headless()
+        .expect("headless");
+    app.frame(400.0, 200.0).expect("frame");
+    app
+}
+
+#[test]
+fn g89_a_capture_goes_by_the_button_the_move_names() {
+    let mut app = takes_app("pointermove", PointerButton::Right, "");
+    down(&mut app, PointerButton::Left, 30.0, 20.0);
+    down(&mut app, PointerButton::Right, 30.0, 20.0);
+    app.session
+        .pointer_event(1, "pointermove", PointerButton::Right, 40.0, 20.0)
+        .expect("move");
+    let owner = |app: &HeadlessApp| app.session.engine.instances.capture_owner(1, 1).cloned();
+    assert!(owner(&app).is_some());
+    up(&mut app, PointerButton::Left, 40.0, 20.0);
+    assert!(owner(&app).is_some(), "the right button still holds it");
+    up(&mut app, PointerButton::Right, 40.0, 20.0);
+    assert!(owner(&app).is_none());
+}
+
+#[test]
+fn g89_a_double_click_does_not_take_what_another_pointer_has() {
+    let mut app = takes_app("doubleclick", PointerButton::Left, "");
+    let engine = &mut app.session.engine;
+    for (pointer, held) in [(1, false), (1, true), (2, false), (2, true)] {
+        for kind in ["pointerdown", "pointerup"] {
+            if kind == "pointerdown" || !held {
+                engine
+                    .pointer_event_ex(1, pointer, kind, PointerButton::Left, 30.0, 20.0, 10)
+                    .expect("event");
+            }
+        }
+    }
+    assert!(engine.instances.capture_owner(1, 1).is_some());
+    assert!(engine.instances.capture_owner(1, 2).is_none());
+}
+
+#[test]
+fn g89_what_a_widget_writes_when_it_loses_the_pointer_reaches_the_host() {
+    for handed_over in [true, false] {
+        let mut app = takes_app("pointerdown", PointerButton::Left, "draggable=true");
+        down(&mut app, PointerButton::Left, 30.0, 20.0);
+        assert_eq!(app.state_bool("dragging"), Some(true));
+        if handed_over {
+            mv(&mut app, 80.0, 20.0);
+            assert!(app.session.take_active_drag(1).is_some());
+        } else {
+            app.session.cancel_pointer_on_surface(1);
+        }
+        assert_eq!(app.state_bool("dragging"), Some(false), "{handed_over}");
+    }
+}
+
+#[test]
 fn g89_only_the_left_button_drags_a_slider_or_a_splitter() {
     let aul = r#"
 use Studio
@@ -1337,6 +1458,46 @@ fn reset_before_the_frame_that_shows_it(doc_id: &str) {
 }
 
 #[test]
+fn g92_a_reset_in_a_repeat_goes_by_the_item_shown_now() {
+    use axiom_ui::TypedValue;
+    let aul = "use Studio\nColumn #root:\n  for item in @items key=item.slot:\n    TextArea <-> v doc_id=@item.doc w=200 h=60";
+    let items = |doc: &str| {
+        let text = |t: &str| TypedValue::String(t.into());
+        TypedValue::List(vec![TypedValue::Record(indexmap::IndexMap::from([
+            ("slot".to_string(), text("one")),
+            ("doc".to_string(), text(doc)),
+        ]))])
+    };
+    let mut app = App::new()
+        .load_aul(aul)
+        .state("v", "")
+        .state("items", items("a"))
+        .into_headless()
+        .expect("headless");
+    app.frame(300.0, 100.0).expect("frame");
+    app.click(150.0, 15.0).expect("focus");
+    let focus = app.session.engine.instances.focus.as_ref();
+    let field = focus.expect("focus").author_id.clone();
+    for doc in ["b", "a"] {
+        app.set_state("items", items(doc));
+        app.set_state("v", doc);
+        app.frame(300.0, 100.0).expect("frame");
+        app.type_text("!").expect("type");
+    }
+    app.set_state("items", items("b"));
+    app.set_state("v", "new");
+    assert!(app.reset_edit_state(&field).expect("reset"));
+    app.frame(300.0, 100.0).expect("frame");
+    app.shortcut("Ctrl+Z").expect("undo");
+    assert_eq!(app.state_str("v"), Some("new"));
+    app.set_state("items", items("a"));
+    app.set_state("v", "a!");
+    app.frame(300.0, 100.0).expect("frame");
+    app.shortcut("Ctrl+Z").expect("undo");
+    assert_eq!(app.state_str("v"), Some("a"));
+}
+
+#[test]
 fn g92_a_field_hidden_by_its_condition_is_reset_too() {
     let aul = "use Studio\nColumn #root:\n  TextArea #f <-> v doc_id=\"a\" w=200 h=60";
     let mut app = App::new()
@@ -1755,6 +1916,23 @@ fn g96_the_caret_stays_in_view_when_the_font_changes() {
 }
 
 #[test]
+fn g96_the_caret_stays_in_view_when_the_text_is_replaced() {
+    let (wide, narrow) = ("W".repeat(40), "i".repeat(40));
+    let rest = "0123456789".repeat(12);
+    for (first, second) in [(&wide, &narrow), (&narrow, &wide)] {
+        let mut app = input_app(&format!("{first}{rest}"), 260);
+        app.click(20.0, 25.0).expect("focus");
+        app.press_key("Home").expect("home");
+        for _ in 0..40 {
+            app.shortcut("ArrowRight").expect("right");
+        }
+        assert!(caret_seen(&mut app, 500.0, 200.0));
+        app.set_state("v", format!("{second}{rest}").as_str());
+        assert!(caret_seen(&mut app, 500.0, 200.0), "{second}");
+    }
+}
+
+#[test]
 fn g96_a_click_while_composing_goes_by_what_is_painted() {
     let text = "0123456789012345";
     // In the narrow field the composition scrolls the text.
@@ -2005,6 +2183,27 @@ fn g122_the_wheel_stops_at_the_last_line_and_the_bar_can_be_dragged() {
     }
     look(&dl.commands, r, &mut seen);
     assert!(seen);
+}
+
+#[test]
+fn g122_a_narrow_wrapped_field_shows_the_end_of_every_line() {
+    for w in [82.0, 100.0, 130.0, 200.0] {
+        let aul =
+            format!("use Studio\nColumn #root:\n  TextArea #f <-> v w={w} h=300 word_wrap=true");
+        let text = "0123456789".repeat(5);
+        let mut app = App::new()
+            .load_aul(aul)
+            .state("v", text.as_str())
+            .into_headless()
+            .expect("headless");
+        app.frame(400.0, 320.0).expect("frame");
+        app.click(60.0, 14.0).expect("focus");
+        app.shortcut("Ctrl+Home").expect("start");
+        for at in 0..=text.len() {
+            assert!(caret_seen(&mut app, 400.0, 320.0), "{w}: {at}");
+            app.shortcut("ArrowRight").expect("right");
+        }
+    }
 }
 
 #[test]

@@ -1363,7 +1363,11 @@ impl UiSession {
 
     /// Take ownership of any in-flight drag started on `surface_id` for cross-session delivery (`A3`, `G-102`).
     pub fn take_active_drag(&mut self, surface_id: u64) -> Option<ActiveDrag> {
-        self.ensure_surface_engine(surface_id).take_active_drag()
+        let (drag, outcome) = self
+            .ensure_surface_engine(surface_id)
+            .take_active_drag_with_outcome()?;
+        self.process_input_outcome(&outcome);
+        Some(drag)
     }
 
     /// Set or clear an external drag ghost pill rendered over `surface_id`'s full viewport (`A3`, `G-102`).
@@ -1909,8 +1913,10 @@ impl UiSession {
             .unwrap_or(self.cursor_pos);
         // While it still has its capture: the widget must hear that its drag is over.
         let _ = self.pointer_event(surface_id, "pointercancel", PointerButton::None, x, y);
-        self.ensure_surface_engine(surface_id)
+        let outcome = self
+            .ensure_surface_engine(surface_id)
             .cancel_surface_interactions(surface_id);
+        self.process_input_outcome(&outcome);
     }
 
     pub fn pointer_event(

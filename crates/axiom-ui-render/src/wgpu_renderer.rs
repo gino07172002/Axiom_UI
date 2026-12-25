@@ -1596,6 +1596,17 @@ impl AxiomWgpuRenderer {
     fn preflight_cmds(&self, cmds: &[DisplayCmd]) -> Result<(), UiError> {
         for cmd in cmds {
             match cmd {
+                // Nothing of these is drawn, so they need nothing.
+                DisplayCmd::Clip { shape, .. } if shape.is_empty() => {}
+                DisplayCmd::Layer {
+                    bounds: Some(b), ..
+                } if !b.is_positive() => {}
+                DisplayCmd::DrawImage {
+                    src_rect, dst_rect, ..
+                }
+                | DisplayCmd::DrawExternalSurface {
+                    src_rect, dst_rect, ..
+                } if !src_rect.is_positive() || !dst_rect.is_positive() => {}
                 DisplayCmd::Group { children, .. }
                 | DisplayCmd::Clip { children, .. }
                 | DisplayCmd::Layer { children, .. } => {

@@ -784,3 +784,50 @@ fn geometry_without_extent_is_valid_and_draws_nothing() {
         assert!(dl.validate().is_err(), "{bad}");
     }
 }
+
+#[test]
+fn what_is_not_drawn_needs_no_texture() {
+    let missing = ResourceHandle::new(999, 1);
+    let image = |dst_rect| DisplayCmd::DrawImage {
+        texture: missing,
+        src_rect: Rect::new(0.0, 0.0, 16.0, 16.0),
+        dst_rect,
+        tint: Color::WHITE,
+        nine_slice: None,
+    };
+    let seen = Rect::new(0.0, 0.0, 16.0, 16.0);
+    let cmds = vec![
+        image(Rect::new(4.0, 4.0, 0.0, 16.0)),
+        DisplayCmd::DrawExternalSurface {
+            surface: missing,
+            src_rect: seen,
+            dst_rect: Rect::new(4.0, 4.0, 16.0, 0.0),
+            color_profile: ColorProfile::SrgbCompatibility,
+            sync_fence: 0,
+        },
+        DisplayCmd::Clip {
+            shape: Shape::rect(4.0, 4.0, 0.0, 16.0),
+            rule: FillRule::EvenOdd,
+            children: vec![image(seen)],
+        },
+        DisplayCmd::Layer {
+            bounds: Some(Rect::new(4.0, 4.0, 0.0, 16.0)),
+            opacity: 1.0,
+            blend: BlendMode::SourceOver,
+            mask: None,
+            filters: vec![],
+            children: vec![image(seen)],
+        },
+        DisplayCmd::DrawGeometry {
+            shape: Shape::rect(20.0, 20.0, 10.0, 10.0),
+            fill: Some(PaintFill::Solid(Color::WHITE)),
+            stroke: None,
+            shadow: None,
+            antialias: true,
+        },
+    ];
+    let mut bench = Bench::new();
+    assert_eq!(bench.draw(cmds, 1.0).pixel(25, 25)[0], 255);
+    let list = Bench::list(vec![image(seen)], ColorProfile::SrgbCompatibility);
+    assert!(bench.renderer.preflight_display_list(&list).is_err());
+}

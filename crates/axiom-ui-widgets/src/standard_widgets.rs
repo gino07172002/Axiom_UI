@@ -1711,37 +1711,38 @@ impl InputWidget {
         let stored = number("scroll_x").unwrap_or(0.0) as f32;
         let view_w = (rect.w - 2.0 * Self::PAD).max(1.0);
         let (fam, size) = Self::font(props);
-        // The offset was chosen for another width or font of the field: go to the caret again.
+        let x_of = |byte| measurer.cursor_x_for_byte(text, byte, fam, size, 400);
+        let caret_x = number("caret").map(|caret| x_of(clamp_boundary(text, caret as usize)));
+        // The offset was chosen for another width of the field, or the caret is somewhere else now
+        // (another text or font): go to the caret again.
         let differs = |key, now: f32| number(key).is_some_and(|v| (v as f32 - now).abs() > 0.01);
-        let resized = differs("__scroll_view_w", view_w)
-            || differs("__scroll_font", size)
-            || matches!(state.get("__scroll_family"), Some(TypedValue::String(f)) if f != fam);
-        if stored <= 0.0 && !resized {
+        let moved = differs("__scroll_view_w", view_w)
+            || caret_x.is_some_and(|x| differs("__scroll_caret_x", x));
+        if stored <= 0.0 && !moved {
             return 0.0;
         }
-        let x_of = |byte| measurer.cursor_x_for_byte(text, byte, fam, size, 400);
         let scroll = stored.clamp(0.0, (x_of(text.len()) - view_w).max(0.0));
-        match number("caret") {
-            Some(caret) if resized => {
-                scroll_to_caret(scroll, x_of(clamp_boundary(text, caret as usize)), view_w)
-            }
+        match caret_x {
+            Some(x) if moved => scroll_to_caret(scroll, x, view_w),
             _ => scroll,
         }
     }
 
-    fn store_scroll(ctx: &mut WidgetEventCtx<'_>, scroll: f32) {
+    /// Keep `scroll` for as long as the caret stays at `caret` in `text`.
+    fn store_scroll(ctx: &mut WidgetEventCtx<'_>, scroll: f32, text: &str, caret: usize) {
         let view_w = (ctx.rect.w - 2.0 * Self::PAD).max(1.0);
         let (fam, size) = Self::font(ctx.props);
+        let caret_x = ctx
+            .text_measurer
+            .cursor_x_for_byte(text, caret, fam, size, 400);
         for (key, value) in [
             ("scroll_x", scroll),
             ("__scroll_view_w", view_w),
-            ("__scroll_font", size),
+            ("__scroll_caret_x", caret_x),
         ] {
             ctx.state
                 .insert(key.into(), TypedValue::Float(value as f64));
         }
-        ctx.state
-            .insert("__scroll_family".into(), TypedValue::String(fam.into()));
     }
 
     /// Scroll offset ([`Self::scroll_x`]) and caret (from the start of the text) while `preedit` is
@@ -1773,13 +1774,13 @@ impl InputWidget {
             .cursor_x_for_byte(text, caret, fam, size, 400);
         let scroll = Self::scroll_x(ctx.rect, ctx.props, ctx.state, text, ctx.text_measurer);
         let next = scroll_to_caret(scroll, caret_x, ctx.rect.w - 2.0 * Self::PAD);
-        Self::store_scroll(ctx, next);
+        Self::store_scroll(ctx, next, text, caret);
     }
 
     /// Put the caret at `caret` without moving the text.
     fn place_caret(ctx: &mut WidgetEventCtx<'_>, text: &str, caret: usize, select: bool) {
         let scroll = Self::scroll_x(ctx.rect, ctx.props, ctx.state, text, ctx.text_measurer);
-        Self::store_scroll(ctx, scroll);
+        Self::store_scroll(ctx, scroll, text, caret);
         ctx.state
             .insert("caret".into(), TypedValue::Int(caret as i64));
         if !select {
@@ -2241,8 +2242,7 @@ impl WidgetPaintProvider for InputWidget {
             "sel_anchor",
             "scroll_x",
             "__scroll_view_w",
-            "__scroll_font",
-            "__scroll_family",
+            "__scroll_caret_x",
             "__selecting",
         ] {
             state.shift_remove(key);
@@ -2436,7 +2436,7 @@ impl<'a> TextAreaView<'a> {
         let size = prop_f32(props, "font").unwrap_or(13.0).clamp(9.0, 32.0);
         let fam = prop_str(props, "font_family").unwrap_or("monospace");
         let wrap = TextAreaWidget::wraps(props);
-        let wrap_w = wrap.then(|| (rect.w - Self::GUTTER_W - 24.0).max(80.0));
+        let wrap_w = wrap.then(|| (rect.w - Self::GUTTER_W - 24.0).max(size * 2.0));
         let mut view = Self {
             rect,
             text,
@@ -2885,7 +2885,7 @@ impl TextAreaWidget {
             let line_end = line_start + line.len();
             byte_cursor = line_end + 1;
 
-            let Some(max_w) = wrap_width.filter(|&w| w > size * 2.0) else {
+            let Some(max_w) = wrap_width else {
                 out.push((li, line_start, line_end, true));
                 continue;
             };
