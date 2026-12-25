@@ -443,4 +443,4 @@ Toolchain: `rustc 1.99.1` / `cargo 1.99.1` (Windows GNU / MinGW64, caches pinned
 - **Cost (release, median of 100 frames, one machine):** tree of 300 rows with two columns each, width changing every frame: 28.5 → 28.6 ms where no text wraps, 28.4 → 36.9 ms where all 300 descriptions wrap. `TextArea` with 3000 lines, one key or wheel step plus frame: 0.86 → 0.95 ms and 0.69 → 0.76 ms.
 - **Verification Results:**
   - `.\scripts\check-deps.ps1` (0 forbidden), `cargo fmt --all` clean, `cargo clippy --workspace --all-targets --offline -- -D warnings` and `cargo clippy -p axiom-ui --no-default-features --offline -- -D warnings` (0 warnings), `D:\Axiom_UI_Samples` clippy (0 warnings) and tests (5/5).
-  - `cargo test --workspace --offline`: **240/240** (new: `m12_engine_gaps` 93, `m12_antialias` 16), live `standalone_app --smoke 3` (PASS). Offscreen GPU pictures at 1.0 and 1.5 scale looked at.
+  - `cargo test --workspace --offline`: **235/235** (new: `m12_engine_gaps` 93, `m12_antialias` 16), live `standalone_app --smoke 3` (PASS). Offscreen GPU pictures at 1.0 and 1.5 scale looked at.
