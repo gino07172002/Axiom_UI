@@ -2137,9 +2137,10 @@ impl UnifiedUiEngine {
             .get(inst_id)
             .and_then(|n| n.parent.as_ref());
         while let Some(anc) = cur {
-            let bypassed_scroll = self
-                .unclipped_layer_children
-                .contains(&(anc.author_id.clone(), child_id.author_id.clone()));
+            let bypassed_scroll = !self.unclipped_layer_children.is_empty()
+                && self
+                    .unclipped_layer_children
+                    .contains(&(anc.author_id.clone(), child_id.author_id.clone()));
             if !bypassed_scroll {
                 let (sx, sy) = self.effective_scroll_for_instance(anc);
                 if sx.abs() > 1e-4 || sy.abs() > 1e-4 {
@@ -5258,18 +5259,17 @@ impl UnifiedUiEngine {
     }
 
     fn deepest_container_at(&self, x: f32, y: f32) -> Option<InstanceId> {
-        let mut found: Option<InstanceId> = None;
-        for id in self.id_to_node_index.keys() {
-            if let Some(r) = self.visible_rect(&id.author_id) {
-                if r.contains(x, y)
+        let at = |r: Option<Rect>| r.is_some_and(|r| r.contains(x, y));
+        // Most nodes are elsewhere: the cheap test comes first.
+        let mut last_to_first = self.id_to_node_index.keys().rev();
+        last_to_first
+            .find(|id| {
+                at(self.screen_rect_for_instance(id))
+                    && at(self.visible_rect(&id.author_id))
                     && self.is_hit_author_live(&id.author_id)
                     && self.takes_pointer_events(id)
-                {
-                    found = Some(id.clone());
-                }
-            }
-        }
-        found
+            })
+            .cloned()
     }
 
     fn resolve_node_recursive(
