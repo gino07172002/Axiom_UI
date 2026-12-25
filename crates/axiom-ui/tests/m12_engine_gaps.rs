@@ -2852,6 +2852,51 @@ fn g89_a_capture_handed_to_the_parent_goes_by_the_button_that_did_it() {
 }
 
 #[test]
+fn g89_a_drop_without_a_named_button_ends_every_gesture() {
+    let aul = "use Studio\nRow #root:\n  Drags #w w=100 h=100\n  Panel #slot hit drop_target=true drop_accept=\"asset\" w=80 h=60";
+    let mut app = App::new()
+        .register_widget("Drags", std::sync::Arc::new(DragsOnRight))
+        .load_aul(aul)
+        .into_headless()
+        .expect("headless");
+    app.frame(500.0, 200.0).expect("frame");
+    down(&mut app, PointerButton::Right, 30.0, 30.0);
+    mv(&mut app, 140.0, 30.0);
+    down(&mut app, PointerButton::Left, 140.0, 30.0);
+    let out = app
+        .session
+        .pointer_event(1, "pointerup", PointerButton::None, 140.0, 30.0)
+        .expect("release");
+    let drop = |e: &axiom_ui::DragDropEvent| matches!(e, axiom_ui::DragDropEvent::Drop { .. });
+    assert!(out.drag_drop_events.iter().any(drop), "{out:?}");
+    let late = app.session.engine.tick_gestures(1_000_000);
+    assert!(late.is_empty(), "{late:?}");
+}
+
+#[test]
+fn g89_a_widget_that_takes_the_pointer_again_holds_it_with_the_new_button() {
+    let widget = HandsOver {
+        takes: PointerButton::Right,
+        lets_go: Some(PointerButton::Left),
+    };
+    let mut app = App::new()
+        .allow_capture_control(true)
+        .register_widget("Inner", std::sync::Arc::new(widget))
+        .load_aul("use Studio\nColumn #root:\n  Inner #i w=100 h=40:\n    on press:\n      request_capture")
+        .into_headless()
+        .expect("headless");
+    app.frame(400.0, 200.0).expect("frame");
+    let owned = |app: &HeadlessApp| app.session.engine.instances.capture_owner(1, 1).is_some();
+    down(&mut app, PointerButton::Right, 30.0, 20.0);
+    down(&mut app, PointerButton::Left, 30.0, 20.0);
+    assert!(owned(&app));
+    up(&mut app, PointerButton::Right, 30.0, 20.0);
+    assert!(owned(&app), "the left button holds it now");
+    up(&mut app, PointerButton::Left, 30.0, 20.0);
+    assert!(!owned(&app));
+}
+
+#[test]
 fn g89_a_press_elsewhere_disarms_a_drag_whose_release_was_lost() {
     let aul = "use Studio\nColumn #root:\n  Box #d hit draggable=true drag_kind=\"x\" drag_payload=\"p\" w=100 h=40";
     let mut app = App::new().load_aul(aul).into_headless().expect("headless");
@@ -2860,6 +2905,40 @@ fn g89_a_press_elsewhere_disarms_a_drag_whose_release_was_lost() {
     down(&mut app, PointerButton::Left, 30.0, 150.0);
     mv(&mut app, 80.0, 150.0);
     assert!(app.session.take_active_drag(1).is_none());
+}
+
+#[test]
+fn g92_a_wheel_turn_right_after_a_reset_leaves_the_other_document_where_it_was() {
+    use axiom_ui::TypedValue;
+    let text = "line|".repeat(60).replace('|', "\n");
+    let mut app = App::new()
+        .load_aul("use Studio\nColumn #root:\n  TextArea #f <-> v doc_id=@doc w=200 h=60")
+        .state("v", text.as_str())
+        .state("tab", "a")
+        .into_headless()
+        .expect("headless");
+    let reactive = &mut app.session.engine.reactive;
+    reactive.define_computed("doc", vec!["tab".into()], |deps| {
+        let tab = deps[0].as_str().unwrap_or_default();
+        Ok(TypedValue::String(format!("doc-{tab}")))
+    });
+    app.frame(300.0, 100.0).expect("frame");
+    let scrolls = |app: &HeadlessApp| {
+        let engine = &app.session.engine;
+        let id = engine.instance_id_by_author("f").expect("field");
+        let state = engine.instances.state(&id).expect("state");
+        let of = |doc: &str| {
+            let at = state.get(&format!("__scroll:{doc}"));
+            at.and_then(TypedValue::as_f64).unwrap_or(0.0) > 0.0
+        };
+        (of("doc-a"), of("doc-b"))
+    };
+    app.set_state("tab", "b");
+    assert!(app.session.reset_edit_state(1, "f"));
+    app.session
+        .wheel_event(1, 30.0, 30.0, 0.0, -50.0)
+        .expect("wheel");
+    assert_eq!(scrolls(&app), (false, true));
 }
 
 #[test]
@@ -2889,21 +2968,79 @@ fn g92_an_undo_right_after_a_reset_stays_in_the_document_shown_now() {
     let undo = UiKeyEvent::press("z").with_modifiers(ctrl);
     app.session.key_event(&undo).expect("undo");
     assert_eq!(app.state_str("v"), Some("b"));
+    // Nor when another binding fails meanwhile.
+    let reactive = &mut app.session.engine.reactive;
+    reactive.define_computed("broken", vec!["tab".into()], |_| {
+        Err(axiom_ui_core::UiError::code("broken", "no value"))
+    });
+    app.session.key_event(&undo).expect("undo");
+    assert_eq!(app.state_str("v"), Some("b"));
     // The host still has to show the new document.
     assert!(app.session.needs_repaint());
 }
 
 #[test]
-fn g94_a_field_in_a_layer_without_room_takes_no_wheel() {
-    let text = "line|".repeat(60).replace('|', "\\n");
-    for (w, takes) in [(0, false), (150, true)] {
+fn g94_a_field_in_a_container_without_room_takes_no_input() {
+    let text = "line|".repeat(60).replace('|', "\n");
+    for (props, takes) in [
+        ("w=0 opacity=0.5", false),
+        ("w=0 clip=true", false),
+        ("w=150 opacity=0.5", true),
+        ("w=150 clip=true", true),
+        ("w=0", true),
+    ] {
         let aul = format!(
-            "use Studio\nOverlay #root:\n  Box w={w} h=100 opacity=0.5:\n    TextArea #f text=\"{text}\" w=120 h=100"
+            "use Studio\nOverlay #root:\n  Box #box h=100 {props}:\n    TextArea #f <-> v w=120 h=100"
         );
-        let mut app = App::new().load_aul(aul).into_headless().expect("headless");
+        let mut app = App::new()
+            .load_aul(aul)
+            .state("v", text.as_str())
+            .into_headless()
+            .expect("headless");
         app.frame(300.0, 200.0).expect("frame");
         app.wheel(20.0, 20.0, 0.0, -50.0).expect("wheel");
         let scrolled = widget_state(&app, "f", "scroll_y").unwrap_or(0.0);
-        assert_eq!(scrolled > 0.0, takes, "w={w} scrolled {scrolled}");
+        assert_eq!(scrolled > 0.0, takes, "{props}: scrolled {scrolled}");
+        app.press_key("Tab").expect("tab");
+        app.type_text("!").expect("type");
+        let typed = app.state_str("v").is_some_and(|v| v.contains('!'));
+        assert_eq!(typed, takes, "{props}: typed");
+    }
+}
+
+#[test]
+fn g94_a_field_in_a_container_that_opens_can_be_focused_at_once() {
+    let aul = "use Studio\nColumn #root:\n  Column #box clip=true:\n    Input #f <-> v visible=@open w=120";
+    let mut app = App::new()
+        .load_aul(aul)
+        .state("v", "")
+        .state("open", false)
+        .into_headless()
+        .expect("headless");
+    app.frame(300.0, 200.0).expect("frame");
+    assert_eq!(app.layout_rect("box").expect("box").h, 0.0);
+    assert!(!app.session.set_focus(1, Some("f"), true));
+    app.set_state("open", true);
+    assert!(app.session.set_focus(1, Some("f"), true));
+    app.type_text("a").expect("type");
+    app.frame(300.0, 200.0).expect("frame");
+    app.type_text("b").expect("type");
+    assert_eq!(app.state_str("v"), Some("ab"));
+}
+
+#[test]
+fn g94_a_field_beside_its_clip_takes_no_wheel_there() {
+    let text = "line|".repeat(60).replace('|', "\n");
+    let aul = "use Studio\nOverlay #root:\n  Box w=50 h=100 clip=true:\n    TextArea #f <-> v w=120 h=100";
+    let mut app = App::new()
+        .load_aul(aul)
+        .state("v", text.as_str())
+        .into_headless()
+        .expect("headless");
+    app.frame(300.0, 200.0).expect("frame");
+    for (x, takes) in [(80.0, false), (20.0, true)] {
+        app.wheel(x, 20.0, 0.0, -50.0).expect("wheel");
+        let scrolled = widget_state(&app, "f", "scroll_y").unwrap_or(0.0);
+        assert_eq!(scrolled > 0.0, takes, "x={x} scrolled {scrolled}");
     }
 }
