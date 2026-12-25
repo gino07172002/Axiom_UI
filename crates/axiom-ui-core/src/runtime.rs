@@ -755,6 +755,7 @@ impl ReactiveGraph {
             .validate_finite()
             .map_err(|e| UiError::code("invalid_value", e))?;
         let k = key.into();
+        self.in_flight_writes.shift_remove(&k);
         if self.inputs.get(&k) != Some(&value) {
             self.inputs.insert(k.clone(), value);
             self.revision = self.revision.wrapping_add(1);
@@ -780,6 +781,7 @@ impl ReactiveGraph {
     pub fn list_push(&mut self, path: &str, item: TypedValue) -> Result<usize, UiError> {
         item.validate_finite()
             .map_err(|e| UiError::code("invalid_value", e))?;
+        self.in_flight_writes.shift_remove(path);
         let entry = self
             .inputs
             .entry(path.to_string())
@@ -814,6 +816,7 @@ impl ReactiveGraph {
         if new_items.is_empty() {
             return Ok(self.list_len(path));
         }
+        self.in_flight_writes.shift_remove(path);
         let entry = self
             .inputs
             .entry(path.to_string())
@@ -848,6 +851,14 @@ impl ReactiveGraph {
             it.validate_finite()
                 .map_err(|e| UiError::code("invalid_value", e))?;
         }
+        if let Some(TypedValue::List(items)) = self.inputs.get(path) {
+            let s = start.min(items.len());
+            let e = s.saturating_add(delete_count).min(items.len());
+            if s == e && insert.is_empty() {
+                return Ok(items.len());
+            }
+        }
+        self.in_flight_writes.shift_remove(path);
         let entry = self
             .inputs
             .entry(path.to_string())
@@ -871,6 +882,7 @@ impl ReactiveGraph {
     pub fn list_remove(&mut self, path: &str, index: usize) -> Option<TypedValue> {
         if let Some(TypedValue::List(items)) = self.inputs.get_mut(path) {
             if index < items.len() {
+                self.in_flight_writes.shift_remove(path);
                 let removed = items.remove(index);
                 self.revision = self.revision.wrapping_add(1);
                 self.path_revisions.insert(path.to_string(), self.revision);
@@ -884,6 +896,7 @@ impl ReactiveGraph {
     pub fn list_clear(&mut self, path: &str) {
         if let Some(TypedValue::List(items)) = self.inputs.get_mut(path) {
             if !items.is_empty() {
+                self.in_flight_writes.shift_remove(path);
                 items.clear();
                 self.revision = self.revision.wrapping_add(1);
                 self.path_revisions.insert(path.to_string(), self.revision);
@@ -893,6 +906,20 @@ impl ReactiveGraph {
 
     pub fn authorize_writable(&mut self, path: impl Into<String>) {
         self.authorized_writable.insert(path.into(), None);
+    }
+
+    /// Authorize `path` as untyped writable ONLY if not already registered, preserving any
+    /// explicit host `ValueType` constraint established via [`Self::authorize_writable_typed`].
+    pub fn authorize_writable_if_absent(&mut self, path: impl Into<String>) {
+        self.authorized_writable.entry(path.into()).or_insert(None);
+    }
+
+    /// Copy all writable authorizations (including explicit `ValueType` constraints) from another
+    /// reactive graph (e.g. primary surface -> newly created secondary window surface).
+    pub fn copy_writable_authorizations_from(&mut self, other: &ReactiveGraph) {
+        for (path, ty) in &other.authorized_writable {
+            self.authorized_writable.insert(path.clone(), ty.clone());
+        }
     }
 
     /// Authorize a writable reference with an explicit declared `ValueType` (`P1.4`).
@@ -1087,7 +1114,11 @@ impl ReactiveGraph {
             }
         }
         self.in_flight_writes.shift_remove(path);
-        self.inputs.insert(path.to_string(), accepted_value);
+        if self.inputs.get(path) != Some(&accepted_value) {
+            self.inputs.insert(path.to_string(), accepted_value);
+            self.revision = self.revision.wrapping_add(1);
+            self.path_revisions.insert(path.to_string(), self.revision);
+        }
         Ok(())
     }
 
@@ -1098,6 +1129,15 @@ impl ReactiveGraph {
 
     pub fn in_flight_writes(&self) -> &IndexMap<String, TypedValue> {
         &self.in_flight_writes
+    }
+
+    pub(crate) fn inputs_and_in_flight_mut(
+        &mut self,
+    ) -> (
+        &mut IndexMap<String, TypedValue>,
+        &mut IndexMap<String, TypedValue>,
+    ) {
+        (&mut self.inputs, &mut self.in_flight_writes)
     }
 }
 

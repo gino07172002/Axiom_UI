@@ -1704,6 +1704,22 @@ impl Catalog {
                 DirtyFlags::PAINT,
             ),
             (
+                "texture_width",
+                ValueType::Float,
+                TypedValue::Float(0.0),
+                false,
+                PropertyValidator::NonNegative,
+                DirtyFlags::PAINT,
+            ),
+            (
+                "texture_height",
+                ValueType::Float,
+                TypedValue::Float(0.0),
+                false,
+                PropertyValidator::NonNegative,
+                DirtyFlags::PAINT,
+            ),
+            (
                 "word_wrap",
                 ValueType::Bool,
                 TypedValue::Bool(false),

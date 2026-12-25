@@ -535,7 +535,7 @@ impl<'a> CpuReferenceRenderer<'a> {
                             );
                         } else {
                             self.raster_image_blit(
-                                canvas, img, *src_rect, *dst_rect, *tint, world, clips,
+                                canvas, img, *src_rect, *dst_rect, *tint, world, clips, true,
                             );
                         }
                     }
@@ -555,6 +555,7 @@ impl<'a> CpuReferenceRenderer<'a> {
                             Color::WHITE,
                             world,
                             clips,
+                            true,
                         );
                     }
                 }
@@ -905,6 +906,7 @@ impl<'a> CpuReferenceRenderer<'a> {
         tint: Color,
         world: Affine2D,
         clips: &[ClipEntry],
+        allow_normalized_uv: bool,
     ) {
         let Some(inv) = world.inverse() else {
             return;
@@ -919,7 +921,8 @@ impl<'a> CpuReferenceRenderer<'a> {
             .min(canvas.height as i32)
             .max(0) as u32;
 
-        let (src_x, src_y, src_w, src_h) = if src_rect.x >= 0.0
+        let (src_x, src_y, src_w, src_h) = if allow_normalized_uv
+            && src_rect.x >= 0.0
             && src_rect.y >= 0.0
             && src_rect.right() <= 1.0001
             && src_rect.bottom() <= 1.0001
@@ -1038,13 +1041,14 @@ impl<'a> CpuReferenceRenderer<'a> {
                                     tint,
                                     world,
                                     clips,
+                                    false,
                                 );
                                 tx += sr.w;
                             }
                             ty += sr.h;
                         }
                     } else {
-                        self.raster_image_blit(canvas, img, sr, dr, tint, world, clips);
+                        self.raster_image_blit(canvas, img, sr, dr, tint, world, clips, false);
                     }
                 }
             }

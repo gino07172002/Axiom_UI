@@ -392,3 +392,26 @@ Toolchain: `rustc 1.99.1` / `cargo 1.99.1` (Windows GNU / MinGW64, caches pinned
 - **Verification Results:**
   - `.\scripts\check-deps.ps1` (7/7 crates, 0 forbidden), `cargo fmt --all` clean, `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings in both `D:\Axiom_UI` and `D:\Axiom_UI_Samples`), `cargo clippy -p axiom-ui --no-default-features --offline -- -D warnings` (0 warnings).
   - `cargo test --workspace --offline` (**91/91** main tests including new `m11b_tooltip_splitter_tilegrid` 3/3 + **5/5** external sample tests = **96/96 PASS**), live `standalone_app --smoke 3` (PASS). Tagged **`v0.11.0-m11b`**.
+
+---
+
+## M11c — Multi-Round Codex Review Hardening & AI Token-Efficiency Design Guide (Tag `v0.11.0-m11c`, 2026-12-25)
+
+- **Scope:** Remediated every finding from the initial Codex review (`gpt-6.3-astra`, 18 findings) plus **15 iterative adversarial review rounds** with Codex `gpt-6.2-sol` (`high` reasoning effort) — resolving all P1/P2/P3 defects through Round 15 (Round 16 deferred after hitting Codex usage limit) — and published the mandatory bilingual AI Design & Token-Efficiency Guide linked directly from the root READMEs.
+- **Highlights:**
+  - **AI Design & Token-Efficiency Guide (`docs/AI_DESIGN_GUIDE.md`, `docs/AI_DESIGN_GUIDE.zh-TW.md`, `README.md`, `README.zh-TW.md`):**
+    - Documented the 7-level AI Token-Efficiency Hierarchy (*"Semantic Compression, not Character Compression"*), non-negotiable `ARCH-01` & zero-breaking-change extension rules, single-source-of-truth layout/paint/hit/focus invariants, retained zero-clone invariants, and the pre-flight verification checklist.
+  - **Zero-Clone Borrowed Lists, Reactive Authority & Typed Patch Preservation (`runtime.rs`, `pipeline.rs`, `axiom-ui/src/lib.rs`):**
+    - Unified in-flight optimistic list borrowing directly against `ReactiveGraph::in_flight_writes` (cleared on `apply_host_ack`, `reject_host_write`, `set_input`, and mutating list operations while preserved on no-op list calls) with consistent aliasing order (`borrow_lists_into_props` / `return_lists_from_props`).
+    - Added generic zero-clone intrinsic measurement change detection (`check_borrowed_intrinsic_layout_changed`) so auto-sized widgets measuring borrowed lists invalidate layout immediately while high-frequency `fill` widgets (`Chart`/`PropertyGrid`/`TableView` @ 60 Hz) trigger **0** redundant layout passes.
+    - Added `ReactiveGraph::{authorize_writable_if_absent, copy_writable_authorizations_from}` so `UiSession::apply_patch_aul`, `CommandCtx::apply_patch_aul`, and secondary surfaces preserve explicit `App::writable(..., ValueType)` constraints.
+    - Added cascade-respecting live `resolve_prop_or_borrowed`, `sync_bound_resolved_prop` (with `synced_prop_backups`, positional bindings, disabled-state gating, and `CommandCtx::set` parity), and zero-clone `eval_condition_with_fallback`.
+  - **Overlay Focus Stack, Live Visibility & Indexed Zero-Clone Hit-Testing (`hit.rs`, `pipeline.rs`, `standard_widgets.rs`):**
+    - Added `overlay_restore_focus_stack` with out-of-order relinking (`remove_overlay_from_restore_stack`), unified focus eligibility (`can_accept_focus`), two-phase snapshot overlay dismissal (`close_overlays_inner`), newer-`Popup` keyboard isolation (`active_open_context_menu`), and bound `Popup`/`ContextMenu` `on_props_sync` reopen reconciliation.
+    - Added `author_to_instance_id` O(1) index and zero-clone `hit_test_slice_filtered` aligning live visibility across `visible_rect`, `hit_test_query`, `hit_instance_at`, `resolve_drop_target_at`, `accessibility_tree`, `cycle_focus`, and `set_focus`.
+  - **Widget, Compositing & Renderer Parity Hardening (`standard_widgets.rs`, `dock.rs`, `cpu_ref.rs`, `catalog.rs`):**
+    - Added `CompositeChildLayer` (`composite_child_layers_ctx` with `unclipped` layers) for z-ordered floating `Dock` chrome/panes + `DockController::dock_pane_to_main_root` guards + `DockWidget::on_props_sync` one-way/A-B-A reconciliation.
+    - Hardened `TileGrid` (`multi_select` right-click two-way binding preservation, authoritative selection, ancestor-scroll hit alignment, `fires_default_click_action` empty-space bubbling), `ImageWidget` (`emit_display_cmds_with_textures`, `texture_width`/`texture_height`, 1×N strip & `fit="contain"/"cover"` texel aspect ratio), `CpuReferenceRenderer` nine-slice 1 px margin texel coordinates, `FloatingWindow` scrolled-parent dragging, `Slider` `decimals=0`, `MenuBar`/`ContextMenu` coordinate-aware `on_wheel_at` + `can_open_overlay`, and multi-pointer `take_active_drag` handoff.
+- **Verification Results:**
+  - `.\scripts\check-deps.ps1` (7/7 crates, 0 forbidden), `cargo fmt --all` clean, `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings in both `D:\Axiom_UI` and `D:\Axiom_UI_Samples`), `cargo clippy -p axiom-ui --no-default-features --offline -- -D warnings` (0 warnings).
+  - `cargo test --workspace --offline`: **125** main unit/integration tests + **1** doc-test (**126/126**, including **35/35** new regression tests in `crates/axiom-ui/tests/m11c_codex_review_fixes.rs`) + **5/5** external sample apps (`file-explorer`, `game-character-menu`, `hmi-monitor`, `node-editor`, `text-editor`) = **131/131 PASS**, live `standalone_app --smoke 3` (PASS). Tagged **`v0.11.0-m11c`**.

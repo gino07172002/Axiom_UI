@@ -12,17 +12,19 @@
 //! - Feedback & Visualization: `Progress`, `Badge`, `Divider`, `Chart`, `Donut`
 
 use axiom_ui_core::{
-    fixed_visible_range, ActionRef, Color, DisplayCmd, DragPayload, DropShadow, FileDialogRequest,
-    FillRule, GradientStop, HeuristicTextMeasurer, Length, LinearGradient, MeshVertex, PaintFill,
-    PointerButton, Rect, ResourceHandle, Shape, StrokeStyle, TextAlign, TextMeasurer, TypedValue,
-    UiKeyEvent, WidgetEventCtx, WidgetPaintCtx, WidgetPaintProvider, WidgetPaintRegistry,
+    fixed_visible_range, ActionRef, Color, CompositeChildLayer, DisplayCmd, DragPayload,
+    DropShadow, FileDialogRequest, FillRule, GradientStop, HeuristicTextMeasurer, Length,
+    LinearGradient, MeshVertex, PaintFill, PointerButton, Rect, ResourceHandle, Shape, StrokeStyle,
+    TextAlign, TextMeasurer, TypedValue, UiKeyEvent, WidgetEventCtx, WidgetPaintCtx,
+    WidgetPaintProvider, WidgetPaintRegistry,
 };
 use indexmap::IndexMap;
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use unicode_segmentation::UnicodeSegmentation;
 
 static FALLBACK_MEASURER: HeuristicTextMeasurer = HeuristicTextMeasurer;
+static EMPTY_TEXTURE_SIZES: LazyLock<IndexMap<u32, (u32, u32)>> = LazyLock::new(IndexMap::new);
 
 /// Register the complete standard desktop/game/HMI widget catalog on a `WidgetPaintRegistry` (`M8.2`).
 pub fn register_standard_widgets(reg: &mut WidgetPaintRegistry) {
@@ -370,6 +372,14 @@ fn parse_uv_value(val: Option<&TypedValue>) -> Rect {
         }
         _ => Rect::new(0.0, 0.0, 1.0, 1.0),
     }
+}
+
+fn prop_nonneg_u32(props: &IndexMap<String, TypedValue>, key: &str) -> Option<u32> {
+    props.get(key).and_then(|v| match v {
+        TypedValue::Int(i) if *i >= 0 => Some(*i as u32),
+        TypedValue::Float(f) if f.is_finite() && *f >= 0.0 => Some(*f as u32),
+        _ => None,
+    })
 }
 
 fn prop_u32(props: &IndexMap<String, TypedValue>, key: &str) -> Option<u32> {
@@ -1539,7 +1549,7 @@ impl WidgetPaintProvider for SliderWidget {
             antialias: true,
         });
         if Self::show_value(ctx.props) {
-            let readout = match prop_u32(ctx.props, "decimals") {
+            let readout = match prop_nonneg_u32(ctx.props, "decimals") {
                 Some(d) => {
                     let prec = (d as usize).min(6);
                     format!("{val:.prec$}")
@@ -7611,13 +7621,35 @@ fn hit_menu_panels<'a>(
 fn scroll_menu_panel_at(
     panels: &[(Rect, &[MenuItemSpec], Option<usize>, f32)],
     state: &mut IndexMap<String, TypedValue>,
+    x: f32,
+    y: f32,
     dy: f32,
 ) -> bool {
     let mut scrolls = parse_menu_scrolls(state);
     if scrolls.len() < panels.len() {
         scrolls.resize(panels.len(), 0.0);
     }
-    // Scroll the deepest scrollable panel (or first panel with overflow).
+    // 1. Prefer the deepest panel containing the wheel pointer coordinates `(x, y)`.
+    for (depth, (rect, items, _, _)) in panels.iter().enumerate().rev() {
+        if !rect.contains(x, y) {
+            continue;
+        }
+        let content_h = menu_content_height(items);
+        let max_scroll = (content_h - rect.h).max(0.0);
+        if max_scroll > 0.5 {
+            let cur = scrolls[depth];
+            let next = (cur - dy).clamp(0.0, max_scroll);
+            scrolls[depth] = next;
+            state.insert(
+                "menu_scrolls".into(),
+                TypedValue::String(format_menu_scrolls(&scrolls)),
+            );
+            return true;
+        }
+        return false;
+    }
+    // 2. Fallback when wheel coordinates lie outside all panels (e.g. synthetic scroll):
+    // scroll the deepest overflowing panel.
     for (depth, (rect, items, _, _)) in panels.iter().enumerate().rev() {
         let content_h = menu_content_height(items);
         let max_scroll = (content_h - rect.h).max(0.0);
@@ -8227,6 +8259,10 @@ impl WidgetPaintProvider for MenuBarWidget {
     }
 
     fn on_wheel(&self, ctx: &mut WidgetEventCtx<'_>, _dx: f32, dy: f32) -> bool {
+        self.on_wheel_at(ctx, -1.0, -1.0, _dx, dy)
+    }
+
+    fn on_wheel_at(&self, ctx: &mut WidgetEventCtx<'_>, x: f32, y: f32, _dx: f32, dy: f32) -> bool {
         let Some(oidx) = Self::open_menu_idx(ctx.state) else {
             return false;
         };
@@ -8246,7 +8282,7 @@ impl WidgetPaintProvider for MenuBarWidget {
             ctx.viewport.h,
             ctx.text_measurer,
         );
-        if scroll_menu_panel_at(&panels, ctx.state, dy) {
+        if scroll_menu_panel_at(&panels, ctx.state, x, y, dy) {
             ctx.dirty_paint = true;
             return true;
         }
@@ -8429,6 +8465,23 @@ impl WidgetPaintProvider for ContextMenuWidget {
 
     fn accessible_role(&self) -> Option<&'static str> {
         Some("menu")
+    }
+
+    fn on_props_sync(
+        &self,
+        props: &IndexMap<String, TypedValue>,
+        state: &mut IndexMap<String, TypedValue>,
+    ) {
+        if let Some(po) = prop_bool(props, "open") {
+            let last = state.get("__last_open_prop").and_then(TypedValue::as_bool);
+            if last != Some(po) {
+                let preserve_preframe_override = last.is_none() && state.contains_key("open");
+                state.insert("__last_open_prop".into(), TypedValue::Bool(po));
+                if !preserve_preframe_override {
+                    state.insert("open".into(), TypedValue::Bool(po));
+                }
+            }
+        }
     }
 
     fn cursor_icon(
@@ -8626,7 +8679,11 @@ impl WidgetPaintProvider for ContextMenuWidget {
         kind == "pointerdown"
     }
 
-    fn on_wheel(&self, ctx: &mut WidgetEventCtx<'_>, _dx: f32, dy: f32) -> bool {
+    fn on_wheel(&self, ctx: &mut WidgetEventCtx<'_>, dx: f32, dy: f32) -> bool {
+        self.on_wheel_at(ctx, -1.0, -1.0, dx, dy)
+    }
+
+    fn on_wheel_at(&self, ctx: &mut WidgetEventCtx<'_>, x: f32, y: f32, _dx: f32, dy: f32) -> bool {
         if !Self::is_open(ctx.props, ctx.state) {
             return false;
         }
@@ -8643,7 +8700,7 @@ impl WidgetPaintProvider for ContextMenuWidget {
             ctx.viewport.h,
             ctx.text_measurer,
         );
-        if scroll_menu_panel_at(&panels, ctx.state, dy) {
+        if scroll_menu_panel_at(&panels, ctx.state, x, y, dy) {
             ctx.dirty_paint = true;
             return true;
         }
@@ -8694,6 +8751,20 @@ impl WidgetPaintProvider for ContextMenuWidget {
             MenuKeyResult::SwitchTopMenu(_) | MenuKeyResult::Ignored => false,
         }
     }
+
+    fn can_open_overlay<'a>(
+        &self,
+        prop_get: &(dyn Fn(&str) -> Option<&'a TypedValue> + 'a),
+    ) -> bool {
+        if let Some(TypedValue::List(list)) = prop_get("menu_items") {
+            return !list.is_empty();
+        }
+        match prop_get("options") {
+            Some(TypedValue::List(list)) => !list.is_empty(),
+            Some(TypedValue::String(s)) => !s.is_empty(),
+            _ => false,
+        }
+    }
 }
 
 // ============================================================================
@@ -8712,14 +8783,15 @@ impl DockWidget {
     ) -> crate::DockController {
         let prop_js = prop_str(props, "value").or_else(|| prop_str(props, "dock_layout"));
         let last_prop = state.get("__last_dock_prop").and_then(TypedValue::as_str);
+        let local_js = state.get("dock_json").and_then(TypedValue::as_str);
         if let Some(pjs) = prop_js {
-            if last_prop != Some(pjs) {
+            if last_prop != Some(pjs) && local_js != Some(pjs) {
                 if let Ok(ctrl) = crate::DockController::from_json(pjs) {
                     return ctrl;
                 }
             }
         }
-        if let Some(TypedValue::String(js)) = state.get("dock_json") {
+        if let Some(js) = local_js {
             if let Ok(ctrl) = crate::DockController::from_json(js) {
                 return ctrl;
             }
@@ -8738,10 +8810,22 @@ impl DockWidget {
         emit_change: bool,
     ) {
         if let Ok(js) = ctrl.to_json() {
+            // Track the last observed external property separately from local edits so one-way
+            // `dock_layout=@d.layout` does not discard local interactions on the next frame, while
+            // two-way `<->` still tracks the committed value.
+            let observed_prop = prop_str(ctx.props, "value")
+                .or_else(|| prop_str(ctx.props, "dock_layout"))
+                .map(str::to_string);
+            let two_way_value = ctx.bind_path.is_some() && prop_str(ctx.props, "value").is_some();
             ctx.state
                 .insert("dock_json".into(), TypedValue::String(js.clone()));
-            ctx.state
-                .insert("__last_dock_prop".into(), TypedValue::String(js.clone()));
+            if two_way_value {
+                ctx.state
+                    .insert("__last_dock_prop".into(), TypedValue::String(js.clone()));
+            } else if let Some(obs) = observed_prop {
+                ctx.state
+                    .insert("__last_dock_prop".into(), TypedValue::String(obs));
+            }
             ctx.propose_bind_write(TypedValue::String(js));
             if emit_change {
                 ctx.emitted_actions.push(ActionRef {
@@ -9179,6 +9263,16 @@ impl DockWidget {
             .collect()
     }
 
+    fn clear_drag_preview(state: &mut IndexMap<String, TypedValue>) -> bool {
+        state.shift_remove("dock_target").is_some()
+            | state.shift_remove("dock_zone").is_some()
+            | state.shift_remove("dock_float_preview").is_some()
+            | state.shift_remove("dock_hl_x").is_some()
+            | state.shift_remove("dock_hl_y").is_some()
+            | state.shift_remove("dock_hl_w").is_some()
+            | state.shift_remove("dock_hl_h").is_some()
+    }
+
     fn clear_drag_state(state: &mut IndexMap<String, TypedValue>) {
         state.shift_remove("drag_split_path");
         state.shift_remove("drag_float_move");
@@ -9187,13 +9281,90 @@ impl DockWidget {
         state.shift_remove("drag_pane_x0");
         state.shift_remove("drag_pane_y0");
         state.shift_remove("drag_origin_strip_bottom");
-        state.shift_remove("dock_target");
-        state.shift_remove("dock_zone");
-        state.shift_remove("dock_float_preview");
-        state.shift_remove("dock_hl_x");
-        state.shift_remove("dock_hl_y");
-        state.shift_remove("dock_hl_w");
-        state.shift_remove("dock_hl_h");
+        Self::clear_drag_preview(state);
+    }
+
+    fn paint_floating_window_chrome(
+        win: &crate::DockFloatingWindowLayout,
+        ctrl: &crate::DockController,
+        props: &IndexMap<String, TypedValue>,
+        default_closable: bool,
+        pal: &WidgetPalette,
+        measurer: &dyn TextMeasurer,
+        out: &mut Vec<DisplayCmd>,
+    ) {
+        // Outer drop shadow & chrome frame
+        push_rect(
+            out,
+            win.bounds,
+            6.0,
+            Some(PaintFill::Solid(pal.surface)),
+            Some(StrokeStyle {
+                color: pal.accent,
+                width: 1.5,
+            }),
+            Some(DropShadow {
+                blur: 16.0,
+                color: Color::rgba(0, 0, 0, 175),
+                offset_x: 0.0,
+                offset_y: 6.0,
+            }),
+        );
+        if win.body_rect.y > win.bounds.y + 0.5 {
+            // Dedicated drag title bar when a floating window contains a split tree
+            push_rect(
+                out,
+                win.title_rect,
+                0.0,
+                Some(PaintFill::Solid(pal.surface_alt)),
+                None,
+                None,
+            );
+            let title = win
+                .groups
+                .first()
+                .map(|g| ctrl.pane_title(&g.active_pane))
+                .unwrap_or("Floating");
+            push_text(
+                out,
+                title,
+                win.title_rect.x + 10.0,
+                win.title_rect.y + win.title_rect.h * 0.5,
+                11.5,
+                600,
+                pal.text,
+                TextAlign::Left,
+                Some((win.title_rect.w - 20.0).max(16.0)),
+                "sans",
+            );
+        }
+        for sp in &win.splitters {
+            push_rect(
+                out,
+                sp.rect,
+                0.0,
+                Some(PaintFill::Solid(pal.border)),
+                None,
+                None,
+            );
+        }
+        for g in &win.groups {
+            Self::draw_tab_group(g, ctrl, props, default_closable, pal, measurer, true, out);
+        }
+        // Bottom-right resize grip diagonal marks
+        let rr = win.resize_rect;
+        for d in [4.0f32, 8.0] {
+            out.push(DisplayCmd::DrawLine {
+                x1: rr.right() - d - 2.0,
+                y1: rr.bottom() - 2.0,
+                x2: rr.right() - 2.0,
+                y2: rr.bottom() - d - 2.0,
+                stroke: StrokeStyle {
+                    color: pal.border_strong,
+                    width: 1.2,
+                },
+            });
+        }
     }
 }
 
@@ -9212,6 +9383,22 @@ impl WidgetPaintProvider for DockWidget {
 
     fn accessible_role(&self) -> Option<&'static str> {
         Some("group")
+    }
+
+    fn on_props_sync(
+        &self,
+        props: &IndexMap<String, TypedValue>,
+        state: &mut IndexMap<String, TypedValue>,
+    ) {
+        let prop_js = prop_str(props, "value").or_else(|| prop_str(props, "dock_layout"));
+        let last_prop = state.get("__last_dock_prop").and_then(TypedValue::as_str);
+        if let Some(pjs) = prop_js {
+            if last_prop != Some(pjs) && crate::DockController::from_json(pjs).is_ok() {
+                let owned = pjs.to_string();
+                state.insert("dock_json".into(), TypedValue::String(owned.clone()));
+                state.insert("__last_dock_prop".into(), TypedValue::String(owned));
+            }
+        }
     }
 
     fn layout_children_override(
@@ -9266,6 +9453,89 @@ impl WidgetPaintProvider for DockWidget {
         self.emit_display_cmds_ctx(&ctx, out);
     }
 
+    fn composite_child_layers_ctx(
+        &self,
+        ctx: &WidgetPaintCtx<'_>,
+        _child_ids: &[String],
+    ) -> Option<Vec<CompositeChildLayer>> {
+        let pal = WidgetPalette::for_theme(ctx.theme);
+        let ctrl = Self::load_controller(ctx.props, ctx.state);
+        let default_closable = prop_bool(ctx.props, "closable").unwrap_or(true);
+        let (groups, splitters) = ctrl.compute_layout_parts(ctx.rect, Self::STRIP_H);
+        let float_wins = ctrl.compute_floating_window_parts(Self::STRIP_H);
+
+        let mut layers = Vec::with_capacity(1 + float_wins.len());
+
+        // Layer 0: main dock chrome + main active pane subtrees
+        let mut main_chrome = Vec::new();
+        for sp in &splitters {
+            push_rect(
+                &mut main_chrome,
+                sp.rect,
+                0.0,
+                Some(PaintFill::Solid(pal.border)),
+                None,
+                None,
+            );
+        }
+        let mut main_children = Vec::with_capacity(groups.len());
+        for g in &groups {
+            Self::draw_tab_group(
+                g,
+                &ctrl,
+                ctx.props,
+                default_closable,
+                &pal,
+                ctx.text_measurer,
+                false,
+                &mut main_chrome,
+            );
+            main_children.push(g.active_pane.clone());
+        }
+        layers.push(CompositeChildLayer {
+            chrome_cmds: main_chrome,
+            chrome_hit_shape: Some(Shape::Rect {
+                x: ctx.rect.x,
+                y: ctx.rect.y,
+                w: ctx.rect.w,
+                h: ctx.rect.h,
+                radius: 0.0,
+            }),
+            child_ids: main_children,
+            unclipped: false,
+        });
+
+        // Layers 1..=N: floating windows in workspace z-order, each pairing chrome with its active panes
+        for win in &float_wins {
+            let mut win_chrome = Vec::new();
+            Self::paint_floating_window_chrome(
+                win,
+                &ctrl,
+                ctx.props,
+                default_closable,
+                &pal,
+                ctx.text_measurer,
+                &mut win_chrome,
+            );
+            let win_children: Vec<String> =
+                win.groups.iter().map(|g| g.active_pane.clone()).collect();
+            layers.push(CompositeChildLayer {
+                chrome_cmds: win_chrome,
+                chrome_hit_shape: Some(Shape::Rect {
+                    x: win.bounds.x,
+                    y: win.bounds.y,
+                    w: win.bounds.w,
+                    h: win.bounds.h,
+                    radius: 6.0,
+                }),
+                child_ids: win_children,
+                unclipped: true,
+            });
+        }
+
+        Some(layers)
+    }
+
     fn emit_display_cmds_ctx(&self, ctx: &WidgetPaintCtx<'_>, out: &mut Vec<DisplayCmd>) {
         let pal = WidgetPalette::for_theme(ctx.theme);
         let ctrl = Self::load_controller(ctx.props, ctx.state);
@@ -9299,87 +9569,15 @@ impl WidgetPaintProvider for DockWidget {
         // Paint floating windows (`DockWorkspace::windows`) in z-order above the main dock (`D1`, `G-82`)
         let float_wins = ctrl.compute_floating_window_parts(Self::STRIP_H);
         for win in &float_wins {
-            // Outer drop shadow & chrome frame
-            push_rect(
+            Self::paint_floating_window_chrome(
+                win,
+                &ctrl,
+                ctx.props,
+                default_closable,
+                &pal,
+                ctx.text_measurer,
                 out,
-                win.bounds,
-                6.0,
-                Some(PaintFill::Solid(pal.surface)),
-                Some(StrokeStyle {
-                    color: pal.accent,
-                    width: 1.5,
-                }),
-                Some(DropShadow {
-                    blur: 16.0,
-                    color: Color::rgba(0, 0, 0, 175),
-                    offset_x: 0.0,
-                    offset_y: 6.0,
-                }),
             );
-            if win.body_rect.y > win.bounds.y + 0.5 {
-                // Dedicated drag title bar when a floating window contains a split tree
-                push_rect(
-                    out,
-                    win.title_rect,
-                    0.0,
-                    Some(PaintFill::Solid(pal.surface_alt)),
-                    None,
-                    None,
-                );
-                let title = win
-                    .groups
-                    .first()
-                    .map(|g| ctrl.pane_title(&g.active_pane))
-                    .unwrap_or("Floating");
-                push_text(
-                    out,
-                    title,
-                    win.title_rect.x + 10.0,
-                    win.title_rect.y + win.title_rect.h * 0.5,
-                    11.5,
-                    600,
-                    pal.text,
-                    TextAlign::Left,
-                    Some((win.title_rect.w - 20.0).max(16.0)),
-                    "sans",
-                );
-            }
-            for sp in &win.splitters {
-                push_rect(
-                    out,
-                    sp.rect,
-                    0.0,
-                    Some(PaintFill::Solid(pal.border)),
-                    None,
-                    None,
-                );
-            }
-            for g in &win.groups {
-                Self::draw_tab_group(
-                    g,
-                    &ctrl,
-                    ctx.props,
-                    default_closable,
-                    &pal,
-                    ctx.text_measurer,
-                    true,
-                    out,
-                );
-            }
-            // Bottom-right resize grip diagonal marks
-            let rr = win.resize_rect;
-            for d in [4.0f32, 8.0] {
-                out.push(DisplayCmd::DrawLine {
-                    x1: rr.right() - d - 2.0,
-                    y1: rr.bottom() - 2.0,
-                    x2: rr.right() - 2.0,
-                    y2: rr.bottom() - d - 2.0,
-                    stroke: StrokeStyle {
-                        color: pal.border_strong,
-                        width: 1.2,
-                    },
-                });
-            }
         }
     }
 
@@ -9590,12 +9788,14 @@ impl WidgetPaintProvider for DockWidget {
                 }
 
                 // 1. Floating windows in reverse z-order (topmost first — `D1`, `G-82`)
+                let topmost_float = float_wins.last().map(|w| w.surface_id);
                 for win in float_wins.iter().rev() {
                     if !win.bounds.contains(x, y) {
                         continue;
                     }
-                    let brought = ctrl.bring_floating_to_front(win.surface_id);
-                    if brought {
+                    if topmost_float != Some(win.surface_id)
+                        && ctrl.bring_floating_to_front(win.surface_id)
+                    {
                         Self::save_controller(&ctrl, ctx, false);
                     }
                     // 1a. Resize corner grip
@@ -9903,6 +10103,7 @@ impl WidgetPaintProvider for DockWidget {
                     .and_then(TypedValue::as_str)
                     .map(str::to_string)
                 {
+                    let had_preview = Self::clear_drag_preview(ctx.state);
                     let x0 = ctx
                         .state
                         .get("drag_pane_x0")
@@ -9925,7 +10126,6 @@ impl WidgetPaintProvider for DockWidget {
                             ctrl.hit_drop_zone(x, y, ctx.rect, Self::STRIP_H)
                         {
                             if target != pane_id {
-                                ctx.state.shift_remove("dock_float_preview");
                                 ctx.state
                                     .insert("dock_target".into(), TypedValue::String(target));
                                 ctx.state.insert(
@@ -9955,8 +10155,6 @@ impl WidgetPaintProvider for DockWidget {
                                     .clamp(8.0, (ctx.viewport.w - fw - 8.0).max(8.0));
                                 let fy =
                                     (y - 14.0).clamp(8.0, (ctx.viewport.h - fh - 8.0).max(8.0));
-                                ctx.state.shift_remove("dock_target");
-                                ctx.state.shift_remove("dock_zone");
                                 ctx.state
                                     .insert("dock_float_preview".into(), TypedValue::Bool(true));
                                 ctx.state
@@ -9975,7 +10173,6 @@ impl WidgetPaintProvider for DockWidget {
                             && ctx.rect.contains(x, y)
                         {
                             // Re-docking into an empty main root
-                            ctx.state.shift_remove("dock_float_preview");
                             ctx.state.insert(
                                 "dock_target".into(),
                                 TypedValue::String("__main_root__".into()),
@@ -10002,8 +10199,6 @@ impl WidgetPaintProvider for DockWidget {
                             let fx =
                                 (x - fw * 0.35).clamp(8.0, (ctx.viewport.w - fw - 8.0).max(8.0));
                             let fy = (y - 14.0).clamp(8.0, (ctx.viewport.h - fh - 8.0).max(8.0));
-                            ctx.state.shift_remove("dock_target");
-                            ctx.state.shift_remove("dock_zone");
                             ctx.state
                                 .insert("dock_float_preview".into(), TypedValue::Bool(true));
                             ctx.state
@@ -10018,6 +10213,10 @@ impl WidgetPaintProvider for DockWidget {
                             return true;
                         }
                     }
+                    if had_preview {
+                        ctx.dirty_paint = true;
+                    }
+                    return true;
                 }
                 false
             }
@@ -10934,6 +11133,25 @@ impl WidgetPaintProvider for PopupWidget {
         Some("dialog")
     }
 
+    fn on_props_sync(
+        &self,
+        props: &IndexMap<String, TypedValue>,
+        state: &mut IndexMap<String, TypedValue>,
+    ) {
+        let prop_open =
+            prop_bool(props, "open").or_else(|| props.get("value").and_then(TypedValue::as_bool));
+        if let Some(po) = prop_open {
+            let last = state.get("__last_open_prop").and_then(TypedValue::as_bool);
+            if last != Some(po) {
+                let preserve_preframe_override = last.is_none() && state.contains_key("open");
+                state.insert("__last_open_prop".into(), TypedValue::Bool(po));
+                if !preserve_preframe_override {
+                    state.insert("open".into(), TypedValue::Bool(po));
+                }
+            }
+        }
+    }
+
     fn hit_shape_with_state(
         &self,
         rect: Rect,
@@ -11273,8 +11491,22 @@ impl WidgetPaintProvider for FloatingWindowWidget {
                     ctx.request_capture = Some(true);
                     return true;
                 }
-                // Titlebar move drag
+                // Titlebar move drag (keep stored `__win_x`/`__win_y` in layout coordinates even inside scrolled ancestors)
                 if y <= ctx.rect.y + Self::TITLE_H {
+                    let layout_x = ctx
+                        .state
+                        .get("__win_x")
+                        .and_then(TypedValue::as_f64)
+                        .or_else(|| ctx.state.get("__layout_x").and_then(TypedValue::as_f64))
+                        .unwrap_or(ctx.rect.x as f64) as f32;
+                    let layout_y = ctx
+                        .state
+                        .get("__win_y")
+                        .and_then(TypedValue::as_f64)
+                        .or_else(|| ctx.state.get("__layout_y").and_then(TypedValue::as_f64))
+                        .unwrap_or(ctx.rect.y as f64) as f32;
+                    let scroll_x = layout_x - ctx.rect.x;
+                    let scroll_y = layout_y - ctx.rect.y;
                     ctx.state
                         .insert("win_drag_mode".into(), TypedValue::String("move".into()));
                     ctx.state
@@ -11282,9 +11514,13 @@ impl WidgetPaintProvider for FloatingWindowWidget {
                     ctx.state
                         .insert("win_drag_y0".into(), TypedValue::Float(y as f64));
                     ctx.state
-                        .insert("win_orig_x".into(), TypedValue::Float(ctx.rect.x as f64));
+                        .insert("win_orig_x".into(), TypedValue::Float(layout_x as f64));
                     ctx.state
-                        .insert("win_orig_y".into(), TypedValue::Float(ctx.rect.y as f64));
+                        .insert("win_orig_y".into(), TypedValue::Float(layout_y as f64));
+                    ctx.state
+                        .insert("win_scroll_x".into(), TypedValue::Float(scroll_x as f64));
+                    ctx.state
+                        .insert("win_scroll_y".into(), TypedValue::Float(scroll_y as f64));
                     ctx.request_capture = Some(true);
                     return true;
                 }
@@ -11320,8 +11556,19 @@ impl WidgetPaintProvider for FloatingWindowWidget {
                         .get("win_orig_y")
                         .and_then(TypedValue::as_f64)
                         .unwrap_or(ctx.rect.y as f64) as f32;
-                    let nx = (ox + (x - x0)).clamp(0.0, (ctx.viewport.w - ctx.rect.w).max(0.0));
-                    let ny = (oy + (y - y0)).clamp(0.0, (ctx.viewport.h - Self::TITLE_H).max(0.0));
+                    let sx = ctx
+                        .state
+                        .get("win_scroll_x")
+                        .and_then(TypedValue::as_f64)
+                        .unwrap_or(0.0) as f32;
+                    let sy = ctx
+                        .state
+                        .get("win_scroll_y")
+                        .and_then(TypedValue::as_f64)
+                        .unwrap_or(0.0) as f32;
+                    let nx = (ox + (x - x0)).clamp(sx, sx + (ctx.viewport.w - ctx.rect.w).max(0.0));
+                    let ny =
+                        (oy + (y - y0)).clamp(sy, sy + (ctx.viewport.h - Self::TITLE_H).max(0.0));
                     ctx.state
                         .insert("__win_x".into(), TypedValue::Float(nx as f64));
                     ctx.state
@@ -13899,6 +14146,15 @@ impl WidgetPaintProvider for ImageWidget {
     }
 
     fn emit_display_cmds_ctx(&self, ctx: &WidgetPaintCtx<'_>, out: &mut Vec<DisplayCmd>) {
+        self.emit_display_cmds_with_textures(ctx, &EMPTY_TEXTURE_SIZES, out);
+    }
+
+    fn emit_display_cmds_with_textures(
+        &self,
+        ctx: &WidgetPaintCtx<'_>,
+        texture_sizes: &IndexMap<u32, (u32, u32)>,
+        out: &mut Vec<DisplayCmd>,
+    ) {
         if !ctx.rect.is_positive() {
             return;
         }
@@ -13919,11 +14175,49 @@ impl WidgetPaintProvider for ImageWidget {
                 Color::WHITE
             });
         let radius = prop_f32(ctx.props, "radius").unwrap_or(0.0).max(0.0);
-        let dst_rect = match prop_str(ctx.props, "fit") {
-            Some("contain") if src_rect.is_positive() => {
-                let aspect = (src_rect.w / src_rect.h.max(1e-4)).clamp(0.05, 20.0);
-                let box_aspect = ctx.rect.w / ctx.rect.h.max(1e-4);
-                if box_aspect > aspect {
+        let is_normalized_uv = src_rect.x >= 0.0
+            && src_rect.y >= 0.0
+            && src_rect.right() <= 1.0001
+            && src_rect.bottom() <= 1.0001;
+        let tex_dims = texture_sizes.get(&tex_id).copied().or_else(|| {
+            let tw = prop_f32(ctx.props, "texture_width")?;
+            let th = prop_f32(ctx.props, "texture_height")?;
+            (tw > 0.0 && th > 0.0).then_some((tw.round() as u32, th.round() as u32))
+        });
+        let (effective_src_rect, effective_is_norm, src_tw, src_th) = if is_normalized_uv {
+            if let Some((tw, th)) = tex_dims {
+                let stw = src_rect.w * tw as f32;
+                let sth = src_rect.h * th as f32;
+                // Both GPU and CPU renderers treat `[0, 1]` rects as normalized UVs ONLY when
+                // `tw > 1 && th > 1`. For 1-texel-wide or 1-texel-tall strips (e.g. `1x64`),
+                // convert explicitly to texel coordinates so fitting and sampling agree.
+                if (tw == 1 && th > 1) || (th == 1 && tw > 1) {
+                    (
+                        Rect::new(src_rect.x * tw as f32, src_rect.y * th as f32, stw, sth),
+                        false,
+                        stw,
+                        sth,
+                    )
+                } else {
+                    (src_rect, true, stw, sth)
+                }
+            } else {
+                (src_rect, true, src_rect.w, src_rect.h)
+            }
+        } else {
+            (src_rect, false, src_rect.w, src_rect.h)
+        };
+        let (final_src_rect, dst_rect, clip_to_box) = match prop_str(ctx.props, "fit") {
+            Some("contain")
+                if effective_src_rect.is_positive()
+                    && src_tw > 0.0
+                    && src_th > 0.0
+                    && ctx.rect.w > 0.0
+                    && ctx.rect.h > 0.0 =>
+            {
+                let aspect = src_tw / src_th;
+                let box_aspect = ctx.rect.w / ctx.rect.h;
+                let dst = if box_aspect > aspect {
                     let w = ctx.rect.h * aspect;
                     Rect::new(
                         ctx.rect.x + (ctx.rect.w - w) * 0.5,
@@ -13939,24 +14233,98 @@ impl WidgetPaintProvider for ImageWidget {
                         ctx.rect.w,
                         h,
                     )
+                };
+                (effective_src_rect, dst, false)
+            }
+            Some("cover")
+                if effective_src_rect.is_positive()
+                    && src_tw > 0.0
+                    && src_th > 0.0
+                    && ctx.rect.w > 0.0
+                    && ctx.rect.h > 0.0 =>
+            {
+                let aspect = src_tw / src_th;
+                let box_aspect = ctx.rect.w / ctx.rect.h;
+                let cropped = if aspect > box_aspect {
+                    let keep = (box_aspect / aspect).min(1.0);
+                    let nw = (effective_src_rect.w * keep).max(1e-6);
+                    Rect::new(
+                        effective_src_rect.x + (effective_src_rect.w - nw) * 0.5,
+                        effective_src_rect.y,
+                        nw,
+                        effective_src_rect.h,
+                    )
+                } else if aspect < box_aspect {
+                    let keep = (aspect / box_aspect).min(1.0);
+                    let nh = (effective_src_rect.h * keep).max(1e-6);
+                    Rect::new(
+                        effective_src_rect.x,
+                        effective_src_rect.y + (effective_src_rect.h - nh) * 0.5,
+                        effective_src_rect.w,
+                        nh,
+                    )
+                } else {
+                    effective_src_rect
+                };
+                let cropped_looks_normalized = cropped.x >= 0.0
+                    && cropped.y >= 0.0
+                    && cropped.right() <= 1.0001
+                    && cropped.bottom() <= 1.0001;
+                if !effective_is_norm && cropped_looks_normalized {
+                    if let Some((tw, th)) = tex_dims.filter(|&(w, h)| w > 1 && h > 1) {
+                        let twf = tw as f32;
+                        let thf = th as f32;
+                        (
+                            Rect::new(
+                                cropped.x / twf,
+                                cropped.y / thf,
+                                cropped.w / twf,
+                                cropped.h / thf,
+                            ),
+                            ctx.rect,
+                            false,
+                        )
+                    } else {
+                        let cover_dst = if aspect > box_aspect {
+                            let w = ctx.rect.h * aspect;
+                            Rect::new(
+                                ctx.rect.x + (ctx.rect.w - w) * 0.5,
+                                ctx.rect.y,
+                                w,
+                                ctx.rect.h,
+                            )
+                        } else {
+                            let h = ctx.rect.w / aspect;
+                            Rect::new(
+                                ctx.rect.x,
+                                ctx.rect.y + (ctx.rect.h - h) * 0.5,
+                                ctx.rect.w,
+                                h,
+                            )
+                        };
+                        (effective_src_rect, cover_dst, true)
+                    }
+                } else {
+                    (cropped, ctx.rect, false)
                 }
             }
-            _ => ctx.rect,
+            _ => (effective_src_rect, ctx.rect, false),
         };
         let img_cmd = DisplayCmd::DrawImage {
             texture: ResourceHandle::new(tex_id, 1),
-            src_rect,
+            src_rect: final_src_rect,
             dst_rect,
             tint,
             nine_slice: None,
         };
-        if radius > 0.0 {
+        if radius > 0.0 || clip_to_box {
+            let clip_r = if clip_to_box { ctx.rect } else { dst_rect };
             out.push(DisplayCmd::Clip {
                 shape: Shape::Rect {
-                    x: dst_rect.x,
-                    y: dst_rect.y,
-                    w: dst_rect.w,
-                    h: dst_rect.h,
+                    x: clip_r.x,
+                    y: clip_r.y,
+                    w: clip_r.w,
+                    h: clip_r.h,
                     radius,
                 },
                 rule: FillRule::EvenOdd,
@@ -14145,21 +14513,90 @@ impl TileGridWidget {
         props: &IndexMap<String, TypedValue>,
         state: &IndexMap<String, TypedValue>,
     ) -> Option<String> {
-        props
-            .get("value")
+        let prop_val = props.get("value").and_then(TypedValue::as_str);
+        let last_prop = state.get("__last_tile_prop").and_then(TypedValue::as_str);
+        if let Some(pv) = prop_val {
+            if last_prop != Some(pv) || !state.contains_key("selected_id") {
+                return (!pv.is_empty()).then(|| pv.to_string());
+            }
+        }
+        state
+            .get("selected_id")
             .and_then(TypedValue::as_str)
             .filter(|s| !s.is_empty())
-            .or_else(|| {
-                state
-                    .get("selected_id")
-                    .and_then(TypedValue::as_str)
-                    .filter(|s| !s.is_empty())
-            })
             .map(str::to_string)
+    }
+
+    fn focused_id(
+        props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+    ) -> Option<String> {
+        let prop_val = props.get("value").and_then(TypedValue::as_str);
+        let last_prop = state.get("__last_tile_prop").and_then(TypedValue::as_str);
+        if prop_val.is_some() && prop_val != last_prop {
+            return Self::selected_id(props, state);
+        }
+        state
+            .get("focused_tile_id")
+            .and_then(TypedValue::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| Self::selected_id(props, state))
+    }
+
+    fn authoritative_selection(
+        props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+    ) -> Vec<String> {
+        let multi = prop_bool(props, "multi_select").unwrap_or(false);
+        let sel_id = Self::selected_id(props, state);
+        if !multi {
+            return sel_id.into_iter().collect();
+        }
+        let prop_val = props.get("value").and_then(TypedValue::as_str);
+        let last_prop = state.get("__last_tile_prop").and_then(TypedValue::as_str);
+        if prop_val.is_some() && prop_val != last_prop {
+            return sel_id.into_iter().collect();
+        }
+        if state.contains_key("selected_ids") {
+            return state_string_list(state, "selected_ids");
+        }
+        sel_id.into_iter().collect()
+    }
+
+    fn record_last_tile_prop(ctx: &mut WidgetEventCtx<'_>, next_written: &str) {
+        if ctx.bind_path.is_some() {
+            ctx.state.insert(
+                "__last_tile_prop".into(),
+                TypedValue::String(next_written.to_string()),
+            );
+        } else if let Some(obs) = ctx.props.get("value").and_then(TypedValue::as_str) {
+            ctx.state.insert(
+                "__last_tile_prop".into(),
+                TypedValue::String(obs.to_string()),
+            );
+        }
+    }
+
+    fn set_single_selection(ctx: &mut WidgetEventCtx<'_>, id: &str) {
+        ctx.state
+            .insert("focused_tile_id".into(), TypedValue::String(id.to_string()));
+        ctx.state
+            .insert("selected_id".into(), TypedValue::String(id.to_string()));
+        ctx.state.insert(
+            "selected_ids".into(),
+            TypedValue::List(vec![TypedValue::String(id.to_string())]),
+        );
+        Self::record_last_tile_prop(ctx, id);
+        ctx.propose_bind_write(TypedValue::String(id.to_string()));
     }
 }
 
 impl WidgetPaintProvider for TileGridWidget {
+    fn fires_default_click_action(&self) -> bool {
+        false
+    }
+
     fn preferred_size(
         &self,
         _props: &IndexMap<String, TypedValue>,
@@ -14174,6 +14611,32 @@ impl WidgetPaintProvider for TileGridWidget {
 
     fn accessible_role(&self) -> Option<&'static str> {
         Some("grid")
+    }
+
+    fn on_props_sync(
+        &self,
+        props: &IndexMap<String, TypedValue>,
+        state: &mut IndexMap<String, TypedValue>,
+    ) {
+        if let Some(p) = props.get("value").and_then(TypedValue::as_str) {
+            let last = state.get("__last_tile_prop").and_then(TypedValue::as_str);
+            if last != Some(p) {
+                let owned = p.to_string();
+                state.insert("__last_tile_prop".into(), TypedValue::String(owned.clone()));
+                if owned.is_empty() {
+                    state.shift_remove("selected_id");
+                    state.shift_remove("focused_tile_id");
+                    state.insert("selected_ids".into(), TypedValue::List(Vec::new()));
+                } else {
+                    state.insert("selected_id".into(), TypedValue::String(owned.clone()));
+                    state.insert("focused_tile_id".into(), TypedValue::String(owned.clone()));
+                    state.insert(
+                        "selected_ids".into(),
+                        TypedValue::List(vec![TypedValue::String(owned)]),
+                    );
+                }
+            }
+        }
     }
 
     fn cursor_icon(
@@ -14241,8 +14704,7 @@ impl WidgetPaintProvider for TileGridWidget {
         let last_row = (((scroll_y + ctx.rect.h - pad).max(0.0) / row_stride).ceil() as usize + 1)
             .min(total_rows);
 
-        let sel_id = Self::selected_id(ctx.props, ctx.state);
-        let multi_sel = state_string_list(ctx.state, "selected_ids");
+        let selected_set = Self::authoritative_selection(ctx.props, ctx.state);
         let hovered_idx = ctx
             .state
             .get("hovered_tile")
@@ -14263,8 +14725,7 @@ impl WidgetPaintProvider for TileGridWidget {
                 let item = TileItemSpec::from_typed_value(idx, &raw_items[idx]);
                 let tx = ctx.rect.x + pad + col as f32 * (tile_w + gap);
                 let tr = Rect::new(tx, ty, tile_w, tile_h);
-                let is_selected = sel_id.as_deref() == Some(item.id.as_str())
-                    || multi_sel.iter().any(|s| s == &item.id);
+                let is_selected = selected_set.iter().any(|s| s == &item.id);
                 let is_hovered = hovered_idx == Some(idx);
 
                 let card_bg = if is_selected {
@@ -14451,27 +14912,32 @@ impl WidgetPaintProvider for TileGridWidget {
             }
             "pointerdown" if button == PointerButton::Left => {
                 if let Some(idx) = hit {
-                    let spec = TileItemSpec::from_typed_value(idx, &raw_items[idx]);
                     ctx.state
-                        .insert("selected_id".into(), TypedValue::String(spec.id.clone()));
+                        .insert("__tile_pressed".into(), TypedValue::Bool(true));
+                    let spec = TileItemSpec::from_typed_value(idx, &raw_items[idx]);
                     if prop_bool(ctx.props, "multi_select").unwrap_or(false) && ctx.modifiers.ctrl {
-                        let mut list = state_string_list(ctx.state, "selected_ids");
+                        let mut list = Self::authoritative_selection(ctx.props, ctx.state);
                         if let Some(pos) = list.iter().position(|s| s == &spec.id) {
                             list.remove(pos);
                         } else {
                             list.push(spec.id.clone());
                         }
+                        let active_sel = list.last().cloned().unwrap_or_default();
+                        ctx.state.insert(
+                            "focused_tile_id".into(),
+                            TypedValue::String(spec.id.clone()),
+                        );
+                        ctx.state
+                            .insert("selected_id".into(), TypedValue::String(active_sel.clone()));
+                        Self::record_last_tile_prop(ctx, &active_sel);
                         ctx.state.insert(
                             "selected_ids".into(),
                             TypedValue::List(list.into_iter().map(TypedValue::String).collect()),
                         );
+                        ctx.propose_bind_write(TypedValue::String(active_sel));
                     } else {
-                        ctx.state.insert(
-                            "selected_ids".into(),
-                            TypedValue::List(vec![TypedValue::String(spec.id.clone())]),
-                        );
+                        Self::set_single_selection(ctx, &spec.id);
                     }
-                    ctx.propose_bind_write(TypedValue::String(spec.id.clone()));
                     ctx.emitted_actions.push(ActionRef {
                         name: "tile_select".into(),
                         args: vec![spec.id.clone()],
@@ -14491,14 +14957,24 @@ impl WidgetPaintProvider for TileGridWidget {
                     ctx.dirty_paint = true;
                     return true;
                 }
+                ctx.state.shift_remove("__tile_pressed");
+                false
+            }
+            "pointerup" if button == PointerButton::Left => {
+                let was_tile_pressed = matches!(
+                    ctx.state.shift_remove("__tile_pressed"),
+                    Some(TypedValue::Bool(true))
+                );
+                was_tile_pressed || hit.is_some()
+            }
+            "pointercancel" => {
+                ctx.state.shift_remove("__tile_pressed");
                 false
             }
             "doubleclick" if button == PointerButton::Left => {
                 if let Some(idx) = hit {
                     let spec = TileItemSpec::from_typed_value(idx, &raw_items[idx]);
-                    ctx.state
-                        .insert("selected_id".into(), TypedValue::String(spec.id.clone()));
-                    ctx.propose_bind_write(TypedValue::String(spec.id.clone()));
+                    Self::set_single_selection(ctx, &spec.id);
                     ctx.emitted_actions.push(ActionRef {
                         name: "tile_activate".into(),
                         args: vec![spec.id],
@@ -14512,9 +14988,21 @@ impl WidgetPaintProvider for TileGridWidget {
             "pointerup" if button == PointerButton::Right && ctx.press_matched => {
                 if let Some(idx) = hit {
                     let spec = TileItemSpec::from_typed_value(idx, &raw_items[idx]);
-                    ctx.state
-                        .insert("selected_id".into(), TypedValue::String(spec.id.clone()));
-                    ctx.propose_bind_write(TypedValue::String(spec.id.clone()));
+                    let existing = Self::authoritative_selection(ctx.props, ctx.state);
+                    let keep_multi = prop_bool(ctx.props, "multi_select").unwrap_or(false)
+                        && existing.iter().any(|s| s == &spec.id);
+                    if keep_multi {
+                        ctx.state.insert(
+                            "focused_tile_id".into(),
+                            TypedValue::String(spec.id.clone()),
+                        );
+                        ctx.state
+                            .insert("selected_id".into(), TypedValue::String(spec.id.clone()));
+                        Self::record_last_tile_prop(ctx, &spec.id);
+                        ctx.propose_bind_write(TypedValue::String(spec.id.clone()));
+                    } else {
+                        Self::set_single_selection(ctx, &spec.id);
+                    }
                     ctx.emitted_actions.push(ActionRef {
                         name: "tile_context".into(),
                         args: vec![spec.id],
@@ -14551,7 +15039,7 @@ impl WidgetPaintProvider for TileGridWidget {
             return false;
         }
         let (_, tile_h, gap, pad, cols) = Self::grid_metrics(ctx.rect, ctx.props);
-        let sel = Self::selected_id(ctx.props, ctx.state);
+        let sel = Self::focused_id(ctx.props, ctx.state);
         let cur_idx = sel
             .as_deref()
             .and_then(|sid| {
@@ -14582,9 +15070,7 @@ impl WidgetPaintProvider for TileGridWidget {
         };
         if let Some(ni) = next_idx {
             let spec = TileItemSpec::from_typed_value(ni, &raw_items[ni]);
-            ctx.state
-                .insert("selected_id".into(), TypedValue::String(spec.id.clone()));
-            ctx.propose_bind_write(TypedValue::String(spec.id.clone()));
+            Self::set_single_selection(ctx, &spec.id);
             ctx.emitted_actions.push(ActionRef {
                 name: "tile_select".into(),
                 args: vec![spec.id],

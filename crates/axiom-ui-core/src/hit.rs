@@ -67,15 +67,49 @@ pub fn hit_test(root: &HitNode, surface_point: [f32; 2]) -> Option<String> {
         return None;
     }
     let mut clips = Vec::new();
-    visit_hit(root, Affine2D::IDENTITY, surface_point, &mut clips)
+    visit_hit_filtered(root, Affine2D::IDENTITY, surface_point, &mut clips, &|_| {
+        true
+    })
 }
 
-fn visit_hit<'a>(
+/// Perform topmost hit-test directly over a slice of root `HitNode`s without cloning the tree,
+/// pruning any node/subtree for which `allow_node(&node.id)` returns `false` (`HIT-01`).
+pub fn hit_test_slice_filtered<F>(
+    nodes: &[HitNode],
+    surface_point: [f32; 2],
+    allow_node: &F,
+) -> Option<String>
+where
+    F: Fn(&str) -> bool,
+{
+    if !surface_point[0].is_finite() || !surface_point[1].is_finite() {
+        return None;
+    }
+    let mut clips = Vec::new();
+    for node in nodes.iter().rev() {
+        if let Some(found) = visit_hit_filtered(
+            node,
+            Affine2D::IDENTITY,
+            surface_point,
+            &mut clips,
+            allow_node,
+        ) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn visit_hit_filtered<'a, F>(
     node: &'a HitNode,
     parent_world: Affine2D,
     surface_point: [f32; 2],
     clips: &mut Vec<ActiveClip<'a>>,
-) -> Option<String> {
+    allow_node: &F,
+) -> Option<String>
+where
+    F: Fn(&str) -> bool,
+{
     if node.hidden {
         return None;
     }
@@ -92,9 +126,31 @@ fn visit_hit<'a>(
         }
     }
 
-    // If this node clips its subtree, test local point against node's own clip first
+    // Leaf fast path: test local clip & hit shape BEFORE `allow_node` so large flat scenes perform
+    // zero visibility lookups on non-hit leaves.
+    if node.children.is_empty() {
+        if !node.pointer_events {
+            return None;
+        }
+        if let Some((ref clip_shape, clip_rule)) = node.clip {
+            if !clip_shape.contains_point_with_rule(local[0], local[1], clip_rule) {
+                return None;
+            }
+        }
+        if let Some((ref shape, rule)) = node.hit_shape {
+            if shape.contains_point_with_rule(local[0], local[1], rule) && allow_node(&node.id) {
+                return Some(node.id.clone());
+            }
+        }
+        return None;
+    }
+
+    // If this container clips its subtree, test local point against node's own clip first
     let pushed_clip = if let Some((ref clip_shape, clip_rule)) = node.clip {
         if !clip_shape.contains_point_with_rule(local[0], local[1], clip_rule) {
+            return None;
+        }
+        if !allow_node(&node.id) {
             return None;
         }
         clips.push(ActiveClip {
@@ -104,13 +160,16 @@ fn visit_hit<'a>(
         });
         true
     } else {
+        if !allow_node(&node.id) {
+            return None;
+        }
         false
     };
 
     // Reverse paint order: topmost child wins
     let mut hit = None;
     for child in node.children.iter().rev() {
-        if let Some(found) = visit_hit(child, world, surface_point, clips) {
+        if let Some(found) = visit_hit_filtered(child, world, surface_point, clips, allow_node) {
             hit = Some(found);
             break;
         }

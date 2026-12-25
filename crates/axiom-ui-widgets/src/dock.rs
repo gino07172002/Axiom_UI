@@ -377,6 +377,18 @@ impl DockController {
 
     /// Re-dock a floating pane into an empty `workspace.main` root (`D1`, `G-82`).
     pub fn dock_pane_to_main_root(&mut self, pane_id: &str) -> Result<(), UiError> {
+        if self.workspace.main.is_some() {
+            return Err(UiError::code(
+                "main_root_not_empty",
+                "cannot dock pane to main root while main workspace is populated",
+            ));
+        }
+        if self.floating_surface_of_pane(pane_id).is_none() {
+            return Err(UiError::code(
+                "pane_not_floating",
+                format!("pane '{pane_id}' is not in a floating window"),
+            ));
+        }
         let mut draft = self.workspace.clone();
         if !remove_pane_from_workspace(&mut draft, pane_id, true) {
             return Err(UiError::code(

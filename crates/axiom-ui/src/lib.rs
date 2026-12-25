@@ -57,7 +57,7 @@ pub use axiom_ui_authoring::{
 };
 pub use axiom_ui_core::{
     build_tooltip_display_list, ActionRef, ActiveDrag, Affine2D, AxisMapping, BlendMode, Catalog,
-    Color, ColorProfile, CommandPermissions, Constraints, CoreAccessibleNode,
+    Color, ColorProfile, CommandPermissions, CompositeChildLayer, Constraints, CoreAccessibleNode,
     CustomLayoutAlgorithm, DisplayCmd, DisplayList, DragDropEvent, DragPayload, DropShadow,
     FileDialogRequest, FillRule, FilterOp, FrameInputOutcome, GlyphItem, GradientStop,
     HeuristicTextMeasurer, Insets, KeyModifiers, LayoutNode, LayoutRegistry, LayoutStyle, Length,
@@ -325,9 +325,11 @@ impl<'a> CommandCtx<'a> {
         let tv = value.into_typed_value();
         self.state.insert(key.clone(), tv.clone());
         let _ = self.engine.reactive.set_input(key.clone(), tv.clone());
+        self.engine.sync_bound_resolved_prop(&key, &tv);
         self.engine.mark_dirty_paint();
         for eng in self.secondary_engines.values_mut() {
             let _ = eng.reactive.set_input(key.clone(), tv.clone());
+            eng.sync_bound_resolved_prop(&key, &tv);
             eng.mark_dirty_paint();
         }
     }
@@ -482,7 +484,20 @@ impl<'a> CommandCtx<'a> {
     pub fn apply_patch_aul(&mut self, patch_src: &str) -> Result<(), UiError> {
         self.store.apply_patch_aul(patch_src)?;
         let compiled = compile_document(self.store.document(), &self.engine.catalog)?;
-        let _ = self.engine.update_template(compiled)?;
+        let mut bind_paths = Vec::new();
+        collect_bind_paths(&compiled.root, &mut bind_paths);
+        for bp in &bind_paths {
+            self.engine
+                .reactive
+                .authorize_writable_if_absent(bp.clone());
+        }
+        let _ = self.engine.update_template(compiled.clone())?;
+        for eng in self.secondary_engines.values_mut() {
+            for bp in &bind_paths {
+                eng.reactive.authorize_writable_if_absent(bp.clone());
+            }
+            let _ = eng.update_template(compiled.clone())?;
+        }
         Ok(())
     }
 
@@ -950,6 +965,10 @@ impl App {
             }
         }
 
+        for ext in &self.external_rgba {
+            engine.set_texture_size(ext.handle.id, ext.width, ext.height);
+        }
+
         Ok(UiSession {
             title: self.title,
             initial_size: self.size,
@@ -1021,6 +1040,21 @@ impl App {
 fn collect_bind_paths(node: &axiom_ui_core::IrNode, out: &mut Vec<String>) {
     if let Some(b) = &node.bind {
         out.push(b.clone());
+    }
+    if let Some(PropValue::WritableBinding(b)) = &node.positional {
+        out.push(b.clone());
+    }
+    for pv in node.props.values() {
+        if let PropValue::WritableBinding(b) = pv {
+            out.push(b.clone());
+        }
+    }
+    for sr in &node.states {
+        for pv in sr.props.values() {
+            if let PropValue::WritableBinding(b) = pv {
+                out.push(b.clone());
+            }
+        }
     }
     for ch in &node.children {
         collect_bind_paths(ch, out);
@@ -1168,10 +1202,16 @@ impl UiSession {
             eng.set_text_measurer(Arc::clone(&self.fonts) as Arc<dyn TextMeasurer>);
             eng.skins = self.engine.skins.clone();
             eng.permissions = self.engine.permissions.clone();
+            eng.suppress_tooltip_overlay = self.engine.suppress_tooltip_overlay;
+            for (&tex_id, &(tw, th)) in self.engine.texture_sizes() {
+                eng.set_texture_size(tex_id, tw, th);
+            }
+            eng.reactive
+                .copy_writable_authorizations_from(&self.engine.reactive);
             let mut bind_paths = Vec::new();
             collect_bind_paths(&eng.template.root, &mut bind_paths);
             for bp in bind_paths {
-                eng.reactive.authorize_writable(&bp);
+                eng.reactive.authorize_writable_if_absent(&bp);
             }
             for (k, v) in &self.state {
                 let _ = eng.reactive.set_input(k.clone(), v.clone());
@@ -1217,13 +1257,29 @@ impl UiSession {
         let tv = value.into_typed_value();
         self.state.insert(key.clone(), tv.clone());
         let _ = self.engine.reactive.set_input(key.clone(), tv.clone());
-        self.engine
-            .sync_bound_resolved_props(&[(key.clone(), tv.clone())]);
+        self.engine.sync_bound_resolved_prop(&key, &tv);
         self.engine.mark_dirty_paint();
         for eng in self.secondary_engines.values_mut() {
             let _ = eng.reactive.set_input(key.clone(), tv.clone());
-            eng.sync_bound_resolved_props(&[(key.clone(), tv.clone())]);
+            eng.sync_bound_resolved_prop(&key, &tv);
             eng.mark_dirty_paint();
+        }
+    }
+
+    /// Record a texture's dimensions `(width, height)` in texels on all surfaces so `Image`
+    /// widgets can compute exact `fit="contain"` and `fit="cover"` aspect ratios (`G-80`).
+    pub fn set_texture_size(&mut self, texture_id: u32, width: u32, height: u32) {
+        self.engine.set_texture_size(texture_id, width, height);
+        for eng in self.secondary_engines.values_mut() {
+            eng.set_texture_size(texture_id, width, height);
+        }
+    }
+
+    /// Remove cached texel dimensions for a released texture ID across all surfaces.
+    pub fn remove_texture_size(&mut self, texture_id: u32) {
+        self.engine.remove_texture_size(texture_id);
+        for eng in self.secondary_engines.values_mut() {
+            eng.remove_texture_size(texture_id);
         }
     }
 
@@ -1580,7 +1636,7 @@ impl UiSession {
         filter: TextureFilter,
     ) -> ResourceHandle {
         self.ensure_embedded_renderer(device, queue, target_format);
-        self.embedded_renderer.as_mut().unwrap().upload_rgba_auto(
+        let handle = self.embedded_renderer.as_mut().unwrap().upload_rgba_auto(
             device,
             queue,
             width,
@@ -1588,7 +1644,9 @@ impl UiSession {
             rgba,
             premultiplied_input,
             filter,
-        )
+        );
+        self.set_texture_size(handle.id, width, height);
+        handle
     }
 
     /// Release a previously uploaded texture handle from the embedded renderer (`N10`).
@@ -1596,6 +1654,7 @@ impl UiSession {
         if let Some(renderer) = self.embedded_renderer.as_mut() {
             renderer.release_texture(handle);
         }
+        self.remove_texture_size(handle.id);
     }
 
     /// Non-dispatching hit-test query at logical coordinates `(x, y)` (`B2`, `G-15`).
@@ -1632,8 +1691,17 @@ impl UiSession {
         author_id: Option<&str>,
         focus_visible: bool,
     ) -> bool {
-        self.ensure_surface_engine(surface_id)
-            .set_focus_by_author(author_id, focus_visible)
+        let (ok, writes) = self
+            .ensure_surface_engine(surface_id)
+            .set_focus_by_author_with_writes(author_id, focus_visible);
+        if !writes.is_empty() {
+            let outcome = FrameInputOutcome {
+                write_proposals: writes,
+                ..FrameInputOutcome::default()
+            };
+            self.process_input_outcome(&outcome);
+        }
+        ok
     }
 
     /// Incrementally append one item to a list binding in-place without cloning the entire list (`C1`, `G-10`).
@@ -1759,7 +1827,17 @@ impl UiSession {
 
     /// Close all open popups, context menus, combobox dropdowns, and menu bar dropdowns (`C7`, `N9`).
     pub fn close_overlays(&mut self, surface_id: u64) -> bool {
-        self.ensure_surface_engine(surface_id).close_overlays()
+        let eng = self.ensure_surface_engine(surface_id);
+        let ok = eng.close_overlays();
+        let writes = eng.commit_pending_writes();
+        if !writes.is_empty() {
+            let outcome = FrameInputOutcome {
+                write_proposals: writes,
+                ..FrameInputOutcome::default()
+            };
+            self.process_input_outcome(&outcome);
+        }
+        ok
     }
 
     /// Programmatically set the 2D scroll offset of a `ScrollView` / `TableView` / `TreeView` (`N6`).
@@ -1796,6 +1874,7 @@ impl UiSession {
         width: u32,
         height: u32,
     ) {
+        self.set_texture_size(surface_id.max(1), width, height);
         self.ensure_embedded_renderer(device, queue, target_format);
         if let Some(renderer) = self.embedded_renderer.as_mut() {
             renderer.bind_external_surface(
@@ -1903,11 +1982,21 @@ impl UiSession {
             .map_err(|e| anyhow!("patch failed: {e}"))?;
         let compiled = compile_document(self.store.document(), &self.engine.catalog)
             .map_err(|e| anyhow!("recompile after patch failed: {e}"))?;
+        let mut bind_paths = Vec::new();
+        collect_bind_paths(&compiled.root, &mut bind_paths);
+        for bp in &bind_paths {
+            self.engine
+                .reactive
+                .authorize_writable_if_absent(bp.clone());
+        }
         let _ = self
             .engine
             .update_template(compiled.clone())
             .map_err(|e| anyhow!("reconcile after patch failed: {e}"))?;
         for eng in self.secondary_engines.values_mut() {
+            for bp in &bind_paths {
+                eng.reactive.authorize_writable_if_absent(bp.clone());
+            }
             let _ = eng.update_template(compiled.clone());
         }
         self.diagnostics =
@@ -2085,17 +2174,28 @@ impl UiSession {
         // 1. Apply validated host write proposals from `<->` bindings across primary + secondary engines
         for wp in &outcome.write_proposals {
             self.state.insert(wp.path.clone(), wp.value.clone());
-            if let Err(err) = self
+            match self
                 .engine
                 .reactive
                 .set_input(wp.path.clone(), wp.value.clone())
             {
-                self.runtime_errors
-                    .push(format!("binding write '{}' failed: {err}", wp.path));
+                Ok(()) => {
+                    self.engine.sync_bound_resolved_prop(&wp.path, &wp.value);
+                }
+                Err(err) => {
+                    self.runtime_errors
+                        .push(format!("binding write '{}' failed: {err}", wp.path));
+                }
             }
             self.engine.mark_dirty_paint();
             for eng in self.secondary_engines.values_mut() {
-                let _ = eng.reactive.set_input(wp.path.clone(), wp.value.clone());
+                if eng
+                    .reactive
+                    .set_input(wp.path.clone(), wp.value.clone())
+                    .is_ok()
+                {
+                    eng.sync_bound_resolved_prop(&wp.path, &wp.value);
+                }
                 eng.mark_dirty_paint();
             }
             if let Some(mut cb) = self.on_state_change.take() {
@@ -2842,6 +2942,10 @@ impl HeadlessApp {
         img.save_png(path.as_ref())
             .map_err(|e| anyhow!("save_png failed: {e}"))?;
         Ok((img, stats))
+    }
+
+    pub fn set_texture_size(&mut self, texture_id: u32, width: u32, height: u32) {
+        self.session.set_texture_size(texture_id, width, height);
     }
 
     pub fn apply_patch_aul(&mut self, patch_src: &str) -> Result<()> {

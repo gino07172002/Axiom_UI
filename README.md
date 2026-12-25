@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong>English</strong> | <a href="README.zh-TW.md">繁體中文 (Traditional Chinese)</a>
+  <strong>English</strong> | <a href="README.zh-TW.md">繁體中文 (Traditional Chinese)</a> | <a href="docs/AI_DESIGN_GUIDE.md">AI Design &amp; Token-Efficiency Guide</a> | <a href="docs/QUICKSTART.md">Quickstart</a>
 </p>
 
 # Axiom UI Framework
@@ -23,18 +23,18 @@ Axiom UI unifies three first-class product targets on **one single Typed IR, Uni
 ```toml
 [dependencies]
 # Full desktop SDK (Standalone winit + Embedded wgpu + Headless)
-axiom-ui = { git = "https://github.com/gino07172002/Axiom_UI", tag = "v0.11.0-m11b" }
+axiom-ui = { git = "https://github.com/gino07172002/Axiom_UI", tag = "v0.11.0-m11c" }
 
 # Lightweight embedded / headless mode (zero winit / rfd / arboard dependencies!)
-# axiom-ui = { git = "https://github.com/gino07172002/Axiom_UI", tag = "v0.11.0-m11b", default-features = false }
+# axiom-ui = { git = "https://github.com/gino07172002/Axiom_UI", tag = "v0.11.0-m11c", default-features = false }
 ```
 
-> **Embedded `wgpu 24`, Editor Chrome, Full Floating Dock & Engine-Migration Parity (`v0.11.0-m11b`)**:
+> **Embedded `wgpu 24`, Editor Chrome, Full Floating Dock & Engine-Migration Parity (`v0.11.0-m11c`)**:
 > - **Engine & Embedded Rendering (`M10a`)**: `UiSession` provides `prepare(...)` (`2.04 ms` release frame 0), `encode_to_view(...)` into host `&mut wgpu::CommandEncoder` + `&wgpu::TextureView` + timestamp writes with persistent GPU buffers and retained `DisplayList` batch caching (`0.11 ms` release cached avg), non-dispatching `hit_test(surface_id, x, y)`, HDR `Rgba16Float` targets, cross-device recovery, shared `App::fonts(Arc<FontSystem>)`, chrome-free `Overlay` root, `WrapRow`, `pointer_events=none`, and `:focus-visible`.
 > - **Interactive Editor Widgets & Runtime (`M10b`)**: Structured `TableView` cells (colors/badges/icons/links/buttons/multi-select/`stick_to_bottom`) with incremental list APIs (`push_list_item`/`extend_list`/`splice_list`) and zero-clone list borrowing (`0.959 ms` release avg on 4,000-row Console append+resolve), runtime `for` arg interpolation, `TreeView` (stable IDs, expand/collapse, icons, multi-select, inline `F2`/double-click rename, drag reparent/reorder), framework Drag & Drop + `ViewportHole` drops, interactive `Dock`/`DockView` (`DockController` JSON save/load, live splitters, tab drag-to-dock), nested `MenuBar`/`ContextMenu`, `FloatingWindow`, 2D `ScrollView`, anchored `Popup`, texture icons on `Button`/`Tabs`, and `G-50`..`G-54` adapter/renderer follow-ups.
 > - **Editor Polish, Arbitrary Meshes & Input (`M10c`)**: Universal plain/rich/disabled `tooltip` (`disabled_tooltip`, `tooltip_delay_ms`), drag-and-type `NumberInput` (`speed`/`step`/`unit`/`prefix`/`mixed` `"—"`/single commit), `Collapsible` sections & `Grid striped=true`, `TextArea` per-span WGSL/Rust/custom syntax colors + wavy diagnostic underlines + `word_wrap=false` horizontal scrolling, RGBA/HSV `ColorPicker` popup, indeterminate `Checkbox`, `Spinner`, `Link`, `Text truncate=true`, arbitrary indexed `DisplayCmd::DrawMesh` (GPU + CPU-ref parity), `UiKeyEvent::physical_key` + `capture_modifiers=true`, `needs_repaint()`, and `G-55` non-modal open-page `z`-order interleaving.
 > - **Engine Live-Integration & Robustness (`M10d`–`M10e`)**: Weighted text measurement + caching (`G-58`/`G-61`), unified `Text` layout/paint padding (`G-64`), measured intrinsic `Button`/`Badge`/`Link`/`Checkbox` widths (`G-65`), solid/labeled `Progress` (`G-66`), exact `i64` conditions (`G-56`), pure-opacity `Layer` direct compositing (`G-63`), tiny-viewport scrollbar crash guards (`G-62`/`G-68`), single-line ADV session-bar measurement (`G-67`), `on press: emit` command permission auto-wiring & explicit `CommandPermissions` builders (`G-70`), and zero-clone `resolve_frame_ref` in `encode_to_view`/`render_to_texture` (`G-69`).
-> - **Dock Floating Windows, Embedded IME, Keyboard/Scrollable Menus & Shaping Cache (`M11`–`M11b`)**: Full `Dock` floating windows (`DockWorkspace::windows` render/move/resize/tear-off/re-dock, `G-82`), per-tab `DockPaneMeta` (title, icon, per-tab `closable`) & clickable/scrollable `…` overflow popup (`G-83`), unconditional embedded `UiSession::{ime_preedit, ime_commit, ime_cursor_area}` (`G-85`), consecutive bound `Input` sync without re-layout (`G-86`), keyboard-navigable & scrollable `MenuBar`/`ContextMenu` with `disabled_tooltip` (`G-77`/`G-78`/`G-88`), `screen_rect`/`visible_rect`/`scroll_into_view` (`G-76`), bound `Slider` external sync + `decimals`/`show_value` (`G-74`/`G-75`), `Button` `text_align` + right icon (`G-73`/`G-81`), `seguisym.ttf` symbol fallback (`G-72`), `Image` widget + normalized `[0..1]` UV support (`G-79`/`G-80`), `NineSlice`/`GlyphItem` re-exports (`G-71`), cached `FontSystem::shape_text_styled_cached` (`G-87`), auto-wrapping & cross-session `TooltipOverlay` (`G-100`/`G-84`), actual-container & pixel-mode `Splitter` (`G-101`), and virtualized `TileGrid`/`GridView` with cross-session `DropExternal` drag-out (`G-102`).
+> - **Dock Floating Windows, Embedded IME, Keyboard/Scrollable Menus & Shaping Cache (`M11`–`M11c`)**: Full `Dock` floating windows (`DockWorkspace::windows` render/move/resize/tear-off/re-dock + z-ordered `CompositeChildLayer` compositing, `G-82`), per-tab `DockPaneMeta` (title, icon, per-tab `closable`) & clickable/scrollable `…` overflow popup (`G-83`), unconditional embedded `UiSession::{ime_preedit, ime_commit, ime_cursor_area}` (`G-85`), consecutive bound `Input` sync without re-layout (`G-86`), keyboard-navigable & scrollable `MenuBar`/`ContextMenu` with `disabled_tooltip` (`G-77`/`G-78`/`G-88`), `screen_rect`/`visible_rect`/`scroll_into_view` (`G-76`), bound `Slider` external sync + `decimals`/`show_value` (`G-74`/`G-75`), `Button` `text_align` + right icon (`G-73`/`G-81`), `seguisym.ttf` symbol fallback (`G-72`), `Image` widget + normalized `[0..1]` UV & texel-aspect `fit="contain"/"cover"` (`G-79`/`G-80`), `NineSlice`/`GlyphItem` re-exports (`G-71`), cached `FontSystem::shape_text_styled_cached` (`G-87`), auto-wrapping & cross-session `TooltipOverlay` (`G-100`/`G-84`), actual-container & pixel-mode `Splitter` (`G-101`), virtualized `TileGrid`/`GridView` with cross-session `DropExternal` drag-out (`G-102`), and 15-round Codex adversarial hardening (zero-clone indexed hit-testing, unified focus/overlay restoration, typed patch preservation, and 35 new regression suites).
 
 ```rust
 use axiom_ui::App;
@@ -65,6 +65,8 @@ Window #root "Settings":
 ```
 
 See [docs/QUICKSTART.md](docs/QUICKSTART.md) for Standalone (`App`), Embedded (`UiSession`), Headless (`HeadlessApp`), and Custom Widget (`WidgetPaintProvider`) guides.
+
+> **Contributing or Extending Axiom UI (Mandatory for AI Agents)**: Before adding widgets, properties, layouts, or AUL syntax, read [docs/AI_DESIGN_GUIDE.md](docs/AI_DESIGN_GUIDE.md) ([繁體中文版](docs/AI_DESIGN_GUIDE.zh-TW.md)) for the **7-level AI Token-Efficiency Hierarchy** ("Semantic Compression, not Character Compression"), strict `ARCH-01` boundaries, zero-breaking-change extension rules, and the pre-flight verification checklist.
 
 ---
 

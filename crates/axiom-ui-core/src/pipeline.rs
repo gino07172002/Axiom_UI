@@ -24,7 +24,7 @@ use crate::display_list::{
     StrokeStyle, TextAlign,
 };
 use crate::expr::{eval_expr_budgeted, parse_expr, ExprEnv, ExprVal};
-use crate::hit::{hit_test, HitNode};
+use crate::hit::{hit_test_slice_filtered, HitNode};
 use crate::ir::{CompiledTemplate, InteractionState, IrNode, PropValue, RepeatSpec, SkinDef};
 use crate::layout::{
     compute_layout, AlignItems, Anchor, HeuristicTextMeasurer, JustifyContent, LayoutNode,
@@ -89,6 +89,19 @@ pub struct WidgetPaintCtx<'a> {
     pub elapsed_time_s: f32,
     pub ime_preedit: &'a str,
     pub text_measurer: &'a dyn TextMeasurer,
+}
+
+/// One z-ordered compositing layer emitted by a composite container widget (e.g. `Dock` with
+/// floating windows stacked above main panes, `D1`, `G-82`).
+#[derive(Debug, Clone)]
+pub struct CompositeChildLayer {
+    pub chrome_cmds: Vec<DisplayCmd>,
+    pub chrome_hit_shape: Option<Shape>,
+    pub child_ids: Vec<String>,
+    /// When `true`, this layer (chrome and child subtrees) bypasses the parent container's
+    /// `clip_shape` while preserving back-to-front z-order (e.g. `Dock` floating windows dragged
+    /// beyond a `Dock clip=true` boundary).
+    pub unclipped: bool,
 }
 
 /// Typed drag payload carried by the framework Drag & Drop system (`C5`, `G-45`, `M10b`).
@@ -270,6 +283,18 @@ pub trait WidgetPaintProvider: Send + Sync {
         self.emit_display_cmds(ctx.rect, ctx.props, ctx.state, out);
     }
 
+    /// Texture-dimension-aware paint hook for widgets (such as `Image`) that need real texel
+    /// `(width, height)` metadata when fitting normalized UV textures. Defaults to
+    /// [`Self::emit_display_cmds_ctx`] for full backwards compatibility.
+    fn emit_display_cmds_with_textures(
+        &self,
+        ctx: &WidgetPaintCtx<'_>,
+        _texture_sizes: &IndexMap<u32, (u32, u32)>,
+        out: &mut Vec<DisplayCmd>,
+    ) {
+        self.emit_display_cmds_ctx(ctx, out);
+    }
+
     /// Optional top-layer overlay paint hook (e.g. open dropdowns, menus, tooltips) appended
     /// after the entire tree so overlays always render above later siblings (`M8.2`).
     fn emit_overlay_cmds_ctx(&self, _ctx: &WidgetPaintCtx<'_>, _out: &mut Vec<DisplayCmd>) {}
@@ -362,6 +387,20 @@ pub trait WidgetPaintProvider: Send + Sync {
         false
     }
 
+    /// Coordinate-aware mouse wheel / trackpad scroll hook receiving surface-space pointer
+    /// coordinates `(x, y)` alongside `(dx, dy)` deltas. Defaults to [`Self::on_wheel`] for
+    /// backwards compatibility without altering `WidgetEventCtx`.
+    fn on_wheel_at(
+        &self,
+        ctx: &mut WidgetEventCtx<'_>,
+        _x: f32,
+        _y: f32,
+        dx: f32,
+        dy: f32,
+    ) -> bool {
+        self.on_wheel(ctx, dx, dy)
+    }
+
     /// Keyboard input hook delivered to the focused widget (or bubbling ancestor). Return `true` if consumed.
     fn on_key(&self, _ctx: &mut WidgetEventCtx<'_>, _key: &UiKeyEvent) -> bool {
         false
@@ -385,6 +424,45 @@ pub trait WidgetPaintProvider: Send + Sync {
         _child_ids: &[String],
     ) -> Option<IndexMap<String, Option<Rect>>> {
         None
+    }
+
+    /// Optional z-ordered child/chrome compositing groups for composite workspace containers
+    /// (e.g. `Dock` floating windows above main panes). When returning `Some(layers)`, each layer's
+    /// chrome and listed direct children are painted and hit-tested in back-to-front layer order.
+    fn composite_child_layers_ctx(
+        &self,
+        _ctx: &WidgetPaintCtx<'_>,
+        _child_ids: &[String],
+    ) -> Option<Vec<CompositeChildLayer>> {
+        None
+    }
+
+    /// Optional frame-sync hook allowing widgets to reconcile internal cached state against
+    /// externally updated resolved properties (e.g. `Dock` adopting an external layout change
+    /// or `TileGrid` invalidating its local keyboard cursor when bound selection changes).
+    fn on_props_sync(
+        &self,
+        _props: &IndexMap<String, TypedValue>,
+        _state: &mut IndexMap<String, TypedValue>,
+    ) {
+    }
+
+    /// Whether this widget can currently open/accept overlay keyboard routing (e.g. `ContextMenu`
+    /// returning `false` when it has no menu items). Receives a zero-clone property lookup so
+    /// list bindings are inspected without copying. Defaults to `true`.
+    fn can_open_overlay<'a>(
+        &self,
+        _prop_get: &(dyn Fn(&str) -> Option<&'a TypedValue> + 'a),
+    ) -> bool {
+        true
+    }
+
+    /// Whether an unhandled left `pointerup` click on this widget fires its authored `-> action`.
+    /// Defaults to `true` (standard clickable widgets); widgets whose `-> action` is triggered
+    /// exclusively by explicit internal gestures (such as `TileGrid` double-click/Enter
+    /// activation) return `false` so clicks on empty space still bubble cleanly to ancestors.
+    fn fires_default_click_action(&self) -> bool {
+        true
     }
 }
 
@@ -457,6 +535,12 @@ pub struct UnifiedUiEngine {
     repeat_sources: IndexSet<String>,
     last_repeat_revs: IndexMap<String, u64>,
     borrowed_list_props: IndexMap<InstanceId, Vec<(String, String)>>,
+    /// Revision snapshot `(bind_path, path_revision)` of borrowed list properties on non-fixed-box
+    /// nodes so `check_borrowed_intrinsic_layout_changed` detects list edits without cloning lists.
+    last_borrowed_list_revs: IndexMap<(InstanceId, String), (String, u64)>,
+    /// Cached intrinsic `preferred_size_measured` results for non-fixed-box widgets with borrowed
+    /// list properties so layout invalidates when and only when intrinsic size actually changes.
+    last_borrowed_intrinsic_sizes: IndexMap<InstanceId, Option<(f32, f32)>>,
     pub instances: InstanceTree,
     pub reactive: ReactiveGraph,
     pub animations: AnimationEngine,
@@ -470,6 +554,7 @@ pub struct UnifiedUiEngine {
     pub layout: LayoutOutput,
     pub hit_tree: Vec<HitNode>,
     query_hit_tree: Vec<HitNode>,
+    drop_hit_tree: Vec<HitNode>,
     pub last_lifecycle: Vec<LifecycleEvent>,
     pub counters: UnifiedFrameCounters,
     pub elapsed_time_s: f32,
@@ -489,9 +574,30 @@ pub struct UnifiedUiEngine {
     /// Optional external tooltip rendered by a full-window host overlay session (`A1`, `G-100`, `G-84`).
     external_tooltip: Option<TooltipOverlay>,
     hidden_override_nodes: IndexSet<String>,
+    /// Direct children omitted by a container's `composite_child_layers_ctx` during the latest
+    /// paint pass so focus traversal, `visible_rect`, and keyboard routing treat them as hidden.
+    composite_hidden_nodes: IndexSet<String>,
+    /// Pairs `(parent_author_id, child_author_id)` emitted inside an unclipped composite layer
+    /// during the latest paint pass so `visible_rect` skips the parent's clip while preserving
+    /// clips from higher ancestors.
+    unclipped_layer_children: IndexSet<(String, String)>,
+    /// Pre-sync property backups recorded by `sync_bound_resolved_prop` so `resolve_frame_ref`
+    /// always diffs against the true previous-frame snapshot for layout invalidation & transitions.
+    synced_prop_backups: IndexMap<(InstanceId, String), Option<TypedValue>>,
+    /// `true` once `resolve_all_props` has produced a full snapshot for the active template (reset
+    /// on template reconciliation), distinguishing full snapshots from partial pre-frame entries
+    /// inserted by `sync_bound_resolved_prop`.
+    has_resolved_props_snapshot: bool,
+    /// Per-overlay prior focus stack `(overlay_id, previous_focus)` so closing a child menu inside
+    /// an open popup restores focus to the parent overlay (and `None` clears focus when nothing was
+    /// focused before opening).
+    overlay_restore_focus_stack: Vec<(InstanceId, Option<InstanceId>)>,
+    /// Registered texture dimensions `(width, height)` in texels keyed by texture ID.
+    texture_sizes: IndexMap<u32, (u32, u32)>,
     text_measurer: Arc<dyn TextMeasurer>,
     active_press_chains: IndexMap<(u64, u32, PointerButton), Vec<InstanceId>>,
     id_to_node_index: IndexMap<InstanceId, Vec<usize>>,
+    author_to_instance_id: IndexMap<String, InstanceId>,
     focus_order: Vec<InstanceId>,
     focus_visible: bool,
     last_focus_visible: bool,
@@ -538,6 +644,8 @@ impl UnifiedUiEngine {
             repeat_sources,
             last_repeat_revs: IndexMap::new(),
             borrowed_list_props: IndexMap::new(),
+            last_borrowed_list_revs: IndexMap::new(),
+            last_borrowed_intrinsic_sizes: IndexMap::new(),
             instances: InstanceTree::new(),
             reactive: ReactiveGraph::new(),
             animations: AnimationEngine::new(),
@@ -551,6 +659,7 @@ impl UnifiedUiEngine {
             layout: LayoutOutput::default(),
             hit_tree: Vec::new(),
             query_hit_tree: Vec::new(),
+            drop_hit_tree: Vec::new(),
             last_lifecycle: Vec::new(),
             counters: UnifiedFrameCounters::default(),
             elapsed_time_s: 0.0,
@@ -566,9 +675,16 @@ impl UnifiedUiEngine {
             suppress_tooltip_overlay: false,
             external_tooltip: None,
             hidden_override_nodes: IndexSet::new(),
+            composite_hidden_nodes: IndexSet::new(),
+            unclipped_layer_children: IndexSet::new(),
+            synced_prop_backups: IndexMap::new(),
+            has_resolved_props_snapshot: false,
+            overlay_restore_focus_stack: Vec::new(),
+            texture_sizes: IndexMap::new(),
             text_measurer: Arc::new(HeuristicTextMeasurer),
             active_press_chains: IndexMap::new(),
             id_to_node_index: IndexMap::new(),
+            author_to_instance_id: IndexMap::new(),
             focus_order: Vec::new(),
             focus_visible: false,
             last_focus_visible: false,
@@ -644,77 +760,744 @@ impl UnifiedUiEngine {
         self.active_drag.as_ref()
     }
 
+    /// Register known texel dimensions `(width, height)` for a texture ID so `Image` widgets
+    /// can compute accurate `fit="contain"` and `fit="cover"` aspect ratios even with normalized UVs.
+    pub fn set_texture_size(&mut self, texture_id: u32, width: u32, height: u32) {
+        if texture_id == 0 || width == 0 || height == 0 {
+            return;
+        }
+        if self.texture_sizes.insert(texture_id, (width, height)) != Some((width, height)) {
+            self.dirty_paint = true;
+        }
+    }
+
+    /// Remove cached texel dimensions for a released texture ID.
+    pub fn remove_texture_size(&mut self, texture_id: u32) {
+        if self.texture_sizes.shift_remove(&texture_id).is_some() {
+            self.dirty_paint = true;
+        }
+    }
+
+    /// Inspect registered texture dimensions keyed by texture ID.
+    pub fn texture_sizes(&self) -> &IndexMap<u32, (u32, u32)> {
+        &self.texture_sizes
+    }
+
     /// Programmatically open a `ContextMenu` or `Popup` node at `(x, y)` (`C7`, `N9`).
     pub fn open_context_menu(&mut self, author_id: &str, x: f32, y: f32) -> bool {
         let Some(id) = self.instance_id_by_author(author_id) else {
             return false;
         };
+        if !self.is_node_visible_in_tree(&id) {
+            return false;
+        }
+        if let Some(path) = self.id_to_node_index.get(&id) {
+            if let Some(node) = node_at_path(&self.active_root, path) {
+                if self.is_instance_disabled(&id, node) {
+                    return false;
+                }
+                if !self.overlay_can_open(&id) {
+                    return false;
+                }
+            }
+        }
+        let already_tracked = self
+            .overlay_restore_focus_stack
+            .iter()
+            .any(|(oid, _)| oid == &id);
+        let focus_inside_id =
+            self.instances.focus.as_ref().is_some_and(|fid| {
+                fid == &id || self.ancestor_chain(fid).iter().any(|anc| anc == &id)
+            });
         if let Some(st) = self.instances.state_mut(&id) {
             st.insert("open".into(), TypedValue::Bool(true));
             st.insert("popup_x".into(), TypedValue::Float(x as f64));
             st.insert("popup_y".into(), TypedValue::Float(y as f64));
             st.shift_remove("hovered_path");
+            st.shift_remove("menu_scrolls");
+            // Preserve the original pre-overlay restore target when repositioning an already-open
+            // popup/menu instead of replacing it with a child control inside the overlay.
+            if !already_tracked && !focus_inside_id {
+                self.overlay_restore_focus_stack
+                    .push((id.clone(), self.instances.focus.clone()));
+            }
+            let _ = self.instances.set_focus(Some(id));
             self.dirty_paint = true;
             return true;
         }
         false
     }
 
-    /// Close all currently open popups, context menus, combobox dropdowns, and menu bar dropdowns (`C7`, `N9`).
-    pub fn close_overlays(&mut self) -> bool {
-        let mut closed_any = false;
-        let ids: Vec<InstanceId> = self.id_to_node_index.keys().cloned().collect();
-        for inst_id in ids {
-            let Some(path) = self.id_to_node_index.get(&inst_id) else {
-                continue;
-            };
-            let Some(node) = node_at_path(&self.active_root, path) else {
-                continue;
-            };
-            let kind = node.kind.as_str();
-            if matches!(
-                kind,
-                "ContextMenu" | "Menu" | "Popup" | "ComboBox" | "ColorPicker"
-            ) {
-                let prop_open = matches!(
-                    self.resolved_props
-                        .get(&inst_id)
-                        .and_then(|p| p.get("open")),
-                    Some(TypedValue::Bool(true))
-                );
-                let mut was_open = prop_open;
-                if let Some(st) = self.instances.state_mut(&inst_id) {
-                    if matches!(st.get("open"), Some(TypedValue::Bool(true))) || prop_open {
-                        st.insert("open".into(), TypedValue::Bool(false));
-                        st.shift_remove("hovered_path");
-                        was_open = true;
+    fn is_instance_disabled(&self, inst_id: &InstanceId, node: &IrNode) -> bool {
+        node.flags.iter().any(|f| f == "disabled")
+            || match self.resolve_prop_or_borrowed(inst_id, "disabled") {
+                Some(TypedValue::Bool(b)) => *b,
+                _ => matches!(
+                    node.props.get("disabled"),
+                    Some(PropValue::Literal(TypedValue::Bool(true)))
+                ),
+            }
+    }
+
+    fn is_node_visible_in_tree(&self, inst_id: &InstanceId) -> bool {
+        let bindings_stale =
+            !self.has_resolved_props_snapshot || self.reactive.revision() != self.last_reactive_rev;
+        let fallback_bindings = self.reactive.has_computed().then_some(&self.last_bindings);
+        for anc in self.ancestor_chain(inst_id) {
+            if self.instances.is_node_effectively_hidden(&anc)
+                || self.hidden_override_nodes.contains(&anc.author_id)
+                || self.composite_hidden_nodes.contains(&anc.author_id)
+                || (anc != *inst_id && self.is_closed_popup_overlay(&anc))
+            {
+                return false;
+            }
+            let mut cond_suppressed_stale_visible = false;
+            if bindings_stale {
+                if let Some(node) = self
+                    .id_to_node_index
+                    .get(&anc)
+                    .and_then(|p| node_at_path(&self.active_root, p))
+                {
+                    if node.flags.iter().any(|f| f == "hidden") {
+                        return false;
                     }
-                }
-                if was_open {
-                    if matches!(kind, "Popup" | "ContextMenu" | "Menu") {
-                        if let Some(bp) = &node.bind {
-                            let _ = self.reactive.request_write(bp, TypedValue::Bool(false));
+                    if let Some(cond_str) = &node.condition {
+                        let node_state = self
+                            .instances
+                            .state(&anc)
+                            .map(typed_state_to_expr)
+                            .unwrap_or_default();
+                        let mut budget = ExecutionBudget::default();
+                        let cond_res = eval_condition_with_fallback(
+                            cond_str,
+                            self.reactive.inputs(),
+                            fallback_bindings,
+                            &node_state,
+                            &mut budget,
+                        );
+                        match cond_res {
+                            Ok(false) => return false,
+                            Ok(true) if !node.props.contains_key("visible") => {
+                                cond_suppressed_stale_visible = true;
+                            }
+                            _ => {}
                         }
                     }
-                    closed_any = true;
                 }
-            } else if kind == "MenuBar" {
-                if let Some(st) = self.instances.state_mut(&inst_id) {
-                    if st.get("open_menu").is_some()
-                        || matches!(st.get("menu_open"), Some(TypedValue::Bool(true)))
+            }
+            if !cond_suppressed_stale_visible
+                && matches!(
+                    self.resolve_prop_or_borrowed(&anc, "visible"),
+                    Some(TypedValue::Bool(false))
+                )
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn is_context_menu_open(&self, inst_id: &InstanceId) -> bool {
+        let st = self.instances.state(inst_id);
+        if let Some(TypedValue::Bool(b)) = st.and_then(|s| s.get("open")) {
+            return *b;
+        }
+        if let Some(TypedValue::Bool(b)) = self.resolve_prop_or_borrowed(inst_id, "open") {
+            return *b;
+        }
+        false
+    }
+
+    fn is_popup_open(&self, inst_id: &InstanceId) -> bool {
+        let st = self.instances.state(inst_id);
+        if let Some(TypedValue::Bool(b)) = st.and_then(|s| s.get("open")) {
+            return *b;
+        }
+        if let Some(TypedValue::Bool(b)) = self.resolve_prop_or_borrowed(inst_id, "open") {
+            return *b;
+        }
+        if let Some(TypedValue::Bool(b)) = self.resolve_prop_or_borrowed(inst_id, "value") {
+            return *b;
+        }
+        true
+    }
+
+    fn is_overlay_open(&self, inst_id: &InstanceId) -> bool {
+        let is_popup = self
+            .id_to_node_index
+            .get(inst_id)
+            .and_then(|p| node_at_path(&self.active_root, p))
+            .is_some_and(|n| n.kind == "Popup");
+        if is_popup {
+            self.is_popup_open(inst_id)
+        } else {
+            self.is_context_menu_open(inst_id)
+        }
+    }
+
+    fn resolve_prop_or_borrowed<'a>(
+        &'a self,
+        inst_id: &InstanceId,
+        prop_name: &str,
+    ) -> Option<&'a TypedValue> {
+        let lookup_binding = |bp: &str| -> Option<&'a TypedValue> {
+            self.reactive
+                .in_flight_writes()
+                .get(bp)
+                .or_else(|| self.reactive.inputs().get(bp))
+                .or_else(|| self.last_bindings.get(bp))
+        };
+        let bindings_stale = !self.has_resolved_props_snapshot
+            || self.reactive.revision() != self.last_reactive_rev
+            || !self.reactive.in_flight_writes().is_empty();
+        if bindings_stale {
+            if let Some(node) = self
+                .id_to_node_index
+                .get(inst_id)
+                .and_then(|p| node_at_path(&self.active_root, p))
+            {
+                if prop_name == "value" {
+                    if let Some(bp) = &node.bind {
+                        if let Some(v) = lookup_binding(bp) {
+                            return Some(v);
+                        }
+                    }
+                }
+                let disabled = node.flags.iter().any(|f| f == "disabled")
+                    || match node.props.get("disabled") {
+                        Some(PropValue::Literal(TypedValue::Bool(b))) => *b,
+                        Some(PropValue::Binding(bp) | PropValue::WritableBinding(bp)) => {
+                            matches!(lookup_binding(bp), Some(TypedValue::Bool(true)))
+                        }
+                        _ => matches!(
+                            self.resolved_props
+                                .get(inst_id)
+                                .and_then(|p| p.get("disabled")),
+                            Some(TypedValue::Bool(true))
+                        ),
+                    };
+                let is_hovered = self.hovered.contains(inst_id);
+                let is_pressed = self.pressed.contains(inst_id);
+                let is_focused = self.instances.focus.as_ref() == Some(inst_id);
+                let is_selected = self
+                    .instances
+                    .state(inst_id)
+                    .and_then(|s| s.get("selected"))
+                    .and_then(TypedValue::as_bool)
+                    .unwrap_or(false)
+                    || match node.props.get("selected") {
+                        Some(PropValue::Literal(TypedValue::Bool(b))) => *b,
+                        Some(PropValue::Binding(bp) | PropValue::WritableBinding(bp)) => {
+                            matches!(lookup_binding(bp), Some(TypedValue::Bool(true)))
+                        }
+                        _ => matches!(
+                            self.resolved_props
+                                .get(inst_id)
+                                .and_then(|p| p.get("selected")),
+                            Some(TypedValue::Bool(true))
+                        ),
+                    };
+                let winning_state_pv = node
+                    .states
+                    .iter()
+                    .filter(|sr| {
+                        if disabled
+                            && matches!(
+                                sr.state,
+                                InteractionState::Hover
+                                    | InteractionState::Focus
+                                    | InteractionState::Pressed
+                            )
+                        {
+                            return false;
+                        }
+                        match sr.state {
+                            InteractionState::Normal => true,
+                            InteractionState::Selected => is_selected,
+                            InteractionState::Hover => is_hovered,
+                            InteractionState::Focus => is_focused,
+                            InteractionState::Pressed => is_pressed,
+                            InteractionState::Disabled => disabled,
+                        }
+                    })
+                    .filter_map(|sr| sr.props.get(prop_name).map(|pv| (sr.state, pv)))
+                    .max_by_key(|(st, _)| *st)
+                    .map(|(_, pv)| pv);
+                if let Some(pv) = winning_state_pv {
+                    match pv {
+                        PropValue::Literal(v) => return Some(v),
+                        PropValue::Binding(bp) | PropValue::WritableBinding(bp) => {
+                            if let Some(v) = lookup_binding(bp) {
+                                return Some(v);
+                            }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    if let Some(PropValue::Binding(bp) | PropValue::WritableBinding(bp)) =
+                        node.props.get(prop_name)
                     {
-                        st.shift_remove("open_menu");
-                        st.insert("menu_open".into(), TypedValue::Bool(false));
-                        st.shift_remove("hovered_path");
-                        closed_any = true;
+                        if let Some(v) = lookup_binding(bp) {
+                            return Some(v);
+                        }
+                    }
+                    if let Some(PropValue::Binding(bp) | PropValue::WritableBinding(bp)) =
+                        &node.positional
+                    {
+                        let pos_key = self
+                            .catalog
+                            .node_kind(&node.kind)
+                            .and_then(|k| k.positional_prop.as_deref())
+                            .unwrap_or("text");
+                        let shadowed = node.props.contains_key(pos_key)
+                            || self
+                                .instance_overrides
+                                .get(&inst_id.author_id)
+                                .is_some_and(|m| m.contains_key(pos_key))
+                            || (pos_key == "value" && node.bind.is_some());
+                        if prop_name == pos_key && !shadowed {
+                            if let Some(v) = lookup_binding(bp) {
+                                return Some(v);
+                            }
+                        }
                     }
                 }
             }
         }
-        if closed_any {
+        if let Some(v) = self
+            .resolved_props
+            .get(inst_id)
+            .and_then(|p| p.get(prop_name))
+        {
+            return Some(v);
+        }
+        if let Some(bind_path) = self
+            .borrowed_list_props
+            .get(inst_id)
+            .and_then(|list| list.iter().find(|(k, _)| k == prop_name))
+            .map(|(_, bp)| bp.as_str())
+        {
+            if let Some(v) = lookup_binding(bind_path) {
+                return Some(v);
+            }
+        }
+        if self.has_resolved_props_snapshot && self.resolved_props.contains_key(inst_id) {
+            return None;
+        }
+        // Pre-first-frame / previously-unmounted-if-branch fallback (including when
+        // `sync_bound_resolved_prop` populated only a partial entry before `resolve_all_props`
+        // has run): inspect authored props, positional prop, and two-way bind directly.
+        let node = self
+            .id_to_node_index
+            .get(inst_id)
+            .and_then(|p| node_at_path(&self.active_root, p))?;
+        let lookup_pv = |pv: &'a PropValue| -> Option<&'a TypedValue> {
+            match pv {
+                PropValue::Literal(v) => Some(v),
+                PropValue::Binding(bp) | PropValue::WritableBinding(bp) => lookup_binding(bp),
+                _ => None,
+            }
+        };
+        if let Some(pv) = node.props.get(prop_name) {
+            if let Some(v) = lookup_pv(pv) {
+                return Some(v);
+            }
+        }
+        if let Some(pos) = &node.positional {
+            let pos_key = self
+                .catalog
+                .node_kind(&node.kind)
+                .and_then(|k| k.positional_prop.as_deref())
+                .unwrap_or("text");
+            if prop_name == pos_key {
+                if let Some(v) = lookup_pv(pos) {
+                    return Some(v);
+                }
+            }
+        }
+        if prop_name == "value" {
+            if let Some(bp) = &node.bind {
+                return lookup_binding(bp);
+            }
+        }
+        None
+    }
+
+    fn overlay_can_open(&self, inst_id: &InstanceId) -> bool {
+        let Some(node) = self
+            .id_to_node_index
+            .get(inst_id)
+            .and_then(|p| node_at_path(&self.active_root, p))
+        else {
+            return false;
+        };
+        let Some(provider) = self.widget_registry.get(node.kind.as_str()) else {
+            return true;
+        };
+        provider.can_open_overlay(&|k| self.resolve_prop_or_borrowed(inst_id, k))
+    }
+
+    fn active_open_context_menu(&self) -> Option<InstanceId> {
+        let is_eligible = |inst_id: &InstanceId| -> bool {
+            let Some(path) = self.id_to_node_index.get(inst_id) else {
+                return false;
+            };
+            let Some(node) = node_at_path(&self.active_root, path) else {
+                return false;
+            };
+            matches!(node.kind.as_str(), "ContextMenu" | "Menu")
+                && self.is_context_menu_open(inst_id)
+                && self.overlay_can_open(inst_id)
+                && self.is_node_visible_in_tree(inst_id)
+                && !self.is_instance_disabled(inst_id, node)
+        };
+        if let Some(focused) = self.instances.focus.as_ref() {
+            if is_eligible(focused) {
+                return Some(focused.clone());
+            }
+        }
+        // If focus currently lives inside an open visible `Popup` (e.g. a newer Popup opened while
+        // an older context menu is still open), only allow a context menu inside that Popup or
+        // opened AFTER that Popup on `overlay_restore_focus_stack` to intercept keyboard input.
+        let focused_popup = self
+            .instances
+            .focus
+            .as_ref()
+            .filter(|fid| self.is_node_visible_in_tree(fid))
+            .and_then(|fid| {
+                self.ancestor_chain(fid).into_iter().find(|anc| {
+                    self.id_to_node_index
+                        .get(anc)
+                        .and_then(|p| node_at_path(&self.active_root, p))
+                        .is_some_and(|n| n.kind == "Popup")
+                        && self.is_popup_open(anc)
+                        && self.is_node_visible_in_tree(anc)
+                })
+            });
+        let menu_allowed_over_focus = |cand: &InstanceId| -> bool {
+            let Some(ref pop_id) = focused_popup else {
+                return true;
+            };
+            if self.ancestor_chain(cand).iter().any(|anc| anc == pop_id) {
+                return true;
+            }
+            let pop_pos = self
+                .overlay_restore_focus_stack
+                .iter()
+                .rposition(|(oid, _)| oid == pop_id);
+            let cand_pos = self
+                .overlay_restore_focus_stack
+                .iter()
+                .rposition(|(oid, _)| oid == cand);
+            matches!((pop_pos, cand_pos), (Some(pp), Some(cp)) if cp > pp)
+        };
+        for (oid, _) in self.overlay_restore_focus_stack.iter().rev() {
+            if is_eligible(oid) && menu_allowed_over_focus(oid) {
+                return Some(oid.clone());
+            }
+        }
+        for inst_id in self.id_to_node_index.keys().rev() {
+            if is_eligible(inst_id) && menu_allowed_over_focus(inst_id) {
+                return Some(inst_id.clone());
+            }
+        }
+        None
+    }
+
+    fn remove_overlay_from_restore_stack(
+        &mut self,
+        closed_id: &InstanceId,
+    ) -> Option<Option<InstanceId>> {
+        let pos = self
+            .overlay_restore_focus_stack
+            .iter()
+            .rposition(|(oid, _)| oid == closed_id)?;
+        let (_, prev_opt) = self.overlay_restore_focus_stack.remove(pos);
+        // Carry `prev_opt` forward into any remaining overlay whose restore target pointed into
+        // `closed_id` so out-of-order overlay dismissal still restores the original pre-overlay focus.
+        let mut relink_indices = Vec::new();
+        for (idx, (_, saved_prev)) in self.overlay_restore_focus_stack.iter().enumerate() {
+            if let Some(target) = saved_prev.as_ref() {
+                if target == closed_id
+                    || self
+                        .ancestor_chain(target)
+                        .iter()
+                        .any(|anc| anc == closed_id)
+                {
+                    relink_indices.push(idx);
+                }
+            }
+        }
+        for idx in relink_indices {
+            self.overlay_restore_focus_stack[idx].1 = prev_opt.clone();
+        }
+        Some(prev_opt)
+    }
+
+    fn restore_focus_for_closed_overlay(&mut self, closed_id: &InstanceId) {
+        let Some(prev_opt) = self.remove_overlay_from_restore_stack(closed_id) else {
+            return;
+        };
+        let cur_in_closed = self.instances.focus.as_ref().is_some_and(|fid| {
+            fid == closed_id || self.ancestor_chain(fid).iter().any(|anc| anc == closed_id)
+        });
+        if cur_in_closed || self.instances.focus.is_none() {
+            match prev_opt {
+                Some(prev) if self.can_accept_focus(&prev) => {
+                    let _ = self.instances.set_focus(Some(prev));
+                }
+                _ => {
+                    let _ = self.instances.set_focus(None);
+                }
+            }
             self.dirty_paint = true;
         }
-        closed_any
+    }
+
+    fn reconcile_hidden_overlay_focus(&mut self) {
+        if self.overlay_restore_focus_stack.is_empty() {
+            return;
+        }
+        let inactive_ids: Vec<InstanceId> = self
+            .overlay_restore_focus_stack
+            .iter()
+            .rev()
+            .filter_map(|(oid, _)| {
+                let still_active = self.instances.nodes.contains_key(oid)
+                    && self.is_node_visible_in_tree(oid)
+                    && self.is_overlay_open(oid)
+                    && self.overlay_can_open(oid);
+                (!still_active).then(|| oid.clone())
+            })
+            .collect();
+        for oid in inactive_ids {
+            self.restore_focus_for_closed_overlay(&oid);
+        }
+    }
+
+    fn restore_focus_after_overlay_close(&mut self, dismissed_ids: &[InstanceId]) {
+        if dismissed_ids.is_empty() {
+            return;
+        }
+        let saved = std::mem::take(&mut self.overlay_restore_focus_stack);
+        let is_inside_dismissed = |cand: &InstanceId| -> bool {
+            self.ancestor_chain(cand)
+                .iter()
+                .any(|anc| dismissed_ids.contains(anc))
+        };
+        let cur_is_dismissed = self.instances.focus.as_ref().is_some_and(|fid| {
+            is_inside_dismissed(fid)
+                || self
+                    .id_to_node_index
+                    .get(fid)
+                    .and_then(|p| node_at_path(&self.active_root, p))
+                    .is_some_and(|n| matches!(n.kind.as_str(), "ContextMenu" | "Menu" | "Popup"))
+        });
+        if cur_is_dismissed || self.instances.focus.is_none() {
+            let valid_prev = saved.into_iter().rev().find_map(|(_, prev_opt)| {
+                prev_opt.filter(|prev| self.can_accept_focus(prev) && !is_inside_dismissed(prev))
+            });
+            let _ = self.instances.set_focus(valid_prev);
+        }
+    }
+
+    fn menu_open_bind_path(node: &IrNode) -> Option<String> {
+        if let Some(PropValue::WritableBinding(bp)) = node.props.get("open") {
+            return Some(bp.clone());
+        }
+        // Only `Popup`'s `<->` binding controls open/close state; `ContextMenu` and `Menu` bind
+        // `<->` to the chosen item label, so dismissing them without picking an item must never
+        // overwrite that selection binding with `Bool(false)`.
+        if node.kind == "Popup" {
+            if let Some(bp) = &node.bind {
+                return Some(bp.clone());
+            }
+        }
+        None
+    }
+
+    fn close_single_context_menu(&mut self, menu_id: &InstanceId) {
+        if let Some(st) = self.instances.state_mut(menu_id) {
+            st.insert("open".into(), TypedValue::Bool(false));
+            st.shift_remove("hovered_path");
+        }
+        if let Some(bp) = self
+            .id_to_node_index
+            .get(menu_id)
+            .and_then(|p| node_at_path(&self.active_root, p))
+            .and_then(Self::menu_open_bind_path)
+        {
+            let _ = self.reactive.request_write(&bp, TypedValue::Bool(false));
+        }
+        self.restore_focus_for_closed_overlay(menu_id);
+        self.dirty_paint = true;
+    }
+
+    fn dismiss_focused_menu_without_restoring_focus(&mut self, menu_id: &InstanceId) {
+        if let Some(st) = self.instances.state_mut(menu_id) {
+            st.insert("open".into(), TypedValue::Bool(false));
+            st.shift_remove("hovered_path");
+        }
+        if let Some(bp) = self
+            .id_to_node_index
+            .get(menu_id)
+            .and_then(|p| node_at_path(&self.active_root, p))
+            .and_then(Self::menu_open_bind_path)
+        {
+            let _ = self.reactive.request_write(&bp, TypedValue::Bool(false));
+        }
+        self.remove_overlay_from_restore_stack(menu_id);
+        self.dirty_paint = true;
+    }
+
+    fn close_open_context_menus_without_restoring_focus(&mut self) -> bool {
+        // Snapshot open context menus before mutating any of them so closing one cannot alter
+        // visibility of a nested menu mid-pass.
+        let to_close: Vec<(InstanceId, Option<String>)> = self
+            .id_to_node_index
+            .keys()
+            .filter_map(|inst_id| {
+                let path = self.id_to_node_index.get(inst_id)?;
+                let node = node_at_path(&self.active_root, path)?;
+                if !matches!(node.kind.as_str(), "ContextMenu" | "Menu") {
+                    return None;
+                }
+                if !self.is_context_menu_open(inst_id) {
+                    return None;
+                }
+                Some((inst_id.clone(), Self::menu_open_bind_path(node)))
+            })
+            .collect();
+        if to_close.is_empty() {
+            return false;
+        }
+        for (inst_id, bind_path) in to_close {
+            if let Some(st) = self.instances.state_mut(&inst_id) {
+                st.insert("open".into(), TypedValue::Bool(false));
+                st.shift_remove("hovered_path");
+            }
+            if let Some(bp) = bind_path {
+                let _ = self.reactive.request_write(&bp, TypedValue::Bool(false));
+            }
+            self.remove_overlay_from_restore_stack(&inst_id);
+        }
+        self.dirty_paint = true;
+        true
+    }
+
+    /// Close all currently open popups, context menus, combobox dropdowns, and menu bar dropdowns (`C7`, `N9`).
+    ///
+    /// Explicit host dismissal also clears stale `open=true` state on currently hidden overlays
+    /// (such as a `ComboBox` whose `visible` binding turned `false` while open) so showing them
+    /// later does not resurrect the dismissed dropdown.
+    pub fn close_overlays(&mut self) -> bool {
+        self.close_overlays_inner(true)
+    }
+
+    fn close_overlays_inner(&mut self, include_hidden: bool) -> bool {
+        enum PendingOverlayClose {
+            Standard {
+                inst_id: InstanceId,
+                track_dismissal: bool,
+                bind_path: Option<String>,
+            },
+            MenuBar {
+                inst_id: InstanceId,
+            },
+        }
+        // Phase 1: Snapshot all open overlays under pre-dismissal visibility so closing an outer
+        // `Popup` cannot hide a nested open overlay before it is inspected.
+        let mut pending: Vec<PendingOverlayClose> = Vec::new();
+        for (inst_id, path) in &self.id_to_node_index {
+            let Some(node) = node_at_path(&self.active_root, path) else {
+                continue;
+            };
+            let kind = node.kind.as_str();
+            let is_visible = self.is_node_visible_in_tree(inst_id);
+            if matches!(
+                kind,
+                "ContextMenu" | "Menu" | "Popup" | "ComboBox" | "ColorPicker"
+            ) {
+                let explicit_state_open = matches!(
+                    self.instances.state(inst_id).and_then(|s| s.get("open")),
+                    Some(TypedValue::Bool(true))
+                );
+                let is_open_now = if is_visible {
+                    self.overlay_can_open(inst_id)
+                        && if kind == "Popup" {
+                            self.is_popup_open(inst_id)
+                        } else {
+                            self.is_context_menu_open(inst_id)
+                        }
+                } else if include_hidden {
+                    explicit_state_open
+                        || (Self::menu_open_bind_path(node).is_some()
+                            && if kind == "Popup" {
+                                self.is_popup_open(inst_id)
+                            } else {
+                                self.is_context_menu_open(inst_id)
+                            })
+                } else {
+                    false
+                };
+                if is_open_now {
+                    pending.push(PendingOverlayClose::Standard {
+                        inst_id: inst_id.clone(),
+                        track_dismissal: matches!(kind, "Popup" | "ContextMenu" | "Menu"),
+                        bind_path: if matches!(kind, "Popup" | "ContextMenu" | "Menu") {
+                            Self::menu_open_bind_path(node)
+                        } else {
+                            None
+                        },
+                    });
+                }
+            } else if kind == "MenuBar" && (is_visible || include_hidden) {
+                let mb_open = self.instances.state(inst_id).is_some_and(|st| {
+                    st.get("open_menu").is_some()
+                        || matches!(st.get("menu_open"), Some(TypedValue::Bool(true)))
+                });
+                if mb_open {
+                    pending.push(PendingOverlayClose::MenuBar {
+                        inst_id: inst_id.clone(),
+                    });
+                }
+            }
+        }
+        if pending.is_empty() {
+            return false;
+        }
+        // Phase 2: Mutate every snapshotted overlay and emit its close writes.
+        let mut dismissed_ids: Vec<InstanceId> = Vec::new();
+        for item in pending {
+            match item {
+                PendingOverlayClose::Standard {
+                    inst_id,
+                    track_dismissal,
+                    bind_path,
+                } => {
+                    if let Some(st) = self.instances.state_mut(&inst_id) {
+                        st.insert("open".into(), TypedValue::Bool(false));
+                        st.shift_remove("hovered_path");
+                    }
+                    if let Some(bp) = bind_path {
+                        let _ = self.reactive.request_write(&bp, TypedValue::Bool(false));
+                    }
+                    if track_dismissal {
+                        dismissed_ids.push(inst_id);
+                    }
+                }
+                PendingOverlayClose::MenuBar { inst_id } => {
+                    if let Some(st) = self.instances.state_mut(&inst_id) {
+                        st.shift_remove("open_menu");
+                        st.insert("menu_open".into(), TypedValue::Bool(false));
+                        st.shift_remove("hovered_path");
+                    }
+                }
+            }
+        }
+        self.restore_focus_after_overlay_close(&dismissed_ids);
+        self.dirty_paint = true;
+        true
     }
 
     /// Return `true` when the UI has pending layout/paint/animation/spinner/tooltip work (`N14`).
@@ -805,12 +1588,50 @@ impl UnifiedUiEngine {
     }
 
     /// Take ownership of any live drag started inside this session for cross-session handoff (`A3`, `G-102`).
+    ///
+    /// Releases the source session's corresponding pointer press chain, pressed state, capture,
+    /// and gesture tracker without emitting a duplicate drop event.
     pub fn take_active_drag(&mut self) -> Option<ActiveDrag> {
-        let drag = self.active_drag.take();
-        if drag.is_some() {
-            self.dirty_paint = true;
+        let drag = self.active_drag.take()?;
+        if self
+            .drag_candidate
+            .as_ref()
+            .is_some_and(|c| c.surface_id == drag.surface_id && c.pointer_id == drag.pointer_id)
+        {
+            self.drag_candidate = None;
         }
-        drag
+        let mut released_ids: Vec<InstanceId> = Vec::new();
+        self.active_press_chains.retain(|(sid, pid, _), chain| {
+            if *sid == drag.surface_id && *pid == drag.pointer_id {
+                released_ids.extend(chain.iter().cloned());
+                false
+            } else {
+                true
+            }
+        });
+        for id in released_ids {
+            let still_pressed = self
+                .active_press_chains
+                .values()
+                .any(|ch| ch.first() == Some(&id));
+            if !still_pressed {
+                self.pressed.shift_remove(&id);
+            }
+        }
+        if let Some(src_id) = self.instance_id_by_author(&drag.source_author_id) {
+            let still_pressed = self
+                .active_press_chains
+                .values()
+                .any(|ch| ch.first() == Some(&src_id));
+            if !still_pressed {
+                self.pressed.shift_remove(&src_id);
+            }
+        }
+        self.instances
+            .release_capture_on_surface(drag.surface_id, drag.pointer_id);
+        self.gestures.cancel_pointer(drag.pointer_id);
+        self.dirty_paint = true;
+        Some(drag)
     }
 
     /// Set or clear an external drag ghost pill rendered over this overlay session (`A3`, `G-102`).
@@ -909,8 +1730,10 @@ impl UnifiedUiEngine {
             .nodes
             .get(inst_id)
             .and_then(|n| n.parent.as_ref())
-            .and_then(|p| self.layout.rects.get(&p.author_id))
-            .copied()
+            .and_then(|p| {
+                self.screen_rect_for_instance(p)
+                    .or_else(|| self.layout.rects.get(&p.author_id).copied())
+            })
             .unwrap_or(fallback)
     }
 
@@ -995,55 +1818,114 @@ impl UnifiedUiEngine {
     /// Read the current 2D scroll offset `(scroll_x, scroll_y)` of a node (`N6`).
     pub fn scroll_offset(&self, author_id: &str) -> Option<(f32, f32)> {
         let id = self.instance_id_by_author(author_id)?;
-        let st = self.instances.state(&id)?;
-        let sx = st
-            .get("scroll_x")
-            .and_then(TypedValue::as_f64)
-            .unwrap_or(0.0) as f32;
-        let sy = st
-            .get("scroll_y")
-            .and_then(TypedValue::as_f64)
-            .unwrap_or(0.0) as f32;
-        Some((sx, sy))
+        if !self.instances.nodes.contains_key(&id) {
+            return None;
+        }
+        Some(self.effective_scroll_for_instance(&id))
     }
 
-    /// Return the live screen-space rectangle of `author_id` accounting for all ancestor
-    /// `ScrollView` scroll offsets (`F3`, `G-76`).
-    pub fn screen_rect(&self, author_id: &str) -> Option<Rect> {
-        let inst_id = self.instance_id_by_author(author_id)?;
-        let mut r = *self.layout.rects.get(author_id)?;
-        for anc in self.ancestor_chain(&inst_id).into_iter().skip(1) {
-            if let Some(st) = self.instances.state(&anc) {
-                let sx = st
-                    .get("scroll_x")
-                    .and_then(TypedValue::as_f64)
-                    .unwrap_or(0.0) as f32;
-                let sy = st
-                    .get("scroll_y")
-                    .and_then(TypedValue::as_f64)
-                    .unwrap_or(0.0) as f32;
-                if sx != 0.0 || sy != 0.0 {
+    fn effective_scroll_for_instance(&self, inst_id: &InstanceId) -> (f32, f32) {
+        let st = self.instances.state(inst_id);
+        let props = self.resolved_props.get(inst_id);
+        let sx = st
+            .and_then(|s| s.get("scroll_x").and_then(TypedValue::as_f64))
+            .or_else(|| props.and_then(|p| p.get("scroll_x").and_then(TypedValue::as_f64)))
+            .unwrap_or(0.0) as f32;
+        let sy = st
+            .and_then(|s| s.get("scroll_y").and_then(TypedValue::as_f64))
+            .or_else(|| props.and_then(|p| p.get("scroll_y").and_then(TypedValue::as_f64)))
+            .unwrap_or(0.0) as f32;
+        (sx, sy)
+    }
+
+    fn is_global_z_layer(&self, inst_id: &InstanceId) -> bool {
+        matches!(
+            self.resolved_props
+                .get(inst_id)
+                .and_then(|p| p.get("z_layer")),
+            Some(TypedValue::Enum(s) | TypedValue::String(s))
+                if s == "foreground" || s == "background"
+        )
+    }
+
+    fn screen_rect_for_instance(&self, inst_id: &InstanceId) -> Option<Rect> {
+        let mut r = *self.layout.rects.get(&inst_id.author_id)?;
+        if self.is_global_z_layer(inst_id) {
+            return Some(r);
+        }
+        let mut child_id = inst_id;
+        let mut cur = self
+            .instances
+            .nodes
+            .get(inst_id)
+            .and_then(|n| n.parent.as_ref());
+        while let Some(anc) = cur {
+            let bypassed_scroll = self
+                .unclipped_layer_children
+                .contains(&(anc.author_id.clone(), child_id.author_id.clone()));
+            if !bypassed_scroll {
+                let (sx, sy) = self.effective_scroll_for_instance(anc);
+                if sx.abs() > 1e-4 || sy.abs() > 1e-4 {
                     r.x -= sx;
                     r.y -= sy;
                 }
             }
+            if self.is_global_z_layer(anc) {
+                break;
+            }
+            child_id = anc;
+            cur = self
+                .instances
+                .nodes
+                .get(anc)
+                .and_then(|n| n.parent.as_ref());
         }
         Some(r)
     }
 
+    /// Return the live screen-space rectangle of `author_id` accounting for all ancestor
+    /// `ScrollView` scroll offsets and global `z_layer` escapes (`F3`, `G-76`).
+    pub fn screen_rect(&self, author_id: &str) -> Option<Rect> {
+        let inst_id = self.instance_id_by_author(author_id)?;
+        self.screen_rect_for_instance(&inst_id)
+    }
+
     /// Return the visible (clipped) screen-space rectangle of `author_id`, intersecting its
-    /// scrolled rect with all clipping/scrollable ancestors (`None` if fully clipped out, `F3`, `G-76`).
+    /// scrolled rect with all clipping/scrollable ancestors (`None` if hidden, inside an inactive
+    /// Dock tab, or fully clipped out, `F3`, `G-76`).
     pub fn visible_rect(&self, author_id: &str) -> Option<Rect> {
         let inst_id = self.instance_id_by_author(author_id)?;
+        if !self.is_node_visible_in_tree(&inst_id) {
+            return None;
+        }
+        let chain = self.ancestor_chain(&inst_id);
         let mut vis = self.screen_rect(author_id)?;
-        for anc in self.ancestor_chain(&inst_id).into_iter().skip(1) {
+        if self.is_global_z_layer(&inst_id) {
+            return Some(vis);
+        }
+        for idx in 1..chain.len() {
+            let anc = &chain[idx];
+            let child_under_anc = &chain[idx - 1];
+            // Stop walking ancestor clips once we cross a global z-layer boundary (`foreground` /
+            // `background`), matching `emit_node_paint_and_hit` and `screen_rect_for_instance`.
+            if self.is_global_z_layer(child_under_anc) {
+                break;
+            }
+            // Children emitted inside an unclipped composite layer (e.g. floating Dock panes)
+            // bypass `anc`'s own clip while still intersecting clips from higher ancestors.
+            if self
+                .unclipped_layer_children
+                .contains(&(anc.author_id.clone(), child_under_anc.author_id.clone()))
+            {
+                continue;
+            }
             let clips = self
                 .id_to_node_index
-                .get(&anc)
+                .get(anc)
                 .and_then(|p| node_at_path(&self.active_root, p))
                 .is_some_and(|n| {
                     matches!(n.kind.as_str(), "ScrollView" | "Scroll")
-                        || self.resolved_props.get(&anc).is_some_and(|pr| {
+                        || self.resolved_props.get(anc).is_some_and(|pr| {
                             matches!(pr.get("clip"), Some(TypedValue::Bool(true)))
                                 || matches!(
                                     pr.get("overflow").and_then(TypedValue::as_str),
@@ -1137,47 +2019,450 @@ impl UnifiedUiEngine {
         changed
     }
 
-    /// Immediately propagate committed `<->` writes (or external `set_state`) into `resolved_props`
-    /// so consecutive `text_input` / `key_event` calls without an intervening `resolve_frame` always
-    /// edit the latest value (`I2`, `G-86`).
-    pub fn sync_bound_resolved_props(&mut self, writes: &[(String, TypedValue)]) {
-        if writes.is_empty() {
-            return;
+    /// Immediately propagate one committed `<->` write (or external `set_state`) into
+    /// `resolved_props`, skipping properties currently on the zero-clone `borrowed_list_props`
+    /// fast path while preserving the true previous-frame snapshot in `synced_prop_backups` so
+    /// `resolve_frame_ref` detects layout and transition changes accurately (`I2`, `G-86`).
+    pub fn sync_bound_resolved_prop(&mut self, path: &str, value: &TypedValue) {
+        self.sync_bound_resolved_prop_inner(path, value);
+    }
+
+    fn sync_bound_resolved_prop_inner(&mut self, path: &str, value: &TypedValue) {
+        struct PendingPropSync {
+            inst_id: InstanceId,
+            kind: String,
+            synth_props: Option<IndexMap<String, TypedValue>>,
         }
+        let is_list = matches!(value, TypedValue::List(_));
+        let allow_borrow_lists = !self.reactive.has_computed();
+        let mut to_sync: Vec<PendingPropSync> = Vec::new();
         for (inst_id, node_path) in &self.id_to_node_index {
-            if let Some(ir_node) = node_at_path(&self.active_root, node_path) {
-                if let Some(ref bp) = ir_node.bind {
-                    if let Some((_, val)) = writes.iter().rev().find(|(p, _)| p == bp) {
+            let Some(ir_node) = node_at_path(&self.active_root, node_path) else {
+                continue;
+            };
+            let has_full_snapshot =
+                !self.has_resolved_props_snapshot || self.resolved_props.contains_key(inst_id);
+            let mut synth_props: Option<IndexMap<String, TypedValue>> = None;
+            let mut updated_node = false;
+
+            let is_hovered = self.hovered.contains(inst_id);
+            let is_pressed = self.pressed.contains(inst_id);
+            let is_focused = self.instances.focus.as_ref() == Some(inst_id);
+            let disabled = ir_node.flags.iter().any(|f| f == "disabled")
+                || match ir_node.props.get("disabled") {
+                    Some(PropValue::Binding(bp) | PropValue::WritableBinding(bp)) if bp == path => {
+                        matches!(value, TypedValue::Bool(true))
+                    }
+                    Some(PropValue::Literal(TypedValue::Bool(b))) => *b,
+                    Some(PropValue::Binding(bp) | PropValue::WritableBinding(bp)) => matches!(
+                        self.reactive
+                            .in_flight_writes()
+                            .get(bp)
+                            .or_else(|| self.reactive.inputs().get(bp))
+                            .or_else(|| self.last_bindings.get(bp)),
+                        Some(TypedValue::Bool(true))
+                    ),
+                    _ => matches!(
                         self.resolved_props
-                            .entry(inst_id.clone())
-                            .or_default()
-                            .insert("value".into(), val.clone());
+                            .get(inst_id)
+                            .and_then(|p| p.get("disabled")),
+                        Some(TypedValue::Bool(true))
+                    ),
+                };
+            let is_selected = self
+                .instances
+                .state(inst_id)
+                .and_then(|s| s.get("selected"))
+                .and_then(TypedValue::as_bool)
+                .unwrap_or(false)
+                || match ir_node.props.get("selected") {
+                    Some(PropValue::Binding(bp) | PropValue::WritableBinding(bp)) if bp == path => {
+                        matches!(value, TypedValue::Bool(true))
+                    }
+                    Some(PropValue::Literal(TypedValue::Bool(true))) => true,
+                    _ => matches!(
+                        self.resolved_props
+                            .get(inst_id)
+                            .and_then(|p| p.get("selected")),
+                        Some(TypedValue::Bool(true))
+                    ),
+                };
+            let is_state_active = |st: InteractionState| -> bool {
+                if disabled
+                    && matches!(
+                        st,
+                        InteractionState::Hover
+                            | InteractionState::Focus
+                            | InteractionState::Pressed
+                    )
+                {
+                    return false;
+                }
+                match st {
+                    InteractionState::Normal => true,
+                    InteractionState::Selected => is_selected,
+                    InteractionState::Hover => is_hovered,
+                    InteractionState::Focus => is_focused,
+                    InteractionState::Pressed => is_pressed,
+                    InteractionState::Disabled => disabled,
+                }
+            };
+            let winning_active_state_pv = |prop_k: &str| -> Option<&PropValue> {
+                ir_node
+                    .states
+                    .iter()
+                    .filter(|sr| is_state_active(sr.state))
+                    .filter_map(|sr| sr.props.get(prop_k).map(|pv| (sr.state, pv)))
+                    .max_by_key(|(st, _)| *st)
+                    .map(|(_, pv)| pv)
+            };
+
+            let mut apply_prop_update =
+                |prop_k: &str,
+                 bp: &str,
+                 can_borrow: bool,
+                 resolved_props: &mut IndexMap<InstanceId, IndexMap<String, TypedValue>>,
+                 borrowed_list_props: &mut IndexMap<InstanceId, Vec<(String, String)>>,
+                 synced_prop_backups: &mut IndexMap<(InstanceId, String), Option<TypedValue>>,
+                 synth_props: &mut Option<IndexMap<String, TypedValue>>| {
+                    if !has_full_snapshot {
+                        // Hidden `if`-branch node skipped last frame: deliver the synced property
+                        // via a transient map so `on_props_sync` observes between-frame resets
+                        // without polluting `resolved_props` with a partial snapshot.
+                        if !is_list {
+                            synth_props
+                                .get_or_insert_with(IndexMap::new)
+                                .insert(prop_k.to_string(), value.clone());
+                            updated_node = true;
+                        }
+                        return;
+                    }
+                    let is_borrowed = borrowed_list_props
+                        .get(inst_id)
+                        .is_some_and(|v| v.iter().any(|(k, _)| k == prop_k));
+                    if is_list && can_borrow {
+                        if let Some(entry) = resolved_props.get_mut(inst_id) {
+                            if entry.contains_key(prop_k) {
+                                let backup_key = (inst_id.clone(), prop_k.to_string());
+                                let prev = entry.swap_remove(prop_k);
+                                synced_prop_backups.entry(backup_key).or_insert(prev);
+                            }
+                        }
+                        if !is_borrowed {
+                            let list = borrowed_list_props.entry(inst_id.clone()).or_default();
+                            list.retain(|(ek, _)| ek != prop_k);
+                            list.push((prop_k.to_string(), bp.to_string()));
+                        }
+                        updated_node = true;
+                    } else if !is_borrowed || !is_list {
+                        if is_borrowed {
+                            if let Some(list) = borrowed_list_props.get_mut(inst_id) {
+                                list.retain(|(ek, _)| ek != prop_k);
+                            }
+                        }
+                        let entry = resolved_props.entry(inst_id.clone()).or_default();
+                        let backup_key = (inst_id.clone(), prop_k.to_string());
+                        synced_prop_backups
+                            .entry(backup_key)
+                            .or_insert_with(|| entry.get(prop_k).cloned());
+                        entry.insert(prop_k.to_string(), value.clone());
+                        updated_node = true;
+                    }
+                };
+
+            // 1. Two-way `<->` binding (highest priority in `resolve_node_recursive`).
+            if let Some(ref bp) = ir_node.bind {
+                if bp == path {
+                    apply_prop_update(
+                        "value",
+                        bp,
+                        allow_borrow_lists,
+                        &mut self.resolved_props,
+                        &mut self.borrowed_list_props,
+                        &mut self.synced_prop_backups,
+                        &mut synth_props,
+                    );
+                }
+            }
+
+            // 2. Active state rules whose winning rule itself binds `path`.
+            let mut state_prop_keys: IndexSet<&str> = IndexSet::new();
+            for sr in &ir_node.states {
+                if is_state_active(sr.state) {
+                    for k in sr.props.keys() {
+                        state_prop_keys.insert(k.as_str());
                     }
                 }
-                for (prop_k, prop_v) in &ir_node.props {
-                    if let PropValue::Binding(bp) = prop_v {
-                        if let Some((_, val)) = writes.iter().rev().find(|(p, _)| p == bp) {
-                            self.resolved_props
-                                .entry(inst_id.clone())
-                                .or_default()
-                                .insert(prop_k.clone(), val.clone());
+            }
+            for prop_k in state_prop_keys {
+                if prop_k == "value" && ir_node.bind.is_some() {
+                    continue;
+                }
+                if let Some(PropValue::Binding(bp) | PropValue::WritableBinding(bp)) =
+                    winning_active_state_pv(prop_k)
+                {
+                    if bp == path {
+                        apply_prop_update(
+                            prop_k,
+                            bp,
+                            false,
+                            &mut self.resolved_props,
+                            &mut self.borrowed_list_props,
+                            &mut self.synced_prop_backups,
+                            &mut synth_props,
+                        );
+                    }
+                }
+            }
+
+            // 3. Named properties not shadowed by `<->` or an active state rule.
+            for (prop_k, prop_v) in &ir_node.props {
+                if prop_k == "value" && ir_node.bind.is_some() {
+                    continue;
+                }
+                if winning_active_state_pv(prop_k).is_some() {
+                    continue;
+                }
+                if let PropValue::Binding(bp) | PropValue::WritableBinding(bp) = prop_v {
+                    if bp == path {
+                        let can_borrow = allow_borrow_lists
+                            && !self
+                                .instance_overrides
+                                .get(&inst_id.author_id)
+                                .is_some_and(|m| m.contains_key(prop_k))
+                            && !ir_node.transitions.iter().any(|t| t.property == *prop_k);
+                        apply_prop_update(
+                            prop_k,
+                            bp,
+                            can_borrow,
+                            &mut self.resolved_props,
+                            &mut self.borrowed_list_props,
+                            &mut self.synced_prop_backups,
+                            &mut synth_props,
+                        );
+                    }
+                }
+            }
+
+            // 4. Positional property (e.g. `Dock #dock @layout` -> `dock_layout`) when not
+            // shadowed by named props, instance overrides, `<->`, or an active state rule.
+            if let Some(PropValue::Binding(bp) | PropValue::WritableBinding(bp)) =
+                &ir_node.positional
+            {
+                if bp == path {
+                    let pos_key = self
+                        .catalog
+                        .node_kind(&ir_node.kind)
+                        .and_then(|k| k.positional_prop.as_deref())
+                        .unwrap_or("text");
+                    let shadowed = ir_node.props.contains_key(pos_key)
+                        || self
+                            .instance_overrides
+                            .get(&inst_id.author_id)
+                            .is_some_and(|m| m.contains_key(pos_key))
+                        || winning_active_state_pv(pos_key).is_some()
+                        || (pos_key == "value" && ir_node.bind.is_some());
+                    if !shadowed {
+                        apply_prop_update(
+                            pos_key,
+                            bp,
+                            allow_borrow_lists,
+                            &mut self.resolved_props,
+                            &mut self.borrowed_list_props,
+                            &mut self.synced_prop_backups,
+                            &mut synth_props,
+                        );
+                    }
+                }
+            }
+
+            if updated_node {
+                to_sync.push(PendingPropSync {
+                    inst_id: inst_id.clone(),
+                    kind: ir_node.kind.clone(),
+                    synth_props,
+                });
+            }
+        }
+        // Immediately notify widget state sync hooks (including borrowed lists via zero-clone swap)
+        // so between-frame external A -> B -> A resets and sibling scalar updates see the exact
+        // same effective property map as the frame-time hook, carrying layout invalidation forward
+        // when an auto-sized widget updates its intrinsic sizing state.
+        for PendingPropSync {
+            inst_id,
+            kind,
+            synth_props: synth_opt,
+        } in to_sync
+        {
+            let Some(provider) = self.widget_registry.get(kind.as_str()).cloned() else {
+                continue;
+            };
+            if let Some(synth) = synth_opt {
+                if let Some(st) = self.instances.state_mut(&inst_id) {
+                    provider.on_props_sync(&synth, st);
+                }
+                continue;
+            }
+            let has_borrowed = self
+                .borrowed_list_props
+                .get(&inst_id)
+                .is_some_and(|v| !v.is_empty());
+            if has_borrowed {
+                let mut props = self
+                    .resolved_props
+                    .get_mut(&inst_id)
+                    .map(std::mem::take)
+                    .unwrap_or_default();
+                let swapped = self.swap_in_borrowed_lists(&inst_id, &mut props);
+                if let Some(st) = self.instances.state_mut(&inst_id) {
+                    let is_auto_sized = !(is_explicit_fixed_dim(props.get("width"))
+                        && is_explicit_fixed_dim(props.get("height")));
+                    let before = is_auto_sized.then(|| st.clone());
+                    provider.on_props_sync(&props, st);
+                    if let Some(prev) = before {
+                        if *st != prev {
+                            self.dirty_layout = true;
                         }
+                    }
+                }
+                self.swap_out_borrowed_lists(swapped, &mut props);
+                if let Some(slot) = self.resolved_props.get_mut(&inst_id) {
+                    *slot = props;
+                }
+            } else if let (Some(props), Some(st)) = (
+                self.resolved_props.get(&inst_id),
+                self.instances.state_mut(&inst_id),
+            ) {
+                let is_auto_sized = !(is_explicit_fixed_dim(props.get("width"))
+                    && is_explicit_fixed_dim(props.get("height")));
+                let before = is_auto_sized.then(|| st.clone());
+                provider.on_props_sync(props, st);
+                if let Some(prev) = before {
+                    if *st != prev {
+                        self.dirty_layout = true;
                     }
                 }
             }
         }
     }
 
+    /// Commit any queued reactive writes (e.g. after programmatic `close_overlays`) and sync them
+    /// into `resolved_props`, returning the committed host write commands.
+    pub fn commit_pending_writes(&mut self) -> Vec<crate::runtime::HostWriteCommand> {
+        self.commit_and_sync_writes()
+    }
+
+    /// Immediately propagate committed `<->` writes (or external `set_state`) into `resolved_props`
+    /// so consecutive `text_input` / `key_event` calls without an intervening `resolve_frame` always
+    /// edit the latest value (`I2`, `G-86`).
+    pub fn sync_bound_resolved_props(&mut self, writes: &[(String, TypedValue)]) {
+        for (path, val) in writes {
+            self.sync_bound_resolved_prop(path, val);
+        }
+    }
+
     fn commit_and_sync_writes(&mut self) -> Vec<crate::runtime::HostWriteCommand> {
         let committed = self.reactive.commit_writes();
-        if !committed.is_empty() {
-            let pairs: Vec<(String, TypedValue)> = committed
-                .iter()
-                .map(|w| (w.path.clone(), w.value.clone()))
-                .collect();
-            self.sync_bound_resolved_props(&pairs);
+        for w in &committed {
+            self.sync_bound_resolved_prop_inner(&w.path, &w.value);
         }
         committed
+    }
+}
+
+#[derive(Default)]
+struct PaintLayerBuffers {
+    cmds: Vec<DisplayCmd>,
+    hits: Vec<HitNode>,
+    query_hits: Vec<HitNode>,
+    drop_hits: Vec<HitNode>,
+}
+
+struct BorrowedListRestore {
+    prop_k: String,
+    /// `Some((bind_path, from_pending))` when this entry moved the list out of `pending` or `pool`;
+    /// `None` when a second property on the same widget aliased an already-moved binding and
+    /// received a temporary copy.
+    bind_p: Option<(String, bool)>,
+    prev_prop: Option<TypedValue>,
+}
+
+fn borrow_lists_into_props(
+    entries: &[(String, String)],
+    pool: &mut IndexMap<String, TypedValue>,
+    pending: Option<&mut IndexMap<String, TypedValue>>,
+    props: &mut IndexMap<String, TypedValue>,
+) -> Vec<BorrowedListRestore> {
+    let mut swapped: Vec<BorrowedListRestore> = Vec::with_capacity(entries.len());
+    let mut pending = pending;
+    for (prop_k, bind_p) in entries {
+        if swapped.iter().any(|r| r.prop_k == *prop_k) {
+            continue;
+        }
+        // Check already-borrowed alias FIRST so a second property referencing the same binding
+        // receives the exact same value (including an in-flight optimistic write) rather than
+        // falling back to an older host value in `pool`.
+        if let Some(owner_k) = swapped
+            .iter()
+            .find(|r| {
+                r.bind_p
+                    .as_ref()
+                    .is_some_and(|(bp, _)| bp == bind_p.as_str())
+            })
+            .map(|r| r.prop_k.clone())
+        {
+            if let Some(val) = props.get(&owner_k).cloned() {
+                let prev_prop = props.insert(prop_k.clone(), val);
+                swapped.push(BorrowedListRestore {
+                    prop_k: prop_k.clone(),
+                    bind_p: None,
+                    prev_prop,
+                });
+            }
+        } else if let Some(val) = pending.as_deref_mut().and_then(|p| p.swap_remove(bind_p)) {
+            let prev_prop = props.insert(prop_k.clone(), val);
+            swapped.push(BorrowedListRestore {
+                prop_k: prop_k.clone(),
+                bind_p: Some((bind_p.clone(), true)),
+                prev_prop,
+            });
+        } else if let Some(val) = pool.swap_remove(bind_p) {
+            let prev_prop = props.insert(prop_k.clone(), val);
+            swapped.push(BorrowedListRestore {
+                prop_k: prop_k.clone(),
+                bind_p: Some((bind_p.clone(), false)),
+                prev_prop,
+            });
+        }
+    }
+    swapped
+}
+
+fn return_lists_from_props(
+    swapped: Vec<BorrowedListRestore>,
+    pool: &mut IndexMap<String, TypedValue>,
+    pending: Option<&mut IndexMap<String, TypedValue>>,
+    props: &mut IndexMap<String, TypedValue>,
+) {
+    if swapped.is_empty() {
+        return;
+    }
+    let mut pending = pending;
+    for r in swapped.into_iter().rev() {
+        if let Some(val) = props.swap_remove(&r.prop_k) {
+            if let Some((bp, from_pending)) = r.bind_p {
+                if from_pending {
+                    if let Some(p) = pending.as_deref_mut() {
+                        p.insert(bp, val);
+                    }
+                } else {
+                    pool.insert(bp, val);
+                }
+            }
+        }
+        if let Some(old_prop) = r.prev_prop {
+            props.insert(r.prop_k, old_prop);
+        }
     }
 }
 
@@ -1238,6 +2523,11 @@ impl UnifiedUiEngine {
     }
 
     fn sync_template_reconcile(&mut self) -> Result<Vec<LifecycleEvent>, UiError> {
+        self.has_resolved_props_snapshot = false;
+        self.composite_hidden_nodes.clear();
+        self.unclipped_layer_children.clear();
+        self.last_borrowed_list_revs.clear();
+        self.last_borrowed_intrinsic_sizes.clear();
         let bindings_ref = if self.reactive.has_computed() {
             &self.last_bindings
         } else {
@@ -1270,7 +2560,14 @@ impl UnifiedUiEngine {
                 self.pressed.shift_remove(id);
             }
         }
+        let mut author_map = IndexMap::with_capacity(id_map.len());
+        for id in id_map.keys() {
+            author_map
+                .entry(id.author_id.clone())
+                .or_insert_with(|| id.clone());
+        }
         self.id_to_node_index = id_map;
+        self.author_to_instance_id = author_map;
         self.focus_order = focus_order;
         self.last_lifecycle = events.clone();
         self.dirty_layout = true;
@@ -1278,12 +2575,9 @@ impl UnifiedUiEngine {
         Ok(events)
     }
 
-    /// Look up the `InstanceId` for a given author ID (e.g. `"save_btn"`).
+    /// Look up the `InstanceId` for a given author ID (e.g. `"save_btn"`) in O(1).
     pub fn instance_id_by_author(&self, author_id: &str) -> Option<InstanceId> {
-        self.id_to_node_index
-            .keys()
-            .find(|id| id.author_id == author_id)
-            .cloned()
+        self.author_to_instance_id.get(author_id).cloned()
     }
 
     /// Advance animations, evaluate reactive bindings, resolve cascade with incremental dirty tracking,
@@ -1388,69 +2682,70 @@ impl UnifiedUiEngine {
             || anim_changed
             || overrides_changed
             || pseudo_changed
+            || !self.synced_prop_backups.is_empty()
             || self.resolved_props.is_empty();
 
         let layout_props_changed = if need_resolve {
-            let prev_resolved = std::mem::take(&mut self.resolved_props);
-            self.borrowed_list_props.clear();
-            let mut budget = ExecutionBudget::default();
-            let root_clone = self.active_root.clone();
-            let use_computed = self.reactive.has_computed();
-            if use_computed {
-                let binding_vals = std::mem::take(&mut self.last_bindings);
-                let res = self.resolve_node_recursive(
-                    &root_clone,
-                    &mut Vec::new(),
-                    &binding_vals,
-                    &prev_resolved,
-                    false,
-                    &mut budget,
-                );
-                self.last_bindings = binding_vals;
-                res?;
-            } else {
-                // Zero-clone fast path (`C1`, `G-10`): borrow `reactive.inputs()` directly without
-                // cloning 4,000+ row lists on incremental append!
-                let inputs_swap = std::mem::take(self.reactive.inputs_mut());
-                let res = self.resolve_node_recursive(
-                    &root_clone,
-                    &mut Vec::new(),
-                    &inputs_swap,
-                    &prev_resolved,
-                    true,
-                    &mut budget,
-                );
-                *self.reactive.inputs_mut() = inputs_swap;
-                res?;
-            }
+            let props_layout_dirty = self.resolve_all_props()?;
+            // Synchronize widget cached state BEFORE measuring intrinsic layout so
+            // `preferred_size_measured` and painting always read the exact same state snapshot.
+            let synced_state_layout_dirty = self.sync_all_widget_props();
+            let borrowed_intrinsic_dirty = self.check_borrowed_intrinsic_layout_changed(measurer);
             self.dirty_layout
                 || vp_changed
-                || prev_resolved.len() != self.resolved_props.len()
-                || layout_relevant_props_changed(&prev_resolved, &self.resolved_props)
+                || props_layout_dirty
+                || synced_state_layout_dirty
+                || borrowed_intrinsic_dirty
         } else {
             vp_changed
         };
 
         if layout_props_changed {
-            let layout_root = self.build_layout_node(&self.active_root, &mut Vec::new(), measurer);
+            let mut borrowed_pool = std::mem::take(self.reactive.inputs_mut());
+            let layout_root = self.build_layout_node(
+                &self.active_root,
+                &mut Vec::new(),
+                measurer,
+                &mut borrowed_pool,
+            );
+            *self.reactive.inputs_mut() = borrowed_pool;
             self.layout = compute_layout(&layout_root, viewport, &self.layout_registry, measurer)?;
             self.counters.layout_passes += 1;
         }
         // Apply container widget child layout overrides (`Dock`, `FloatingWindow`, `Popup`) and refresh metadata (`C6`, `N5`, `N6`, `N9`).
+        let focus_before_overrides = self.instances.focus.clone();
         self.apply_container_layout_overrides(viewport, measurer)?;
+        if self.instances.focus != focus_before_overrides {
+            // Focus was restored after an overlay became hidden during this frame: re-resolve
+            // authored `:focus` styles immediately so the restored widget paints up-to-date.
+            let focus_layout_changed = self.resolve_all_props()?;
+            let focus_state_layout_changed = self.sync_all_widget_props();
+            let focus_borrowed_changed = self.check_borrowed_intrinsic_layout_changed(measurer);
+            if focus_layout_changed || focus_state_layout_changed || focus_borrowed_changed {
+                let mut borrowed_pool = std::mem::take(self.reactive.inputs_mut());
+                let layout_root = self.build_layout_node(
+                    &self.active_root,
+                    &mut Vec::new(),
+                    measurer,
+                    &mut borrowed_pool,
+                );
+                *self.reactive.inputs_mut() = borrowed_pool;
+                self.layout =
+                    compute_layout(&layout_root, viewport, &self.layout_registry, measurer)?;
+                self.counters.layout_passes += 1;
+                self.apply_container_layout_overrides(viewport, measurer)?;
+            }
+        }
+        let resolved_focus = self.instances.focus.clone();
         self.sync_post_layout_widget_metadata(viewport);
 
         // Build paint-ordered hierarchical HitNode tree & DisplayList from the SAME resolved properties & layout!
         let mut dl = DisplayList::new(viewport.w, viewport.h, color_profile);
-        let mut bg_cmds = Vec::new();
-        let mut bg_hits = Vec::new();
-        let mut bg_query_hits = Vec::new();
-        let mut normal_cmds = Vec::new();
-        let mut hit_nodes = Vec::new();
-        let mut query_hits = Vec::new();
-        let mut overlay_cmds = Vec::new();
-        let mut overlay_hits = Vec::new();
-        let mut overlay_query_hits = Vec::new();
+        let mut bg = PaintLayerBuffers::default();
+        let mut normal = PaintLayerBuffers::default();
+        let mut overlay = PaintLayerBuffers::default();
+        let mut unclipped_children: IndexSet<(String, String)> = IndexSet::new();
+        let mut composite_hidden: IndexSet<String> = IndexSet::new();
         let mut uses_time_materials = false;
         let mut has_spinners = false;
         let mut borrowed_pool = std::mem::take(self.reactive.inputs_mut());
@@ -1460,25 +2755,27 @@ impl UnifiedUiEngine {
             color_profile,
             measurer,
             true,
+            [0.0, 0.0],
             &mut borrowed_pool,
-            &mut bg_cmds,
-            &mut bg_hits,
-            &mut bg_query_hits,
-            &mut normal_cmds,
-            &mut hit_nodes,
-            &mut query_hits,
-            &mut overlay_cmds,
-            &mut overlay_hits,
-            &mut overlay_query_hits,
+            &mut bg,
+            &mut normal,
+            &mut overlay,
+            &mut unclipped_children,
+            &mut composite_hidden,
             &mut uses_time_materials,
             &mut has_spinners,
         );
         *self.reactive.inputs_mut() = borrowed_pool;
+        self.unclipped_layer_children = unclipped_children;
+        self.composite_hidden_nodes = composite_hidden;
+        if !self.overlay_restore_focus_stack.is_empty() {
+            self.reconcile_hidden_overlay_focus();
+        }
         // Append framework Drag & Drop ghost pill and drop-target highlight overlay (`C5`, `G-45`, `G-102`)
         if let Some(ref drag) = self.active_drag {
-            emit_active_drag_overlay(drag, &mut overlay_cmds);
+            emit_active_drag_overlay(drag, &mut overlay.cmds);
         } else if let Some(ref drag) = self.external_drag {
-            emit_active_drag_overlay(drag, &mut overlay_cmds);
+            emit_active_drag_overlay(drag, &mut overlay.cmds);
         }
         // Append universal / rich / disabled / external Tooltip overlay (`C3`, `G-43`, `A1`, `G-100`)
         if self.active_drag.is_none() && self.external_drag.is_none() {
@@ -1490,7 +2787,7 @@ impl UnifiedUiEngine {
                     &self.template.theme,
                     ext.max_width,
                     measurer,
-                    &mut overlay_cmds,
+                    &mut overlay.cmds,
                 );
             } else if !self.suppress_tooltip_overlay {
                 if let Some(ov) = self.active_tooltip_overlay() {
@@ -1501,22 +2798,26 @@ impl UnifiedUiEngine {
                         &self.template.theme,
                         ov.max_width,
                         measurer,
-                        &mut overlay_cmds,
+                        &mut overlay.cmds,
                     );
                 }
             }
         }
-        dl.commands.extend(bg_cmds);
-        dl.commands.extend(normal_cmds);
-        dl.commands.extend(overlay_cmds);
-        let mut all_hits = bg_hits;
-        all_hits.extend(hit_nodes);
-        all_hits.extend(overlay_hits);
-        let mut all_query_hits = bg_query_hits;
-        all_query_hits.extend(query_hits);
-        all_query_hits.extend(overlay_query_hits);
+        dl.commands.extend(bg.cmds);
+        dl.commands.extend(normal.cmds);
+        dl.commands.extend(overlay.cmds);
+        let mut all_hits = bg.hits;
+        all_hits.extend(normal.hits);
+        all_hits.extend(overlay.hits);
+        let mut all_query_hits = bg.query_hits;
+        all_query_hits.extend(normal.query_hits);
+        all_query_hits.extend(overlay.query_hits);
+        let mut all_drop_hits = bg.drop_hits;
+        all_drop_hits.extend(normal.drop_hits);
+        all_drop_hits.extend(overlay.drop_hits);
         self.hit_tree = all_hits;
         self.query_hit_tree = all_query_hits;
+        self.drop_hit_tree = all_drop_hits;
         self.has_time_materials = uses_time_materials;
         self.has_spinners = has_spinners;
         dl.validate()?;
@@ -1526,10 +2827,10 @@ impl UnifiedUiEngine {
         self.dirty_paint = false;
         self.last_viewport = Some(viewport);
         self.last_color_profile = Some(color_profile);
-        if pseudo_changed {
+        if pseudo_changed || resolved_focus != self.last_focus {
             self.last_hovered = self.hovered.clone();
             self.last_pressed = self.pressed.clone();
-            self.last_focus = self.instances.focus.clone();
+            self.last_focus = resolved_focus;
             self.last_focus_visible = self.focus_visible;
         }
         if overrides_changed {
@@ -1597,30 +2898,38 @@ impl UnifiedUiEngine {
         if kind == "pointerdown"
             && (button == PointerButton::Left || button == PointerButton::Right)
         {
-            let hit_is_overlay_owner = hit_at_point.as_ref().is_some_and(|h| {
-                self.id_to_node_index
-                    .get(h)
-                    .and_then(|p| node_at_path(&self.active_root, p))
-                    .is_some_and(|n| {
-                        matches!(
-                            n.kind.as_str(),
-                            "ContextMenu"
-                                | "Menu"
-                                | "Popup"
-                                | "ComboBox"
-                                | "MenuBar"
-                                | "ColorPicker"
-                        )
-                    })
-                    || self.ancestor_chain(h).iter().any(|anc| {
-                        self.id_to_node_index
-                            .get(anc)
-                            .and_then(|p| node_at_path(&self.active_root, p))
-                            .is_some_and(|n| matches!(n.kind.as_str(), "Popup" | "ContextMenu"))
-                    })
+            let hit_is_context_menu = hit_at_point.as_ref().is_some_and(|h| {
+                self.ancestor_chain(h).iter().any(|anc| {
+                    self.id_to_node_index
+                        .get(anc)
+                        .and_then(|p| node_at_path(&self.active_root, p))
+                        .is_some_and(|n| matches!(n.kind.as_str(), "ContextMenu" | "Menu"))
+                })
             });
+            let hit_is_overlay_owner = hit_is_context_menu
+                || hit_at_point.as_ref().is_some_and(|h| {
+                    self.id_to_node_index
+                        .get(h)
+                        .and_then(|p| node_at_path(&self.active_root, p))
+                        .is_some_and(|n| {
+                            matches!(
+                                n.kind.as_str(),
+                                "Popup" | "ComboBox" | "MenuBar" | "ColorPicker"
+                            )
+                        })
+                        || self.ancestor_chain(h).iter().any(|anc| {
+                            self.id_to_node_index
+                                .get(anc)
+                                .and_then(|p| node_at_path(&self.active_root, p))
+                                .is_some_and(|n| n.kind == "Popup")
+                        })
+                });
             if !hit_is_overlay_owner {
-                self.close_overlays();
+                self.close_overlays_inner(false);
+            } else if !hit_is_context_menu {
+                // Clicking an input or control inside a parent Popup (outside an open context menu)
+                // dismisses only open context menus without closing the Popup.
+                self.close_open_context_menus_without_restoring_focus();
             }
         }
 
@@ -1825,6 +3134,7 @@ impl UnifiedUiEngine {
                         .extend(self.gestures.pointer_up(pointer_id, None, x, y, now_ms));
                 }
             }
+            outcome.write_proposals = self.commit_and_sync_writes();
             return Ok(outcome);
         };
 
@@ -1954,7 +3264,10 @@ impl UnifiedUiEngine {
         let mut event_map = IndexMap::new();
         event_map.insert("x".into(), ExprVal::Num(x as f64));
         event_map.insert("y".into(), ExprVal::Num(y as f64));
-        if let Some(r) = self.layout.rects.get(&target.author_id) {
+        if let Some(r) = self
+            .screen_rect_for_instance(&target)
+            .or_else(|| self.layout.rects.get(&target.author_id).copied())
+        {
             event_map.insert("rx".into(), ExprVal::Num((x - r.x) as f64));
             event_map.insert("ry".into(), ExprVal::Num((y - r.y) as f64));
             event_map.insert("w".into(), ExprVal::Num(r.w as f64));
@@ -2030,11 +3343,11 @@ impl UnifiedUiEngine {
             // 3a. Registered widget interactive provider hook
             if !disabled {
                 if let Some(provider) = self.widget_registry.get(&ir_node.kind).cloned() {
+                    let was_ctx_menu_open = matches!(ir_node.kind.as_str(), "ContextMenu" | "Menu")
+                        && self.is_context_menu_open(&inst_id);
                     let rect = self
-                        .layout
-                        .rects
-                        .get(&inst_id.author_id)
-                        .copied()
+                        .screen_rect_for_instance(&inst_id)
+                        .or_else(|| self.layout.rects.get(&inst_id.author_id).copied())
                         .unwrap_or_default();
                     let mut props = self
                         .resolved_props
@@ -2098,6 +3411,12 @@ impl UnifiedUiEngine {
                     if let Some(live) = self.instances.nodes.get_mut(&inst_id) {
                         live.state = state_buf;
                     }
+                    if was_ctx_menu_open && !self.is_context_menu_open(&inst_id) {
+                        if let Some(bp) = Self::menu_open_bind_path(&ir_node) {
+                            staged_writes.push((bp, TypedValue::Bool(false)));
+                        }
+                        self.restore_focus_for_closed_overlay(&inst_id);
+                    }
                     if let Some(payload) = req_drag {
                         self.drag_candidate = Some(DragCandidate {
                             surface_id,
@@ -2134,11 +3453,16 @@ impl UnifiedUiEngine {
             }
 
             // 3b. Default node `-> action` on left pointerup ONLY when press+release match (`M8.5`)
+            let allow_default_click = self
+                .widget_registry
+                .get(&ir_node.kind)
+                .is_none_or(|p| p.fires_default_click_action());
             if !disabled
                 && kind == "pointerup"
                 && button == PointerButton::Left
                 && !widget_handled
                 && press_matched
+                && allow_default_click
             {
                 if let Some(act) = &ir_node.action {
                     staged_actions.push(self.interpolate_action(act));
@@ -2246,10 +3570,8 @@ impl UnifiedUiEngine {
                             if let Some(provider) = self.widget_registry.get(&ir_node.kind).cloned()
                             {
                                 let rect = self
-                                    .layout
-                                    .rects
-                                    .get(&target.author_id)
-                                    .copied()
+                                    .screen_rect_for_instance(&target)
+                                    .or_else(|| self.layout.rects.get(&target.author_id).copied())
                                     .unwrap_or_default();
                                 let mut props = self
                                     .resolved_props
@@ -2359,6 +3681,7 @@ impl UnifiedUiEngine {
         dy: f32,
     ) -> Result<FrameInputOutcome, UiError> {
         let mut outcome = FrameInputOutcome::default();
+        self.last_pointer_pos = [x, y];
         let target = self
             .hit_instance_at(x, y)
             .or_else(|| self.deepest_container_at(x, y));
@@ -2397,22 +3720,20 @@ impl UnifiedUiEngine {
                 continue;
             }
             if let Some(provider) = self.widget_registry.get(&ir_node.kind).cloned() {
+                let rect = self
+                    .screen_rect_for_instance(&inst_id)
+                    .or_else(|| self.layout.rects.get(&inst_id.author_id).copied())
+                    .unwrap_or_default();
+                let parent_rect = self.parent_rect_for(&inst_id, viewport);
                 let mut props = self
                     .resolved_props
                     .get_mut(&inst_id)
                     .map(std::mem::take)
                     .unwrap_or_default();
                 let swapped_lists = self.swap_in_borrowed_lists(&inst_id, &mut props);
-                let rect = self
-                    .layout
-                    .rects
-                    .get(&inst_id.author_id)
-                    .copied()
-                    .unwrap_or_default();
                 let clip_copy = self.clipboard_text.clone();
                 let measurer = Arc::clone(&self.text_measurer);
                 let mut state_buf = self.instances.state(&inst_id).cloned().unwrap_or_default();
-                let parent_rect = self.parent_rect_for(&inst_id, viewport);
                 let mut wctx = WidgetEventCtx {
                     author_id: &inst_id.author_id,
                     kind: &ir_node.kind,
@@ -2442,7 +3763,7 @@ impl UnifiedUiEngine {
                     dirty_layout: false,
                     dirty_paint: false,
                 };
-                let handled = provider.on_wheel(&mut wctx, eff_dx, eff_dy);
+                let handled = provider.on_wheel_at(&mut wctx, x, y, eff_dx, eff_dy);
                 self.apply_widget_event_side_effects(
                     surface_id,
                     0,
@@ -2536,7 +3857,7 @@ impl UnifiedUiEngine {
                 outcome.consumed = true;
                 return Ok(outcome);
             }
-            if self.close_overlays() {
+            if self.close_overlays_inner(false) {
                 outcome.consumed = true;
                 outcome.write_proposals = self.commit_and_sync_writes();
                 return Ok(outcome);
@@ -2549,7 +3870,15 @@ impl UnifiedUiEngine {
             .last_viewport
             .unwrap_or(Rect::new(0.0, 0.0, 1280.0, 720.0));
 
-        if let Some(focused_id) = self.instances.focus.clone() {
+        self.reconcile_hidden_overlay_focus();
+        let key_target = self.active_open_context_menu().or_else(|| {
+            self.instances
+                .focus
+                .clone()
+                .filter(|fid| self.is_node_visible_in_tree(fid))
+        });
+
+        if let Some(focused_id) = key_target {
             outcome.effective_target = Some(focused_id.clone());
             outcome.hit_author_id = Some(focused_id.author_id.clone());
 
@@ -2567,26 +3896,26 @@ impl UnifiedUiEngine {
                 let Some(ir_node) = node_at_path(&self.active_root, &path).cloned() else {
                     continue;
                 };
-                if is_node_disabled(&ir_node, self.resolved_props.get(&inst_id)) {
+                if self.is_instance_disabled(&inst_id, &ir_node) {
                     continue;
                 }
                 if let Some(provider) = self.widget_registry.get(&ir_node.kind).cloned() {
+                    let was_ctx_menu_open = matches!(ir_node.kind.as_str(), "ContextMenu" | "Menu")
+                        && self.is_context_menu_open(&inst_id);
+                    let rect = self
+                        .screen_rect_for_instance(&inst_id)
+                        .or_else(|| self.layout.rects.get(&inst_id.author_id).copied())
+                        .unwrap_or_default();
+                    let parent_rect = self.parent_rect_for(&inst_id, viewport);
                     let mut props = self
                         .resolved_props
                         .get_mut(&inst_id)
                         .map(std::mem::take)
                         .unwrap_or_default();
                     let swapped_lists = self.swap_in_borrowed_lists(&inst_id, &mut props);
-                    let rect = self
-                        .layout
-                        .rects
-                        .get(&inst_id.author_id)
-                        .copied()
-                        .unwrap_or_default();
                     let clip_copy = self.clipboard_text.clone();
                     let measurer = Arc::clone(&self.text_measurer);
                     let mut state_buf = self.instances.state(&inst_id).cloned().unwrap_or_default();
-                    let parent_rect = self.parent_rect_for(&inst_id, viewport);
                     let mut wctx = WidgetEventCtx {
                         author_id: &inst_id.author_id,
                         kind: &ir_node.kind,
@@ -2633,6 +3962,12 @@ impl UnifiedUiEngine {
                     if let Some(live) = self.instances.nodes.get_mut(&inst_id) {
                         live.state = state_buf;
                     }
+                    if was_ctx_menu_open && !self.is_context_menu_open(&inst_id) {
+                        if let Some(bp) = Self::menu_open_bind_path(&ir_node) {
+                            staged_writes.push((bp, TypedValue::Bool(false)));
+                        }
+                        self.restore_focus_for_closed_overlay(&inst_id);
+                    }
                     if handled {
                         outcome.consumed = true;
                         break;
@@ -2649,8 +3984,12 @@ impl UnifiedUiEngine {
             }
         }
 
-        // Focus traversal on unconsumed Tab / Shift+Tab
+        // Focus traversal on unconsumed Tab / Shift+Tab: dismiss only the active context menu
+        // (leaving any parent Popup intact) and restore its saved focus before traversing.
         if !outcome.consumed && key.key == "Tab" {
+            if let Some(menu_id) = self.active_open_context_menu() {
+                self.close_single_context_menu(&menu_id);
+            }
             self.cycle_focus(key.modifiers.shift);
             if let Some(focused_author) = self.instances.focus.as_ref().map(|i| i.author_id.clone())
             {
@@ -2677,7 +4016,13 @@ impl UnifiedUiEngine {
         if text.is_empty() {
             return Ok(outcome);
         }
-        let Some(focused_id) = self.instances.focus.clone() else {
+        self.reconcile_hidden_overlay_focus();
+        let Some(focused_id) = self
+            .instances
+            .focus
+            .clone()
+            .filter(|fid| self.is_node_visible_in_tree(fid))
+        else {
             return Ok(outcome);
         };
         outcome.effective_target = Some(focused_id.clone());
@@ -2689,7 +4034,7 @@ impl UnifiedUiEngine {
         let Some(ir_node) = node_at_path(&self.active_root, &path).cloned() else {
             return Ok(outcome);
         };
-        if is_node_disabled(&ir_node, self.resolved_props.get(&focused_id)) {
+        if self.is_instance_disabled(&focused_id, &ir_node) {
             return Ok(outcome);
         }
 
@@ -2700,17 +4045,17 @@ impl UnifiedUiEngine {
             .unwrap_or(Rect::new(0.0, 0.0, 1280.0, 720.0));
 
         if let Some(provider) = self.widget_registry.get(&ir_node.kind).cloned() {
-            let props = self
+            let rect = self
+                .screen_rect_for_instance(&focused_id)
+                .or_else(|| self.layout.rects.get(&focused_id.author_id).copied())
+                .unwrap_or_default();
+            let parent_rect = self.parent_rect_for(&focused_id, viewport);
+            let mut props = self
                 .resolved_props
                 .get_mut(&focused_id)
                 .map(std::mem::take)
                 .unwrap_or_default();
-            let rect = self
-                .layout
-                .rects
-                .get(&focused_id.author_id)
-                .copied()
-                .unwrap_or_default();
+            let swapped_lists = self.swap_in_borrowed_lists(&focused_id, &mut props);
             let clip_copy = self.clipboard_text.clone();
             let measurer = Arc::clone(&self.text_measurer);
             let mut state_buf = self
@@ -2718,7 +4063,6 @@ impl UnifiedUiEngine {
                 .state(&focused_id)
                 .cloned()
                 .unwrap_or_default();
-            let parent_rect = self.parent_rect_for(&focused_id, viewport);
             let mut wctx = WidgetEventCtx {
                 author_id: &focused_id.author_id,
                 kind: &ir_node.kind,
@@ -2758,6 +4102,7 @@ impl UnifiedUiEngine {
                 &mut staged_writes,
                 &mut outcome,
             );
+            self.swap_out_borrowed_lists(swapped_lists, &mut props);
             if let Some(slot) = self.resolved_props.get_mut(&focused_id) {
                 *slot = props;
             }
@@ -2815,15 +4160,10 @@ impl UnifiedUiEngine {
     /// Never mutates state or fires commands. Respects transforms, clips, scroll offsets,
     /// `z_layer`, `pointer_events="none"`, opaque panels, and `ViewportHole` cutouts.
     pub fn hit_test_query(&self, x: f32, y: f32) -> Option<UiHitResult> {
-        let mut root_hit = HitNode::new("__query_hit_root");
-        root_hit.children = self.query_hit_tree.clone();
-        let aid = hit_test(&root_hit, [x, y])?;
-        let inst_id = self
-            .id_to_node_index
-            .keys()
-            .find(|id| id.author_id == aid)
-            .cloned();
-        let Some(inst_id) = inst_id else {
+        let aid = hit_test_slice_filtered(&self.query_hit_tree, [x, y], &|id| {
+            self.is_hit_author_live(id)
+        })?;
+        let Some(inst_id) = self.author_to_instance_id.get(&aid).cloned() else {
             return Some(UiHitResult {
                 author_id: aid,
                 kind: "Unknown".into(),
@@ -2839,7 +4179,7 @@ impl UnifiedUiEngine {
             props.and_then(|p| p.get("viewport_hole")),
             Some(TypedValue::Bool(true))
         ) || ir_node.flags.iter().any(|f| f == "viewport_hole");
-        let disabled = is_node_disabled(ir_node, props);
+        let disabled = self.is_instance_disabled(&inst_id, ir_node);
         let interactive = !is_hole
             && !disabled
             && (self.widget_registry.contains(&ir_node.kind)
@@ -2883,33 +4223,88 @@ impl UnifiedUiEngine {
     }
 
     /// Programmatically set or clear focus by author ID (`N8`, `M10a`).
+    ///
+    /// Leaves any menu-dismissal `open=@!path` write queued on `self.reactive` so direct-engine
+    /// hosts can drain it via [`Self::commit_pending_writes`] without silently dropping it.
     pub fn set_focus_by_author(&mut self, author_id: Option<&str>, focus_visible: bool) -> bool {
+        self.set_focus_by_author_inner(author_id, focus_visible, false)
+            .0
+    }
+
+    /// Programmatically set or clear focus by author ID and return any binding writes committed
+    /// when dismissing a previously focused context menu (`N8`, `M10a`).
+    pub fn set_focus_by_author_with_writes(
+        &mut self,
+        author_id: Option<&str>,
+        focus_visible: bool,
+    ) -> (bool, Vec<crate::runtime::HostWriteCommand>) {
+        self.set_focus_by_author_inner(author_id, focus_visible, true)
+    }
+
+    fn set_focus_by_author_inner(
+        &mut self,
+        author_id: Option<&str>,
+        focus_visible: bool,
+        commit_writes: bool,
+    ) -> (bool, Vec<crate::runtime::HostWriteCommand>) {
         match author_id {
             None => {
+                let mut writes = Vec::new();
+                if let Some(prev_focus) = self.instances.focus.clone() {
+                    let prev_is_open_menu = self
+                        .id_to_node_index
+                        .get(&prev_focus)
+                        .and_then(|p| node_at_path(&self.active_root, p))
+                        .is_some_and(|n| matches!(n.kind.as_str(), "ContextMenu" | "Menu"))
+                        && self.is_context_menu_open(&prev_focus);
+                    if prev_is_open_menu {
+                        self.dismiss_focused_menu_without_restoring_focus(&prev_focus);
+                        if commit_writes {
+                            writes = self.commit_and_sync_writes();
+                        }
+                    }
+                }
                 let changed = self.instances.focus.is_some() || self.focus_visible;
                 let _ = self.instances.set_focus(None);
                 self.focus_visible = false;
                 if changed {
                     self.dirty_paint = true;
                 }
-                changed
+                (changed, writes)
             }
             Some(aid) => {
                 let Some(id) = self.instance_id_by_author(aid) else {
-                    return false;
+                    return (false, Vec::new());
                 };
-                if matches!(
-                    self.resolved_props
-                        .get(&id)
-                        .and_then(|p| p.get("focusable")),
-                    Some(TypedValue::Bool(false))
-                ) {
-                    return false;
+                if !self.can_accept_focus(&id) {
+                    return (false, Vec::new());
                 }
-                let _ = self.instances.set_focus(Some(id));
+                let prev_focus = self.instances.focus.clone();
+                // Validate and apply focus transfer BEFORE dismissing any previously focused
+                // context menu so an invalid/hidden target leaves the menu open and unchanged.
+                if self.instances.set_focus(Some(id.clone())).is_err() {
+                    return (false, Vec::new());
+                }
+                let mut writes = Vec::new();
+                if let Some(prev_focus) = prev_focus {
+                    if prev_focus != id {
+                        let prev_is_open_menu = self
+                            .id_to_node_index
+                            .get(&prev_focus)
+                            .and_then(|p| node_at_path(&self.active_root, p))
+                            .is_some_and(|n| matches!(n.kind.as_str(), "ContextMenu" | "Menu"))
+                            && self.is_context_menu_open(&prev_focus);
+                        if prev_is_open_menu {
+                            self.dismiss_focused_menu_without_restoring_focus(&prev_focus);
+                            if commit_writes {
+                                writes = self.commit_and_sync_writes();
+                            }
+                        }
+                    }
+                }
                 self.focus_visible = focus_visible;
                 self.dirty_paint = true;
-                true
+                (true, writes)
             }
         }
     }
@@ -2964,13 +4359,11 @@ impl UnifiedUiEngine {
         out: &mut Vec<CoreAccessibleNode>,
     ) -> Option<u64> {
         let inst_id = instance_id_for(&self.template.document_id, node, path);
-        let empty = IndexMap::new();
-        let props = self.resolved_props.get(&inst_id).unwrap_or(&empty);
-        if matches!(props.get("visible"), Some(TypedValue::Bool(false)))
-            || self.instances.is_node_effectively_hidden(&inst_id)
-        {
+        if !self.is_node_visible_in_tree(&inst_id) || self.is_closed_popup_overlay(&inst_id) {
             return None;
         }
+        let empty = IndexMap::new();
+        let props = self.resolved_props.get(&inst_id).unwrap_or(&empty);
         let id = *next_id;
         *next_id += 1;
         let focused = self.instances.focus.as_ref() == Some(&inst_id);
@@ -3027,13 +4420,14 @@ impl UnifiedUiEngine {
             .copied()
             .unwrap_or_default();
 
+        let disabled = self.is_instance_disabled(&inst_id, node);
         out.push(CoreAccessibleNode {
             id,
             author_id: inst_id.author_id,
             role,
             label,
             bounds,
-            disabled: is_node_disabled(node, Some(props)),
+            disabled,
             focused,
             value_num,
             value_text,
@@ -3052,26 +4446,69 @@ impl UnifiedUiEngine {
         chain
     }
 
+    fn is_closed_popup_overlay(&self, inst_id: &InstanceId) -> bool {
+        let Some(node) = self
+            .id_to_node_index
+            .get(inst_id)
+            .and_then(|p| node_at_path(&self.active_root, p))
+        else {
+            return false;
+        };
+        match node.kind.as_str() {
+            "Popup" => !self.is_popup_open(inst_id),
+            "ContextMenu" | "Menu" => {
+                let st = self.instances.state(inst_id);
+                let props = self.resolved_props.get(inst_id);
+                let is_popup_mode = props
+                    .is_some_and(|p| p.contains_key("open") || p.contains_key("popup_x"))
+                    || st.is_some_and(|s| s.contains_key("open") || s.contains_key("popup_x"))
+                    || node.props.contains_key("open")
+                    || node.props.contains_key("popup_x");
+                is_popup_mode
+                    && (!self.is_context_menu_open(inst_id) || !self.overlay_can_open(inst_id))
+            }
+            _ => false,
+        }
+    }
+
+    fn can_accept_focus(&self, inst_id: &InstanceId) -> bool {
+        if !self.instances.nodes.contains_key(inst_id) {
+            return false;
+        }
+        if !self.is_node_visible_in_tree(inst_id) || self.is_closed_popup_overlay(inst_id) {
+            return false;
+        }
+        let Some(node) = self
+            .id_to_node_index
+            .get(inst_id)
+            .and_then(|p| node_at_path(&self.active_root, p))
+        else {
+            return false;
+        };
+        if self.is_instance_disabled(inst_id, node) {
+            return false;
+        }
+        if matches!(
+            self.resolve_prop_or_borrowed(inst_id, "focusable"),
+            Some(TypedValue::Bool(false))
+        ) {
+            return false;
+        }
+        true
+    }
+
+    fn is_hit_author_live(&self, author_id: &str) -> bool {
+        let Some(inst_id) = self.author_to_instance_id.get(author_id) else {
+            return true;
+        };
+        self.is_node_visible_in_tree(inst_id) && !self.is_closed_popup_overlay(inst_id)
+    }
+
     fn cycle_focus(&mut self, reverse: bool) {
         let visible_focusable: Vec<InstanceId> = self
             .focus_order
             .iter()
-            .filter(|id| {
-                let props = self.resolved_props.get(*id);
-                !self.instances.is_node_effectively_hidden(id)
-                    && !matches!(
-                        props.and_then(|p| p.get("visible")),
-                        Some(TypedValue::Bool(false))
-                    )
-                    && !matches!(
-                        props.and_then(|p| p.get("disabled")),
-                        Some(TypedValue::Bool(true))
-                    )
-                    && !matches!(
-                        props.and_then(|p| p.get("focusable")),
-                        Some(TypedValue::Bool(false))
-                    )
-            })
+            .filter(|id| self.can_accept_focus(id))
             .cloned()
             .collect();
         if visible_focusable.is_empty() {
@@ -3142,15 +4579,14 @@ impl UnifiedUiEngine {
     }
 
     fn hit_instance_at(&self, x: f32, y: f32) -> Option<InstanceId> {
-        let mut root_hit = HitNode::new("__hit_root");
-        root_hit.children = self.hit_tree.clone();
-        hit_test(&root_hit, [x, y]).map(|aid| {
-            self.id_to_node_index
-                .keys()
-                .find(|id| id.author_id == aid)
-                .cloned()
-                .unwrap_or_else(|| InstanceId::simple(aid))
-        })
+        hit_test_slice_filtered(&self.hit_tree, [x, y], &|id| self.is_hit_author_live(id)).map(
+            |aid| {
+                self.author_to_instance_id
+                    .get(&aid)
+                    .cloned()
+                    .unwrap_or_else(|| InstanceId::simple(aid))
+            },
+        )
     }
 
     fn deepest_container_at(&self, x: f32, y: f32) -> Option<InstanceId> {
@@ -3175,11 +4611,6 @@ impl UnifiedUiEngine {
         budget: &mut ExecutionBudget,
     ) -> Result<(), UiError> {
         let inst_id = instance_id_for(&self.template.document_id, node, path);
-        let disabled = node.flags.iter().any(|f| f == "disabled")
-            || matches!(
-                node.props.get("disabled"),
-                Some(PropValue::Literal(TypedValue::Bool(true)))
-            );
         let is_hovered = self.hovered.contains(&inst_id);
         let is_pressed = self.pressed.contains(&inst_id);
         let is_focused = self.instances.focus.as_ref() == Some(&inst_id);
@@ -3201,6 +4632,15 @@ impl UnifiedUiEngine {
             }
         }
 
+        let disabled = node.flags.iter().any(|f| f == "disabled")
+            || match node.props.get("disabled") {
+                Some(pv) => matches!(
+                    eval_prop_value(pv, &self.template.theme, bindings, &node_state, budget)?,
+                    Some(TypedValue::Bool(true))
+                ),
+                None => false,
+            };
+
         let is_selected = node_state
             .get("selected")
             .and_then(|v| match v {
@@ -3216,40 +4656,8 @@ impl UnifiedUiEngine {
                 None => false,
             };
 
-        // Resolve positional prop (e.g. Button/Text/Window label)
-        if let Some(pos) = &node.positional {
-            let pos_key = self
-                .catalog
-                .node_kind(&node.kind)
-                .and_then(|k| k.positional_prop.as_deref())
-                .unwrap_or("text");
-            let borrowed_pos = if allow_borrow_lists {
-                if let PropValue::Binding(bp) | PropValue::WritableBinding(bp) = pos {
-                    if matches!(bindings.get(bp), Some(TypedValue::List(_))) {
-                        self.borrowed_list_props
-                            .entry(inst_id.clone())
-                            .or_default()
-                            .push((pos_key.to_string(), bp.clone()));
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-            if !borrowed_pos {
-                if let Some(tv) =
-                    eval_prop_value(pos, &self.template.theme, bindings, &node_state, budget)?
-                {
-                    resolved.insert(pos_key.to_string(), tv);
-                }
-            }
-        }
-
-        // Gather candidate property keys present on node, styles, overrides, or states
+        // Gather candidate property keys present on node, styles, overrides, or states first so
+        // shadowed positional bindings never register duplicate entries in `borrowed_list_props`.
         let mut keys: IndexSet<String> = IndexSet::new();
         for k in node.props.keys() {
             keys.insert(k.clone());
@@ -3265,12 +4673,96 @@ impl UnifiedUiEngine {
             }
         }
 
+        // Resolve positional prop (e.g. Button/Text/Window label) unless shadowed by an explicit
+        // named prop, instance override, two-way `bind`, or a CURRENTLY ACTIVE state rule.
+        let pos_key_opt = node.positional.as_ref().map(|_| {
+            self.catalog
+                .node_kind(&node.kind)
+                .and_then(|k| k.positional_prop.as_deref())
+                .unwrap_or("text")
+        });
+        let is_state_active = |st: InteractionState| -> bool {
+            if disabled
+                && matches!(
+                    st,
+                    InteractionState::Hover | InteractionState::Focus | InteractionState::Pressed
+                )
+            {
+                return false;
+            }
+            match st {
+                InteractionState::Normal => true,
+                InteractionState::Selected => is_selected,
+                InteractionState::Hover => is_hovered,
+                InteractionState::Focus => is_focused,
+                InteractionState::Pressed => is_pressed,
+                InteractionState::Disabled => disabled,
+            }
+        };
+        if let (Some(pos), Some(pos_key)) = (&node.positional, pos_key_opt) {
+            let shadowed_by_active = node.props.contains_key(pos_key)
+                || self
+                    .instance_overrides
+                    .get(&inst_id.author_id)
+                    .is_some_and(|m| m.contains_key(pos_key))
+                || node
+                    .states
+                    .iter()
+                    .any(|sr| is_state_active(sr.state) && sr.props.contains_key(pos_key))
+                || (pos_key == "value" && node.bind.is_some());
+            if !shadowed_by_active {
+                let borrowed_pos = if allow_borrow_lists {
+                    if let PropValue::Binding(bp) | PropValue::WritableBinding(bp) = pos {
+                        if matches!(bindings.get(bp), Some(TypedValue::List(_))) {
+                            let list = self.borrowed_list_props.entry(inst_id.clone()).or_default();
+                            list.retain(|(ek, _)| ek != pos_key);
+                            list.push((pos_key.to_string(), bp.clone()));
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !borrowed_pos {
+                    if let Some(tv) =
+                        eval_prop_value(pos, &self.template.theme, bindings, &node_state, budget)?
+                    {
+                        resolved.insert(pos_key.to_string(), tv);
+                    }
+                }
+            }
+        }
+
         let prev_node_props = prev_resolved.get(&inst_id);
 
         for k in keys {
+            // If `k` came solely from an INACTIVE state rule on the positional prop (e.g.
+            // `TileGrid @assets` with `hover items=@alt` while not hovered), keep the positional
+            // value / borrowed list instead of overwriting it with the catalog default.
+            if pos_key_opt == Some(k.as_str())
+                && !node.props.contains_key(&k)
+                && !self
+                    .instance_overrides
+                    .get(&inst_id.author_id)
+                    .is_some_and(|m| m.contains_key(&k))
+                && !node
+                    .states
+                    .iter()
+                    .any(|sr| is_state_active(sr.state) && sr.props.contains_key(&k))
+            {
+                continue;
+            }
             // Zero-clone fast path for large `TypedValue::List` bindings (e.g. 4k+ TableView/TreeView rows, `C1`/`G-10`)
             if allow_borrow_lists
-                && !node.states.iter().any(|sr| sr.props.contains_key(&k))
+                && !(k == "value" && node.bind.is_some())
+                && !node
+                    .states
+                    .iter()
+                    .any(|sr| is_state_active(sr.state) && sr.props.contains_key(&k))
                 && !self
                     .instance_overrides
                     .get(&inst_id.author_id)
@@ -3281,10 +4773,9 @@ impl UnifiedUiEngine {
                     node.props.get(&k)
                 {
                     if matches!(bindings.get(bp), Some(TypedValue::List(_))) {
-                        self.borrowed_list_props
-                            .entry(inst_id.clone())
-                            .or_default()
-                            .push((k, bp.clone()));
+                        let list = self.borrowed_list_props.entry(inst_id.clone()).or_default();
+                        list.retain(|(ek, _)| ek != &k);
+                        list.push((k, bp.clone()));
                         continue;
                     }
                 }
@@ -3385,10 +4876,18 @@ impl UnifiedUiEngine {
             }
         }
 
-        // Also inject `<->` two-way binding value if bound in ReactiveGraph
+        // Also inject `<->` two-way binding value if bound in ReactiveGraph (using the zero-clone
+        // borrow fast path for `TypedValue::List` when `allow_borrow_lists` is enabled).
         if let Some(bind_path) = &node.bind {
             if let Some(tv) = bindings.get(bind_path) {
-                resolved.insert("value".into(), tv.clone());
+                if allow_borrow_lists && matches!(tv, TypedValue::List(_)) {
+                    resolved.shift_remove("value");
+                    let list = self.borrowed_list_props.entry(inst_id.clone()).or_default();
+                    list.retain(|(ek, _)| ek != "value");
+                    list.push(("value".into(), bind_path.clone()));
+                } else {
+                    resolved.insert("value".into(), tv.clone());
+                }
             }
         }
 
@@ -3414,6 +4913,7 @@ impl UnifiedUiEngine {
         node: &IrNode,
         path: &mut Vec<usize>,
         measurer: &dyn TextMeasurer,
+        borrowed_pool: &mut IndexMap<String, TypedValue>,
     ) -> LayoutNode {
         let inst_id = instance_id_for(&self.template.document_id, node, path);
         let props = self.resolved_props.get(&inst_id);
@@ -3493,14 +4993,32 @@ impl UnifiedUiEngine {
 
         let empty = IndexMap::new();
         let intrinsic_size = self.widget_registry.get(&node.kind).and_then(|prov| {
-            prov.preferred_size_measured(props.unwrap_or(&empty), state.unwrap_or(&empty), measurer)
+            let blist = self
+                .borrowed_list_props
+                .get(&inst_id)
+                .filter(|v| !v.is_empty());
+            if let Some(entries) = blist {
+                let mut temp_props = props.cloned().unwrap_or_default();
+                let swapped =
+                    borrow_lists_into_props(entries, borrowed_pool, None, &mut temp_props);
+                let sz =
+                    prov.preferred_size_measured(&temp_props, state.unwrap_or(&empty), measurer);
+                return_lists_from_props(swapped, borrowed_pool, None, &mut temp_props);
+                sz
+            } else {
+                prov.preferred_size_measured(
+                    props.unwrap_or(&empty),
+                    state.unwrap_or(&empty),
+                    measurer,
+                )
+            }
         });
 
         let mut children = Vec::with_capacity(node.children.len());
         if style.visible && !collapsible_collapsed {
             for (i, c) in node.children.iter().enumerate() {
                 path.push(i);
-                children.push(self.build_layout_node(c, path, measurer));
+                children.push(self.build_layout_node(c, path, measurer, borrowed_pool));
                 path.pop();
             }
         }
@@ -3522,16 +5040,13 @@ impl UnifiedUiEngine {
         color_profile: ColorProfile,
         measurer: &dyn TextMeasurer,
         parent_pointer_events: bool,
+        accum_scroll: [f32; 2],
         borrowed_pool: &mut IndexMap<String, TypedValue>,
-        bg_cmds: &mut Vec<DisplayCmd>,
-        bg_hits: &mut Vec<HitNode>,
-        bg_query_hits: &mut Vec<HitNode>,
-        cmds: &mut Vec<DisplayCmd>,
-        hits: &mut Vec<HitNode>,
-        query_hits: &mut Vec<HitNode>,
-        overlay_cmds: &mut Vec<DisplayCmd>,
-        overlay_hits: &mut Vec<HitNode>,
-        overlay_query_hits: &mut Vec<HitNode>,
+        bg: &mut PaintLayerBuffers,
+        normal: &mut PaintLayerBuffers,
+        overlay: &mut PaintLayerBuffers,
+        unclipped_children: &mut IndexSet<(String, String)>,
+        composite_hidden: &mut IndexSet<String>,
         uses_time_materials: &mut bool,
         has_spinners: &mut bool,
     ) {
@@ -3692,6 +5207,7 @@ impl UnifiedUiEngine {
         let mut self_cmds = Vec::new();
         let mut self_hit_shape: Option<Shape> = None;
         let mut self_query_shape: Option<Shape> = None;
+        let mut self_drop_shape: Option<Shape> = None;
 
         // 1. ViewportHole (transparent 3D swapchain cutout)
         let is_viewport_hole = matches!(props.get("viewport_hole"), Some(TypedValue::Bool(true)))
@@ -3786,33 +5302,23 @@ impl UnifiedUiEngine {
         }
 
         // 5. Registered `WidgetPaintProvider` OR generic primitive rendering
+        let mut composite_layers: Option<Vec<CompositeChildLayer>> = None;
         if node.kind == "Spinner" {
             *has_spinners = true;
         }
         if !rendered_by_skin {
             if let Some(provider) = self.widget_registry.get(&node.kind) {
                 let mut temp_props_owned: Option<IndexMap<String, TypedValue>> = None;
-                let mut swapped_entries: Vec<(String, String)> = Vec::new();
+                let mut swapped_entries: Vec<BorrowedListRestore> = Vec::new();
                 if let Some(blist) = self.borrowed_list_props.get(&inst_id) {
                     if !blist.is_empty() {
                         let mut pclone = props.clone();
-                        for (prop_k, bind_p) in blist {
-                            if let Some(val) = borrowed_pool.swap_remove(bind_p) {
-                                pclone.insert(prop_k.clone(), val);
-                                swapped_entries.push((prop_k.clone(), bind_p.clone()));
-                            }
-                        }
+                        swapped_entries =
+                            borrow_lists_into_props(blist, borrowed_pool, None, &mut pclone);
                         temp_props_owned = Some(pclone);
                     }
                 }
                 let eff_props = temp_props_owned.as_ref().unwrap_or(props);
-                let hit_shape = parsed_polygon
-                    .clone()
-                    .unwrap_or_else(|| provider.hit_shape_with_state(rect, eff_props, state));
-                if eff_pointer_events {
-                    self_hit_shape = Some(hit_shape.clone());
-                    self_query_shape = Some(hit_shape);
-                }
                 let pctx = WidgetPaintCtx {
                     author_id: &inst_id.author_id,
                     kind: &node.kind,
@@ -3829,23 +5335,72 @@ impl UnifiedUiEngine {
                     ime_preedit: if focused { &self.ime_preedit } else { "" },
                     text_measurer: measurer,
                 };
-                provider.emit_display_cmds_ctx(&pctx, &mut self_cmds);
-                if let Some(ov_shape) = provider.overlay_hit_shape(rect, eff_props, state) {
-                    provider.emit_overlay_cmds_ctx(&pctx, overlay_cmds);
+                let child_author_ids: Vec<String> = node
+                    .children
+                    .iter()
+                    .enumerate()
+                    .map(|(i, ch)| {
+                        path.push(i);
+                        let cid = instance_id_for(&self.template.document_id, ch, path).author_id;
+                        path.pop();
+                        cid
+                    })
+                    .collect();
+                if let Some(mut layers) =
+                    provider.composite_child_layers_ctx(&pctx, &child_author_ids)
+                {
+                    if let Some(ref poly) = parsed_polygon {
+                        if let Some(main_layer) = layers.first_mut() {
+                            if main_layer.chrome_hit_shape.is_some() {
+                                main_layer.chrome_hit_shape = Some(poly.clone());
+                            }
+                        }
+                    }
+                    composite_layers = Some(layers);
+                } else {
+                    let hit_shape = parsed_polygon
+                        .clone()
+                        .unwrap_or_else(|| provider.hit_shape_with_state(rect, eff_props, state));
                     if eff_pointer_events {
-                        overlay_hits.push(
+                        self_hit_shape = Some(hit_shape.clone());
+                        self_query_shape = Some(hit_shape);
+                    }
+                    provider.emit_display_cmds_with_textures(
+                        &pctx,
+                        &self.texture_sizes,
+                        &mut self_cmds,
+                    );
+                }
+                let ov_rect = if z_layer == "normal" {
+                    Rect::new(
+                        rect.x - accum_scroll[0],
+                        rect.y - accum_scroll[1],
+                        rect.w,
+                        rect.h,
+                    )
+                } else {
+                    rect
+                };
+                if let Some(ov_shape) = provider.overlay_hit_shape(ov_rect, eff_props, state) {
+                    let ov_pctx = WidgetPaintCtx {
+                        rect: ov_rect,
+                        ..pctx
+                    };
+                    provider.emit_overlay_cmds_ctx(&ov_pctx, &mut overlay.cmds);
+                    if eff_pointer_events {
+                        overlay.hits.push(
                             HitNode::new(inst_id.author_id.clone()).with_shape(ov_shape.clone()),
                         );
-                        overlay_query_hits
+                        overlay.query_hits.push(
+                            HitNode::new(inst_id.author_id.clone()).with_shape(ov_shape.clone()),
+                        );
+                        overlay
+                            .drop_hits
                             .push(HitNode::new(inst_id.author_id.clone()).with_shape(ov_shape));
                     }
                 }
                 if let Some(mut owned) = temp_props_owned {
-                    for (prop_k, bind_p) in swapped_entries {
-                        if let Some(val) = owned.swap_remove(&prop_k) {
-                            borrowed_pool.insert(bind_p, val);
-                        }
-                    }
+                    return_lists_from_props(swapped_entries, borrowed_pool, None, &mut owned);
                 }
             } else {
                 let bg = props.get("background").and_then(|v| match v {
@@ -4043,6 +5598,12 @@ impl UnifiedUiEngine {
                         .get("disabled_tooltip")
                         .and_then(TypedValue::as_str)
                         .is_some_and(|s| !s.is_empty());
+                let explicit_drop = props.get("drop_target").and_then(TypedValue::as_bool);
+                let has_drop_accept = props
+                    .get("drop_accept")
+                    .and_then(TypedValue::as_str)
+                    .is_some_and(|s| !s.is_empty());
+                let is_drop_target = explicit_drop.unwrap_or(has_drop_accept);
                 let interactive = node.action.is_some()
                     || !node.handlers.is_empty()
                     || !node.behaviors.is_empty()
@@ -4054,6 +5615,8 @@ impl UnifiedUiEngine {
                     self_query_shape = Some(geom_shape);
                 } else if eff_pointer_events && has_opaque_chrome && self_query_shape.is_none() {
                     self_query_shape = Some(geom_shape);
+                } else if eff_pointer_events && is_drop_target && self_drop_shape.is_none() {
+                    self_drop_shape = Some(geom_shape);
                 }
             }
         } else if eff_pointer_events {
@@ -4068,44 +5631,178 @@ impl UnifiedUiEngine {
             self_query_shape = Some(s);
         }
 
-        // Emit children recursively into child buffers
-        let mut child_cmds = Vec::new();
-        let mut child_hits = Vec::new();
-        let mut child_query_hits = Vec::new();
-        for (i, ch) in node.children.iter().enumerate() {
-            path.push(i);
-            self.emit_node_paint_and_hit(
-                ch,
-                path,
-                color_profile,
-                measurer,
-                eff_pointer_events,
-                borrowed_pool,
-                bg_cmds,
-                bg_hits,
-                bg_query_hits,
-                &mut child_cmds,
-                &mut child_hits,
-                &mut child_query_hits,
-                overlay_cmds,
-                overlay_hits,
-                overlay_query_hits,
-                uses_time_materials,
-                has_spinners,
-            );
-            path.pop();
+        // Emit children recursively into child buffers (preserving exact provider order for mixed
+        // clipped / unclipped composite layers).
+        let base_accum_scroll = if z_layer == "normal" {
+            accum_scroll
+        } else {
+            [0.0, 0.0]
+        };
+        let child_accum_scroll = if has_scroll {
+            [
+                base_accum_scroll[0] + scroll_x,
+                base_accum_scroll[1] + scroll_y,
+            ]
+        } else {
+            base_accum_scroll
+        };
+        let mut child_buf = PaintLayerBuffers::default();
+        let mut ordered_composite: Option<Vec<(bool, PaintLayerBuffers)>> = None;
+        if let Some(layers) = composite_layers {
+            let child_index_by_id: IndexMap<String, usize> = node
+                .children
+                .iter()
+                .enumerate()
+                .map(|(i, ch)| {
+                    path.push(i);
+                    let cid = instance_id_for(&self.template.document_id, ch, path).author_id;
+                    path.pop();
+                    (cid, i)
+                })
+                .collect();
+            let mut emitted_child = vec![false; node.children.len()];
+            let mut runs: Vec<(bool, PaintLayerBuffers)> = Vec::new();
+            for layer in layers {
+                let layer_unclipped = layer.unclipped;
+                let layer_accum_scroll = if layer_unclipped {
+                    base_accum_scroll
+                } else {
+                    child_accum_scroll
+                };
+                if runs.last().is_none_or(|(u, _)| *u != layer_unclipped) {
+                    runs.push((layer_unclipped, PaintLayerBuffers::default()));
+                }
+                let dest_buf = &mut runs.last_mut().expect("non-empty runs").1;
+                // Container chrome (e.g. Dock tab strips & splitters) belongs to the container's
+                // own un-scrolled coordinate space; only clipped child subtrees receive scroll.
+                dest_buf.cmds.extend(layer.chrome_cmds);
+                if eff_pointer_events {
+                    if let Some(cshape) = layer.chrome_hit_shape {
+                        dest_buf.hits.push(
+                            HitNode::new(inst_id.author_id.clone()).with_shape(cshape.clone()),
+                        );
+                        dest_buf.query_hits.push(
+                            HitNode::new(inst_id.author_id.clone()).with_shape(cshape.clone()),
+                        );
+                        dest_buf
+                            .drop_hits
+                            .push(HitNode::new(inst_id.author_id.clone()).with_shape(cshape));
+                    }
+                }
+                let scroll_layer_children = !layer_unclipped && has_scroll;
+                let mut kids_buf = if scroll_layer_children {
+                    Some(PaintLayerBuffers::default())
+                } else {
+                    None
+                };
+                for cid in layer.child_ids {
+                    if layer_unclipped {
+                        unclipped_children.insert((inst_id.author_id.clone(), cid.clone()));
+                    }
+                    if let Some(&ci) = child_index_by_id.get(&cid) {
+                        emitted_child[ci] = true;
+                        path.push(ci);
+                        let child_target = kids_buf.as_mut().unwrap_or(dest_buf);
+                        self.emit_node_paint_and_hit(
+                            &node.children[ci],
+                            path,
+                            color_profile,
+                            measurer,
+                            eff_pointer_events,
+                            layer_accum_scroll,
+                            borrowed_pool,
+                            bg,
+                            child_target,
+                            overlay,
+                            unclipped_children,
+                            composite_hidden,
+                            uses_time_materials,
+                            has_spinners,
+                        );
+                        path.pop();
+                    }
+                }
+                if let Some(kids) = kids_buf {
+                    if !kids.cmds.is_empty() {
+                        dest_buf.cmds.push(DisplayCmd::Group {
+                            matrix: Affine2D::translate(-scroll_x, -scroll_y),
+                            children: kids.cmds,
+                        });
+                    }
+                    let wrap_scroll_hits = |dst: &mut Vec<HitNode>, nodes: Vec<HitNode>| {
+                        if nodes.is_empty() {
+                            return;
+                        }
+                        let mut scroll_group = HitNode::new("__scroll_offset");
+                        scroll_group.matrix = Affine2D::translate(-scroll_x, -scroll_y);
+                        scroll_group.pointer_events = false;
+                        scroll_group.children = nodes;
+                        dst.push(scroll_group);
+                    };
+                    wrap_scroll_hits(&mut dest_buf.hits, kids.hits);
+                    wrap_scroll_hits(&mut dest_buf.query_hits, kids.query_hits);
+                    wrap_scroll_hits(&mut dest_buf.drop_hits, kids.drop_hits);
+                }
+            }
+            for (cid, ci) in &child_index_by_id {
+                if !emitted_child[*ci] {
+                    composite_hidden.insert(cid.clone());
+                }
+            }
+            ordered_composite = Some(runs);
+        } else {
+            for (i, ch) in node.children.iter().enumerate() {
+                path.push(i);
+                self.emit_node_paint_and_hit(
+                    ch,
+                    path,
+                    color_profile,
+                    measurer,
+                    eff_pointer_events,
+                    child_accum_scroll,
+                    borrowed_pool,
+                    bg,
+                    &mut child_buf,
+                    overlay,
+                    unclipped_children,
+                    composite_hidden,
+                    uses_time_materials,
+                    has_spinners,
+                );
+                path.pop();
+            }
         }
 
-        // Compose scroll + clip around children
+        // Compose scroll + clip around clipped children while preserving exact back-to-front order
+        // across any mixed clipped/unclipped composite layers (composite child scroll was already
+        // applied strictly to child subtrees, keeping container chrome un-scrolled).
         let mut combined_cmds = self_cmds;
-        if !child_cmds.is_empty() {
+        if let Some(ref mut runs) = ordered_composite {
+            for (is_unclipped, lbuf) in runs.iter_mut() {
+                let lcmds = std::mem::take(&mut lbuf.cmds);
+                if lcmds.is_empty() {
+                    continue;
+                }
+                if *is_unclipped {
+                    combined_cmds.extend(lcmds);
+                } else if let Some(ref cshape) = clip_shape {
+                    combined_cmds.push(DisplayCmd::Clip {
+                        shape: cshape.clone(),
+                        rule: FillRule::EvenOdd,
+                        children: lcmds,
+                    });
+                } else {
+                    combined_cmds.extend(lcmds);
+                }
+            }
+        } else if !child_buf.cmds.is_empty() {
             let scrolled_children = if has_scroll {
                 vec![DisplayCmd::Group {
                     matrix: Affine2D::translate(-scroll_x, -scroll_y),
-                    children: child_cmds,
+                    children: child_buf.cmds,
                 }]
             } else {
-                child_cmds
+                child_buf.cmds
             };
             if let Some(ref cshape) = clip_shape {
                 combined_cmds.push(DisplayCmd::Clip {
@@ -4133,71 +5830,152 @@ impl UnifiedUiEngine {
         };
 
         // Route into target z-layer (`background`, `normal`, or `foreground`)
-        let (target_cmds, target_hits, target_query_hits) = match z_layer {
-            "background" => (bg_cmds, bg_hits, bg_query_hits),
-            "foreground" => (overlay_cmds, overlay_hits, overlay_query_hits),
-            _ => (cmds, hits, query_hits),
+        let target = match z_layer {
+            "background" => bg,
+            "foreground" => overlay,
+            _ => normal,
         };
 
         // Wrap in Transform Group if needed
         if has_transform && !layered_cmds.is_empty() {
-            target_cmds.push(DisplayCmd::Group {
+            target.cmds.push(DisplayCmd::Group {
                 matrix: transform,
                 children: layered_cmds,
             });
         } else {
-            target_cmds.extend(layered_cmds);
+            target.cmds.extend(layered_cmds);
         }
 
-        // Build matching hierarchical HitNode!
-        let mut hit_node = HitNode::new(inst_id.author_id.clone());
-        hit_node.pointer_events = eff_pointer_events;
-        if has_transform {
-            hit_node.matrix = transform;
-        }
-        if let Some(ref cshape) = clip_shape {
-            hit_node.clip = Some((cshape.clone(), FillRule::EvenOdd));
-        }
-        if let Some(hshape) = self_hit_shape {
-            hit_node.hit_shape = Some((hshape, FillRule::EvenOdd));
-        }
-        if has_scroll && !child_hits.is_empty() {
-            let mut scroll_group = HitNode::new("__scroll_offset");
-            scroll_group.matrix = Affine2D::translate(-scroll_x, -scroll_y);
-            scroll_group.pointer_events = false;
-            scroll_group.children = child_hits;
-            hit_node.children = vec![scroll_group];
-        } else {
-            hit_node.children = child_hits;
-        }
-        if hit_node.hit_shape.is_some() || !hit_node.children.is_empty() || hit_node.clip.is_some()
-        {
-            target_hits.push(hit_node);
-        }
+        let drop_shape = self_drop_shape.or_else(|| self_query_shape.clone());
+        if let Some(runs) = ordered_composite {
+            // Emit self hit shape first, then each composite run in exact provider order with
+            // clipping applied only to clipped runs so mixed layers never reorder.
+            let push_self_hit = |dst: &mut Vec<HitNode>, shape: Option<Shape>| {
+                if let Some(s) = shape {
+                    let mut h = HitNode::new(inst_id.author_id.clone());
+                    h.pointer_events = eff_pointer_events;
+                    if has_transform {
+                        h.matrix = transform;
+                    }
+                    h.hit_shape = Some((s, FillRule::EvenOdd));
+                    dst.push(h);
+                }
+            };
+            push_self_hit(&mut target.hits, self_hit_shape);
+            push_self_hit(&mut target.query_hits, self_query_shape);
+            push_self_hit(&mut target.drop_hits, drop_shape);
 
-        // Build matching hierarchical Query HitNode (includes opaque panels & ViewportHole)!
-        let mut qhit = HitNode::new(inst_id.author_id);
-        qhit.pointer_events = eff_pointer_events;
-        if has_transform {
-            qhit.matrix = transform;
-        }
-        if let Some(cshape) = clip_shape {
-            qhit.clip = Some((cshape, FillRule::EvenOdd));
-        }
-        if let Some(qshape) = self_query_shape {
-            qhit.hit_shape = Some((qshape, FillRule::EvenOdd));
-        }
-        if has_scroll && !child_query_hits.is_empty() {
-            let mut scroll_group = HitNode::new("__scroll_offset");
-            scroll_group.matrix = Affine2D::translate(-scroll_x, -scroll_y);
-            scroll_group.pointer_events = false;
-            scroll_group.children = child_query_hits;
-            qhit.children = vec![scroll_group];
+            let push_run_hits =
+                |dst: &mut Vec<HitNode>, is_unclipped: bool, nodes: Vec<HitNode>| {
+                    if nodes.is_empty() {
+                        return;
+                    }
+                    if is_unclipped {
+                        if has_transform {
+                            let mut wrap = HitNode::new("__unclipped_layer_transform");
+                            wrap.matrix = transform;
+                            wrap.pointer_events = eff_pointer_events;
+                            wrap.children = nodes;
+                            dst.push(wrap);
+                        } else {
+                            dst.extend(nodes);
+                        }
+                    } else {
+                        let mut wrap = HitNode::new("__clipped_layer");
+                        wrap.pointer_events = eff_pointer_events;
+                        if has_transform {
+                            wrap.matrix = transform;
+                        }
+                        if let Some(ref cshape) = clip_shape {
+                            wrap.clip = Some((cshape.clone(), FillRule::EvenOdd));
+                        }
+                        wrap.children = nodes;
+                        dst.push(wrap);
+                    }
+                };
+            for (is_unclipped, lbuf) in runs {
+                push_run_hits(&mut target.hits, is_unclipped, lbuf.hits);
+                push_run_hits(&mut target.query_hits, is_unclipped, lbuf.query_hits);
+                push_run_hits(&mut target.drop_hits, is_unclipped, lbuf.drop_hits);
+            }
         } else {
-            qhit.children = child_query_hits;
-        }
-        if qhit.hit_shape.is_some() || !qhit.children.is_empty() || qhit.clip.is_some() {
-            target_query_hits.push(qhit);
+            // Build matching hierarchical HitNode!
+            let mut hit_node = HitNode::new(inst_id.author_id.clone());
+            hit_node.pointer_events = eff_pointer_events;
+            if has_transform {
+                hit_node.matrix = transform;
+            }
+            if let Some(ref cshape) = clip_shape {
+                hit_node.clip = Some((cshape.clone(), FillRule::EvenOdd));
+            }
+            if let Some(hshape) = self_hit_shape {
+                hit_node.hit_shape = Some((hshape, FillRule::EvenOdd));
+            }
+            if has_scroll && !child_buf.hits.is_empty() {
+                let mut scroll_group = HitNode::new("__scroll_offset");
+                scroll_group.matrix = Affine2D::translate(-scroll_x, -scroll_y);
+                scroll_group.pointer_events = false;
+                scroll_group.children = child_buf.hits;
+                hit_node.children = vec![scroll_group];
+            } else {
+                hit_node.children = child_buf.hits;
+            }
+            if hit_node.hit_shape.is_some()
+                || !hit_node.children.is_empty()
+                || hit_node.clip.is_some()
+            {
+                target.hits.push(hit_node);
+            }
+
+            // Build matching hierarchical Query HitNode (excludes transparent drop-only zones)!
+            let mut qhit = HitNode::new(inst_id.author_id.clone());
+            qhit.pointer_events = eff_pointer_events;
+            if has_transform {
+                qhit.matrix = transform;
+            }
+            if let Some(ref cshape) = clip_shape {
+                qhit.clip = Some((cshape.clone(), FillRule::EvenOdd));
+            }
+            if let Some(qshape) = self_query_shape {
+                qhit.hit_shape = Some((qshape, FillRule::EvenOdd));
+            }
+            if has_scroll && !child_buf.query_hits.is_empty() {
+                let mut scroll_group = HitNode::new("__scroll_offset");
+                scroll_group.matrix = Affine2D::translate(-scroll_x, -scroll_y);
+                scroll_group.pointer_events = false;
+                scroll_group.children = child_buf.query_hits;
+                qhit.children = vec![scroll_group];
+            } else {
+                qhit.children = child_buf.query_hits;
+            }
+            if qhit.hit_shape.is_some() || !qhit.children.is_empty() || qhit.clip.is_some() {
+                target.query_hits.push(qhit);
+            }
+
+            // Build matching Drop-Target HitNode (also includes transparent `drop_accept` drop zones)!
+            let mut dhit = HitNode::new(inst_id.author_id);
+            dhit.pointer_events = eff_pointer_events;
+            if has_transform {
+                dhit.matrix = transform;
+            }
+            if let Some(cshape) = clip_shape {
+                dhit.clip = Some((cshape, FillRule::EvenOdd));
+            }
+            if let Some(dshape) = drop_shape {
+                dhit.hit_shape = Some((dshape, FillRule::EvenOdd));
+            }
+            if has_scroll && !child_buf.drop_hits.is_empty() {
+                let mut scroll_group = HitNode::new("__scroll_offset");
+                scroll_group.matrix = Affine2D::translate(-scroll_x, -scroll_y);
+                scroll_group.pointer_events = false;
+                scroll_group.children = child_buf.drop_hits;
+                dhit.children = vec![scroll_group];
+            } else {
+                dhit.children = child_buf.drop_hits;
+            }
+            if dhit.hit_shape.is_some() || !dhit.children.is_empty() || dhit.clip.is_some() {
+                target.drop_hits.push(dhit);
+            }
         }
     }
 
@@ -4208,10 +5986,12 @@ impl UnifiedUiEngine {
         payload_kind: &str,
         source_author_id: &str,
     ) -> (Option<String>, Option<Rect>, bool, bool) {
-        let Some(hit) = self.hit_test_query(x, y) else {
+        let Some(hit_aid) = hit_test_slice_filtered(&self.drop_hit_tree, [x, y], &|id| {
+            self.is_hit_author_live(id)
+        }) else {
             return (None, None, false, false);
         };
-        let Some(inst) = self.instance_id_by_author(&hit.author_id) else {
+        let Some(inst) = self.instance_id_by_author(&hit_aid) else {
             return (None, None, false, false);
         };
         let chain = self.ancestor_chain(&inst);
@@ -4238,7 +6018,10 @@ impl UnifiedUiEngine {
                     .and_then(TypedValue::as_str)
                     .unwrap_or("*");
                 let accepted = drop_accepts_kind(accept_spec, payload_kind);
-                let rect = self.layout.rects.get(&anc.author_id).copied();
+                let rect = self
+                    .visible_rect(&anc.author_id)
+                    .or_else(|| self.screen_rect_for_instance(&anc))
+                    .or_else(|| self.layout.rects.get(&anc.author_id).copied());
                 return (Some(anc.author_id), rect, is_hole, accepted);
             }
         }
@@ -4249,34 +6032,40 @@ impl UnifiedUiEngine {
         &mut self,
         inst_id: &InstanceId,
         props: &mut IndexMap<String, TypedValue>,
-    ) -> Vec<(String, String)> {
-        let mut swapped = Vec::new();
-        if let Some(entries) = self.borrowed_list_props.get(inst_id).cloned() {
-            let inputs = self.reactive.inputs_mut();
-            for (prop_k, bind_p) in entries {
-                if let Some(val) = inputs.swap_remove(&bind_p) {
-                    props.insert(prop_k.clone(), val);
-                    swapped.push((prop_k, bind_p));
-                }
-            }
-        }
-        swapped
+    ) -> Vec<BorrowedListRestore> {
+        let Some(entries) = self.borrowed_list_props.get(inst_id).cloned() else {
+            return Vec::new();
+        };
+        let (inputs, in_flight) = self.reactive.inputs_and_in_flight_mut();
+        borrow_lists_into_props(&entries, inputs, Some(in_flight), props)
     }
 
     fn swap_out_borrowed_lists(
         &mut self,
-        swapped: Vec<(String, String)>,
+        swapped: Vec<BorrowedListRestore>,
         props: &mut IndexMap<String, TypedValue>,
     ) {
-        if swapped.is_empty() {
-            return;
-        }
-        let inputs = self.reactive.inputs_mut();
-        for (prop_k, bind_p) in swapped {
-            if let Some(val) = props.swap_remove(&prop_k) {
-                inputs.insert(bind_p, val);
-            }
-        }
+        let (inputs, in_flight) = self.reactive.inputs_and_in_flight_mut();
+        return_lists_from_props(swapped, inputs, Some(in_flight), props);
+    }
+
+    fn swap_in_borrowed_lists_authoritative(
+        &mut self,
+        inst_id: &InstanceId,
+        props: &mut IndexMap<String, TypedValue>,
+    ) -> Vec<BorrowedListRestore> {
+        let Some(entries) = self.borrowed_list_props.get(inst_id).cloned() else {
+            return Vec::new();
+        };
+        borrow_lists_into_props(&entries, self.reactive.inputs_mut(), None, props)
+    }
+
+    fn swap_out_borrowed_lists_authoritative(
+        &mut self,
+        swapped: Vec<BorrowedListRestore>,
+        props: &mut IndexMap<String, TypedValue>,
+    ) {
+        return_lists_from_props(swapped, self.reactive.inputs_mut(), None, props);
     }
 
     fn interpolate_action(&self, act: &ActionRef) -> ActionRef {
@@ -4307,6 +6096,324 @@ impl UnifiedUiEngine {
         }
     }
 
+    fn resolve_all_props(&mut self) -> Result<bool, UiError> {
+        let mut prev_resolved = std::mem::take(&mut self.resolved_props);
+        for ((inst_id, prop_k), orig_val) in self.synced_prop_backups.drain(..) {
+            let entry = prev_resolved.entry(inst_id).or_default();
+            match orig_val {
+                Some(v) => {
+                    entry.insert(prop_k, v);
+                }
+                None => {
+                    entry.shift_remove(&prop_k);
+                }
+            }
+        }
+        self.borrowed_list_props.clear();
+        let mut budget = ExecutionBudget::default();
+        let root_clone = self.active_root.clone();
+        let use_computed = self.reactive.has_computed();
+        if use_computed {
+            let binding_vals = std::mem::take(&mut self.last_bindings);
+            let res = self.resolve_node_recursive(
+                &root_clone,
+                &mut Vec::new(),
+                &binding_vals,
+                &prev_resolved,
+                false,
+                &mut budget,
+            );
+            self.last_bindings = binding_vals;
+            res?;
+        } else {
+            // Zero-clone fast path (`C1`, `G-10`): borrow `reactive.inputs()` directly without
+            // cloning 4,000+ row lists on incremental append!
+            let inputs_swap = std::mem::take(self.reactive.inputs_mut());
+            let res = self.resolve_node_recursive(
+                &root_clone,
+                &mut Vec::new(),
+                &inputs_swap,
+                &prev_resolved,
+                true,
+                &mut budget,
+            );
+            *self.reactive.inputs_mut() = inputs_swap;
+            res?;
+        }
+        self.has_resolved_props_snapshot = true;
+        Ok(prev_resolved.len() != self.resolved_props.len()
+            || layout_relevant_props_changed(&prev_resolved, &self.resolved_props))
+    }
+
+    /// Detect whether any non-fixed-box widget borrowing `TypedValue::List` inputs changed its
+    /// intrinsic `preferred_size_measured` (zero-clone) or layout-key revision, invalidating
+    /// layout generically for both standard and custom widgets without relayouting constant-size
+    /// `fill` widgets like high-frequency `Chart`/`TableView`.
+    fn check_borrowed_intrinsic_layout_changed(&mut self, measurer: &dyn TextMeasurer) -> bool {
+        let mut changed = false;
+        let mut next_revs: IndexMap<(InstanceId, String), (String, u64)> = IndexMap::new();
+        let mut next_sizes: IndexMap<InstanceId, Option<(f32, f32)>> = IndexMap::new();
+        let borrowed_ids: Vec<(InstanceId, Vec<(String, String)>)> = self
+            .borrowed_list_props
+            .iter()
+            .map(|(id, entries)| (id.clone(), entries.clone()))
+            .collect();
+        let empty = IndexMap::new();
+        for (inst_id, entries) in borrowed_ids {
+            let fixed_box = self.resolved_props.get(&inst_id).is_some_and(|p| {
+                is_explicit_fixed_dim(p.get("width")) && is_explicit_fixed_dim(p.get("height"))
+            });
+            if fixed_box {
+                continue;
+            }
+            let mut any_rev_changed = false;
+            let mut any_layout_key_changed = false;
+            for (prop_k, bind_p) in &entries {
+                let rev = self.reactive.path_revision(bind_p);
+                let prev = self
+                    .last_borrowed_list_revs
+                    .get(&(inst_id.clone(), prop_k.clone()));
+                if prev.map(|(p, r)| (p.as_str(), *r)) != Some((bind_p.as_str(), rev)) {
+                    any_rev_changed = true;
+                    if LAYOUT_KEYS.contains(&prop_k.as_str()) {
+                        any_layout_key_changed = true;
+                    }
+                }
+                next_revs.insert((inst_id.clone(), prop_k.clone()), (bind_p.clone(), rev));
+            }
+            let prev_size_entry = self.last_borrowed_intrinsic_sizes.get(&inst_id).copied();
+            if !any_rev_changed {
+                if let Some(sz) = prev_size_entry {
+                    next_sizes.insert(inst_id, sz);
+                    continue;
+                }
+            }
+            if any_layout_key_changed {
+                changed = true;
+            }
+            let provider = self
+                .id_to_node_index
+                .get(&inst_id)
+                .and_then(|p| node_at_path(&self.active_root, p))
+                .and_then(|n| self.widget_registry.get(n.kind.as_str()))
+                .cloned();
+            let measured = if let Some(prov) = provider {
+                let mut props = self
+                    .resolved_props
+                    .get_mut(&inst_id)
+                    .map(std::mem::take)
+                    .unwrap_or_default();
+                let swapped = self.swap_in_borrowed_lists_authoritative(&inst_id, &mut props);
+                let state = self.instances.state(&inst_id).unwrap_or(&empty);
+                let sz = prov.preferred_size_measured(&props, state, measurer);
+                self.swap_out_borrowed_lists_authoritative(swapped, &mut props);
+                if let Some(slot) = self.resolved_props.get_mut(&inst_id) {
+                    *slot = props;
+                }
+                sz
+            } else {
+                None
+            };
+            if prev_size_entry != Some(measured) {
+                changed = true;
+            }
+            next_sizes.insert(inst_id, measured);
+        }
+        for (old_id, old_sz) in &self.last_borrowed_intrinsic_sizes {
+            if !next_sizes.contains_key(old_id) {
+                let provider = self
+                    .id_to_node_index
+                    .get(old_id)
+                    .and_then(|p| node_at_path(&self.active_root, p))
+                    .and_then(|n| self.widget_registry.get(n.kind.as_str()));
+                let cur_sz = provider.and_then(|prov| {
+                    let props = self.resolved_props.get(old_id).unwrap_or(&empty);
+                    let state = self.instances.state(old_id).unwrap_or(&empty);
+                    prov.preferred_size_measured(props, state, measurer)
+                });
+                if cur_sz != *old_sz {
+                    changed = true;
+                }
+            }
+        }
+        self.last_borrowed_list_revs = next_revs;
+        self.last_borrowed_intrinsic_sizes = next_sizes;
+        changed
+    }
+
+    fn sync_all_widget_props(&mut self) -> bool {
+        let mut auto_sized_state_changed = false;
+        let entries: Vec<(InstanceId, Vec<usize>)> = self
+            .id_to_node_index
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (inst_id, path) in entries {
+            // Borrow the node directly without `IrNode::clone()` (avoids quadratic subtree copies).
+            let (provider, skipped_by_condition) = {
+                let Some(node) = node_at_path(&self.active_root, &path) else {
+                    continue;
+                };
+                let Some(provider) = self.widget_registry.get(node.kind.as_str()).cloned() else {
+                    continue;
+                };
+                let skipped = self.resolved_props.get(&inst_id).is_some_and(|props| {
+                    node.condition.is_some()
+                        && matches!(props.get("visible"), Some(TypedValue::Bool(false)))
+                        && (!node.props.is_empty() || node.bind.is_some())
+                        && props.len() == 1
+                });
+                (provider, skipped)
+            };
+            let is_auto_sized = self.resolved_props.get(&inst_id).is_some_and(|p| {
+                !(is_explicit_fixed_dim(p.get("width")) && is_explicit_fixed_dim(p.get("height")))
+            });
+            if self.resolved_props.contains_key(&inst_id) && !skipped_by_condition {
+                let has_borrowed = self
+                    .borrowed_list_props
+                    .get(&inst_id)
+                    .is_some_and(|v| !v.is_empty());
+                if has_borrowed {
+                    let mut props = self
+                        .resolved_props
+                        .get_mut(&inst_id)
+                        .map(std::mem::take)
+                        .unwrap_or_default();
+                    let swapped = self.swap_in_borrowed_lists_authoritative(&inst_id, &mut props);
+                    if let Some(st) = self.instances.state_mut(&inst_id) {
+                        let before = is_auto_sized.then(|| st.clone());
+                        provider.on_props_sync(&props, st);
+                        if let Some(prev) = before {
+                            if *st != prev {
+                                auto_sized_state_changed = true;
+                            }
+                        }
+                    }
+                    self.swap_out_borrowed_lists_authoritative(swapped, &mut props);
+                    if let Some(slot) = self.resolved_props.get_mut(&inst_id) {
+                        *slot = props;
+                    }
+                } else if let Some(props) = self.resolved_props.get(&inst_id) {
+                    if let Some(st) = self.instances.state_mut(&inst_id) {
+                        let before = is_auto_sized.then(|| st.clone());
+                        provider.on_props_sync(props, st);
+                        if let Some(prev) = before {
+                            if *st != prev {
+                                auto_sized_state_changed = true;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            // Node skipped by a false `if` condition (on itself or an ancestor): borrow `active_root`
+            // disjointly from `instances`/`reactive` so we never clone `IrNode` subtrees.
+            let Some(node) = node_at_path(&self.active_root, &path) else {
+                continue;
+            };
+            let mut synth_props = IndexMap::new();
+            let mut hidden_list_entries: Vec<(String, String)> = Vec::new();
+            let node_state = self
+                .instances
+                .state(&inst_id)
+                .map(typed_state_to_expr)
+                .unwrap_or_default();
+            let mut budget = ExecutionBudget::default();
+            let use_computed = self.reactive.has_computed();
+            let swapped_hidden = {
+                let bindings = if use_computed {
+                    &mut self.last_bindings
+                } else {
+                    self.reactive.inputs_mut()
+                };
+                if let Some(pos) = &node.positional {
+                    let pos_key = self
+                        .catalog
+                        .node_kind(&node.kind)
+                        .and_then(|k| k.positional_prop.as_deref())
+                        .unwrap_or("text");
+                    let shadowed = node.props.contains_key(pos_key)
+                        || (pos_key == "value" && node.bind.is_some());
+                    if !shadowed {
+                        match pos {
+                            PropValue::Literal(TypedValue::List(_)) => {}
+                            PropValue::Binding(bp) | PropValue::WritableBinding(bp)
+                                if matches!(bindings.get(bp), Some(TypedValue::List(_))) =>
+                            {
+                                hidden_list_entries.push((pos_key.to_string(), bp.clone()));
+                            }
+                            _ => {
+                                if let Ok(Some(tv)) = eval_prop_value(
+                                    pos,
+                                    &self.template.theme,
+                                    bindings,
+                                    &node_state,
+                                    &mut budget,
+                                ) {
+                                    if !matches!(tv, TypedValue::List(_)) {
+                                        synth_props.insert(pos_key.to_string(), tv);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for (prop_key, pv) in &node.props {
+                    if prop_key == "visible" || (prop_key == "value" && node.bind.is_some()) {
+                        continue;
+                    }
+                    match pv {
+                        PropValue::Literal(TypedValue::List(_)) => continue,
+                        PropValue::Binding(bp) | PropValue::WritableBinding(bp)
+                            if matches!(bindings.get(bp), Some(TypedValue::List(_))) =>
+                        {
+                            hidden_list_entries.retain(|(k, _)| k != prop_key);
+                            hidden_list_entries.push((prop_key.clone(), bp.clone()));
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    if let Ok(Some(tv)) = eval_prop_value(
+                        pv,
+                        &self.template.theme,
+                        bindings,
+                        &node_state,
+                        &mut budget,
+                    ) {
+                        if !matches!(tv, TypedValue::List(_)) {
+                            hidden_list_entries.retain(|(k, _)| k != prop_key);
+                            synth_props.insert(prop_key.clone(), tv);
+                        }
+                    }
+                }
+                if let Some(bind_path) = &node.bind {
+                    if matches!(bindings.get(bind_path), Some(TypedValue::List(_))) {
+                        hidden_list_entries.retain(|(k, _)| k != "value");
+                        hidden_list_entries.push(("value".into(), bind_path.clone()));
+                    } else if let Some(tv) = bindings.get(bind_path).cloned() {
+                        hidden_list_entries.retain(|(k, _)| k != "value");
+                        synth_props.insert("value".into(), tv);
+                    }
+                }
+                borrow_lists_into_props(&hidden_list_entries, bindings, None, &mut synth_props)
+            };
+            if !synth_props.is_empty() {
+                if let Some(st) = self.instances.state_mut(&inst_id) {
+                    provider.on_props_sync(&synth_props, st);
+                }
+            }
+            if !swapped_hidden.is_empty() {
+                let bindings = if use_computed {
+                    &mut self.last_bindings
+                } else {
+                    self.reactive.inputs_mut()
+                };
+                return_lists_from_props(swapped_hidden, bindings, None, &mut synth_props);
+            }
+        }
+        auto_sized_state_changed
+    }
+
     fn apply_container_layout_overrides(
         &mut self,
         viewport: Rect,
@@ -4314,7 +6421,14 @@ impl UnifiedUiEngine {
     ) -> Result<(), UiError> {
         self.hidden_override_nodes.clear();
         let root_clone = self.active_root.clone();
-        self.apply_container_layout_overrides_rec(&root_clone, &mut Vec::new(), viewport, measurer)
+        self.apply_container_layout_overrides_rec(
+            &root_clone,
+            &mut Vec::new(),
+            viewport,
+            measurer,
+        )?;
+        self.reconcile_hidden_overlay_focus();
+        Ok(())
     }
 
     fn apply_container_layout_overrides_rec(
@@ -4378,14 +6492,16 @@ impl UnifiedUiEngine {
             self.layout
                 .rects
                 .insert(inst_id.author_id.clone(), Rect::new(wx, wy, ww, wh));
+            if let Some(st) = self.instances.state_mut(&inst_id) {
+                st.insert("__layout_x".into(), TypedValue::Float(wx as f64));
+                st.insert("__layout_y".into(), TypedValue::Float(wy as f64));
+            }
         }
 
         if !node.children.is_empty() {
             if let Some(provider) = self.widget_registry.get(&node.kind).cloned() {
                 if let Some(&rect) = self.layout.rects.get(&inst_id.author_id) {
                     let empty = IndexMap::new();
-                    let props = self.resolved_props.get(&inst_id).unwrap_or(&empty);
-                    let state = self.instances.state(&inst_id).unwrap_or(&empty);
                     let mut child_ids = Vec::with_capacity(node.children.len());
                     for (ci, ch) in node.children.iter().enumerate() {
                         path.push(ci);
@@ -4393,27 +6509,74 @@ impl UnifiedUiEngine {
                         child_ids.push(cid.author_id);
                         path.pop();
                     }
-                    if let Some(map) =
-                        provider.layout_children_override(rect, props, state, &child_ids)
-                    {
+                    let mut borrowed_pool = std::mem::take(self.reactive.inputs_mut());
+                    let override_map = {
+                        let base_props = self.resolved_props.get(&inst_id).unwrap_or(&empty);
+                        let state = self.instances.state(&inst_id).unwrap_or(&empty);
+                        if let Some(entries) = self
+                            .borrowed_list_props
+                            .get(&inst_id)
+                            .filter(|v| !v.is_empty())
+                        {
+                            let mut temp_props = base_props.clone();
+                            let swapped = borrow_lists_into_props(
+                                entries,
+                                &mut borrowed_pool,
+                                None,
+                                &mut temp_props,
+                            );
+                            let res = provider.layout_children_override(
+                                rect,
+                                &temp_props,
+                                state,
+                                &child_ids,
+                            );
+                            return_lists_from_props(
+                                swapped,
+                                &mut borrowed_pool,
+                                None,
+                                &mut temp_props,
+                            );
+                            res
+                        } else {
+                            provider.layout_children_override(rect, base_props, state, &child_ids)
+                        }
+                    };
+                    let mut loop_err: Option<UiError> = None;
+                    if let Some(map) = override_map {
                         for (ci, ch) in node.children.iter().enumerate() {
                             path.push(ci);
                             let cid = instance_id_for(&self.template.document_id, ch, path);
                             if let Some(opt_sub) = map.get(&cid.author_id) {
                                 match opt_sub {
                                     Some(sub_rect) => {
-                                        let sub_ln = self.build_layout_node(ch, path, measurer);
-                                        let sub_out = compute_layout(
+                                        let sub_ln = self.build_layout_node(
+                                            ch,
+                                            path,
+                                            measurer,
+                                            &mut borrowed_pool,
+                                        );
+                                        match compute_layout(
                                             &sub_ln,
                                             *sub_rect,
                                             &self.layout_registry,
                                             measurer,
-                                        )?;
-                                        for (k, v) in sub_out.rects {
-                                            self.layout.rects.insert(k, v);
+                                        ) {
+                                            Ok(sub_out) => {
+                                                for (k, v) in sub_out.rects {
+                                                    self.layout.rects.insert(k, v);
+                                                }
+                                                // Ensure direct child fills its assigned slot if it was auto-sized
+                                                self.layout
+                                                    .rects
+                                                    .insert(cid.author_id.clone(), *sub_rect);
+                                            }
+                                            Err(err) => {
+                                                path.pop();
+                                                loop_err = Some(err);
+                                                break;
+                                            }
                                         }
-                                        // Ensure direct child fills its assigned slot if it was auto-sized
-                                        self.layout.rects.insert(cid.author_id.clone(), *sub_rect);
                                     }
                                     None => {
                                         self.hidden_override_nodes.insert(cid.author_id.clone());
@@ -4422,6 +6585,10 @@ impl UnifiedUiEngine {
                             }
                             path.pop();
                         }
+                    }
+                    *self.reactive.inputs_mut() = borrowed_pool;
+                    if let Some(err) = loop_err {
+                        return Err(err);
                     }
                 }
             }
@@ -4469,6 +6636,16 @@ impl UnifiedUiEngine {
                         .and_then(|p| p.get("stick_to_bottom")),
                     Some(TypedValue::Bool(true))
                 );
+                let prop_sx = self
+                    .resolved_props
+                    .get(&inst_id)
+                    .and_then(|p| p.get("scroll_x"))
+                    .and_then(TypedValue::as_f64);
+                let prop_sy = self
+                    .resolved_props
+                    .get(&inst_id)
+                    .and_then(|p| p.get("scroll_y"))
+                    .and_then(TypedValue::as_f64);
                 if let Some(st) = self.instances.state_mut(&inst_id) {
                     let prev_max_sy = st
                         .get("__max_scroll_y")
@@ -4477,10 +6654,12 @@ impl UnifiedUiEngine {
                     let cur_sx = st
                         .get("scroll_x")
                         .and_then(TypedValue::as_f64)
+                        .or(prop_sx)
                         .unwrap_or(0.0);
                     let mut cur_sy = st
                         .get("scroll_y")
                         .and_then(TypedValue::as_f64)
+                        .or(prop_sy)
                         .unwrap_or(0.0);
                     let was_pinned = st
                         .get("__pinned_bottom")
@@ -5205,6 +7384,15 @@ const LAYOUT_KEYS: &[&str] = &[
     "options",
 ];
 
+fn is_explicit_fixed_dim(v: Option<&TypedValue>) -> bool {
+    match v {
+        Some(TypedValue::Length(Length::Auto)) | None => false,
+        Some(TypedValue::Enum(s) | TypedValue::String(s)) if s == "auto" => false,
+        Some(TypedValue::Length(_)) | Some(TypedValue::Float(_)) | Some(TypedValue::Int(_)) => true,
+        _ => false,
+    }
+}
+
 fn layout_relevant_props_changed(
     prev: &IndexMap<InstanceId, IndexMap<String, TypedValue>>,
     next: &IndexMap<InstanceId, IndexMap<String, TypedValue>>,
@@ -5213,8 +7401,8 @@ fn layout_relevant_props_changed(
         let Some(pprops) = prev.get(id) else {
             return true;
         };
-        let fixed_box = nprops.contains_key("width")
-            && nprops.contains_key("height")
+        let fixed_box = is_explicit_fixed_dim(nprops.get("width"))
+            && is_explicit_fixed_dim(nprops.get("height"))
             && !matches!(nprops.get("wrap"), Some(TypedValue::Bool(true)));
         for &k in LAYOUT_KEYS {
             if k == "text" && fixed_box {
@@ -5364,18 +7552,31 @@ fn eval_condition(
     node_state: &IndexMap<String, ExprVal>,
     budget: &mut ExecutionBudget,
 ) -> Result<bool, UiError> {
+    eval_condition_with_fallback(cond, bindings, None, node_state, budget)
+}
+
+fn eval_condition_with_fallback(
+    cond: &str,
+    primary: &IndexMap<String, TypedValue>,
+    fallback: Option<&IndexMap<String, TypedValue>>,
+    node_state: &IndexMap<String, ExprVal>,
+    budget: &mut ExecutionBudget,
+) -> Result<bool, UiError> {
+    let lookup = |k: &str| primary.get(k).or_else(|| fallback.and_then(|f| f.get(k)));
     let trimmed = cond.trim();
     if let Some(neg) = trimmed.strip_prefix('!') {
-        return Ok(!eval_condition(neg, bindings, node_state, budget)?);
+        return Ok(!eval_condition_with_fallback(
+            neg, primary, fallback, node_state, budget,
+        )?);
     }
     if let Some(bpath) = trimmed.strip_prefix('@') {
-        return Ok(typed_truthy(bindings.get(bpath)));
+        return Ok(typed_truthy(lookup(bpath)));
     }
-    if let Some(tv) = bindings.get(trimmed) {
+    if let Some(tv) = lookup(trimmed) {
         return Ok(typed_truthy(Some(tv)));
     }
     let ast = parse_expr(trimmed)?;
-    let env = build_expr_env(bindings, node_state);
+    let env = build_expr_env_with_fallback(primary, fallback, node_state);
     let ev = eval_expr_budgeted(&ast, &env, &mut budget.remaining_expr_ops)?;
     Ok(match ev {
         ExprVal::Bool(b) => b,
@@ -5397,24 +7598,40 @@ fn typed_truthy(tv: Option<&TypedValue>) -> bool {
     }
 }
 
+fn typed_to_expr_scalar(v: &TypedValue) -> ExprVal {
+    match v {
+        TypedValue::Bool(b) => ExprVal::Bool(*b),
+        TypedValue::Int(i) => ExprVal::Num(*i as f64),
+        TypedValue::Float(f) => ExprVal::Num(*f),
+        TypedValue::String(s) => ExprVal::Str(s.clone()),
+        _ => ExprVal::Str(String::new()),
+    }
+}
+
 fn build_expr_env(
     bindings: &IndexMap<String, TypedValue>,
+    node_state: &IndexMap<String, ExprVal>,
+) -> ExprEnv {
+    build_expr_env_with_fallback(bindings, None, node_state)
+}
+
+fn build_expr_env_with_fallback(
+    primary: &IndexMap<String, TypedValue>,
+    fallback: Option<&IndexMap<String, TypedValue>>,
     node_state: &IndexMap<String, ExprVal>,
 ) -> ExprEnv {
     let mut env = ExprEnv::new();
     env.insert("s", ExprVal::Map(node_state.clone()));
     let mut bmap = IndexMap::new();
-    for (k, v) in bindings {
-        bmap.insert(
-            k.clone(),
-            match v {
-                TypedValue::Bool(b) => ExprVal::Bool(*b),
-                TypedValue::Int(i) => ExprVal::Num(*i as f64),
-                TypedValue::Float(f) => ExprVal::Num(*f),
-                TypedValue::String(s) => ExprVal::Str(s.clone()),
-                _ => ExprVal::Str(String::new()),
-            },
-        );
+    if let Some(fb) = fallback {
+        for (k, v) in fb {
+            if !primary.contains_key(k) {
+                bmap.insert(k.clone(), typed_to_expr_scalar(v));
+            }
+        }
+    }
+    for (k, v) in primary {
+        bmap.insert(k.clone(), typed_to_expr_scalar(v));
     }
     env.insert("b", ExprVal::Map(bmap));
     env
