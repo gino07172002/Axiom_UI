@@ -1594,7 +1594,10 @@ impl WidgetPaintProvider for SliderWidget {
                 self.set_from_x(ctx, x);
                 true
             }
-            "pointermove" if ctx.pressed => {
+            // Pressed by another button it does not drag.
+            "pointermove"
+                if ctx.pressed && ctx.state.get("dragging") == Some(&TypedValue::Bool(true)) =>
+            {
                 self.set_from_x(ctx, x);
                 true
             }
@@ -2435,15 +2438,8 @@ impl<'a> TextAreaView<'a> {
             composing: None,
             measurer,
         };
-        let stored = |of_doc: &str, last: &str| {
-            state
-                .get(of_doc)
-                .or_else(|| state.get(last))
-                .and_then(TypedValue::as_f64)
-                .unwrap_or(0.0) as f32
-        };
-        let x = stored(&TextAreaWidget::scroll_x_key(props), "scroll_x");
-        let y = stored(&TextAreaWidget::scroll_key(props), "scroll_y");
+        let x = TextAreaWidget::stored_scroll(props, state, 0);
+        let y = TextAreaWidget::stored_scroll(props, state, 1);
         if x > 0.0 {
             let known_row = state.get("__longest_row").and_then(TypedValue::as_f64);
             view.scroll[0] = if view.reaches(x, known_row.map(|row| row as usize)) {
@@ -2646,12 +2642,30 @@ impl TextAreaWidget {
         TextAreaView::new(ctx.rect, ctx.props, ctx.state, text, ctx.text_measurer)
     }
 
-    fn set_scroll(ctx: &mut WidgetEventCtx<'_>, axis: usize, to: f32) {
-        let (of_doc, last) = if axis == 1 {
-            (Self::scroll_key(ctx.props), "scroll_y")
+    /// Where the offset along `axis` is kept: that of this document, and the last one set.
+    fn scroll_keys(props: &IndexMap<String, TypedValue>, axis: usize) -> (String, &'static str) {
+        if axis == 1 {
+            (Self::scroll_key(props), "scroll_y")
         } else {
-            (Self::scroll_x_key(ctx.props), "scroll_x")
-        };
+            (Self::scroll_x_key(props), "scroll_x")
+        }
+    }
+
+    fn stored_scroll(
+        props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+        axis: usize,
+    ) -> f32 {
+        let (of_doc, last) = Self::scroll_keys(props, axis);
+        state
+            .get(&of_doc)
+            .or_else(|| state.get(last))
+            .and_then(TypedValue::as_f64)
+            .unwrap_or(0.0) as f32
+    }
+
+    fn set_scroll(ctx: &mut WidgetEventCtx<'_>, axis: usize, to: f32) {
+        let (of_doc, last) = Self::scroll_keys(ctx.props, axis);
         ctx.state.insert(of_doc, TypedValue::Float(to as f64));
         ctx.state.insert(last.into(), TypedValue::Float(to as f64));
         ctx.dirty_paint = true;
@@ -3842,6 +3856,10 @@ impl WidgetPaintProvider for TextAreaWidget {
                 (text, caret)
             };
             let mut view = Self::view(ctx, &text);
+            if !view.wrap && view.scroll[0] < Self::stored_scroll(ctx.props, ctx.state, 0) {
+                // The text got narrower: remember where it is shown, so as not to look again.
+                Self::set_scroll(ctx, 0, view.scroll[0]);
+            }
             view.compose(caret, preedit);
             if let Some((_, row)) = view.longest.get() {
                 // The next move finds it at once.
@@ -11322,7 +11340,7 @@ impl WidgetPaintProvider for SplitterWidget {
                     .insert("drag_val0".into(), TypedValue::Float(cur_val));
                 true
             }
-            "pointermove" if ctx.pressed => {
+            "pointermove" if ctx.pressed && ctx.state.contains_key("drag_pos0") => {
                 if pixel_mode {
                     let pos0 = ctx
                         .state
@@ -11365,11 +11383,13 @@ impl WidgetPaintProvider for SplitterWidget {
             "pointerup" if button != PointerButton::Left => false,
             "pointerup" => {
                 ctx.request_capture = Some(false);
+                ctx.state.shift_remove("drag_pos0");
                 ctx.emit_node_action();
                 true
             }
             "pointercancel" => {
                 ctx.request_capture = Some(false);
+                ctx.state.shift_remove("drag_pos0");
                 true
             }
             _ => false,

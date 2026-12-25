@@ -806,15 +806,8 @@ impl<'a> CpuReferenceRenderer<'a> {
             let to = (a[axis].max(b[axis]) + half + 1.0).ceil() as u32;
             from..to.min(size[axis])
         };
-        let corner = |pick: fn(f32, f32) -> f32| {
-            let first = pts.first().copied().unwrap_or_default();
-            pts.iter()
-                .fold(first, |c, p| [pick(c[0], p[0]), pick(c[1], p[1])])
-        };
-        let (least, most) = (corner(f32::min), corner(f32::max));
-        let (columns, rows) = (reached(least, most, 0), reached(least, most, 1));
-        let line_len = columns.len();
-        let mut coverage = vec![0.0f32; line_len * rows.len()];
+        // Pixels (row, column) and how far each segment covers them.
+        let mut covered: Vec<(u32, u32, f32)> = Vec::new();
         for ends in pts.windows(2) {
             let (a, b) = (ends[0], ends[1]);
             let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
@@ -833,18 +826,19 @@ impl<'a> CpuReferenceRenderer<'a> {
                     } else {
                         f32::from(u8::from(dist <= half))
                     };
-                    let at = (y - rows.start) as usize * line_len + (x - columns.start) as usize;
-                    coverage[at] = coverage[at].max(cov);
+                    if cov > 0.0 {
+                        covered.push((y, x, cov));
+                    }
                 }
             }
         }
-        let mut coverage = coverage.into_iter();
-        for y in rows {
-            for (x, cov) in columns.clone().zip(&mut coverage) {
-                if cov > 0.0 && in_clips(clips, x as f32 + 0.5, y as f32 + 0.5) {
-                    let src = canvas.to_working(color, cov);
-                    canvas.blend_pixel(x, y, src, BlendMode::SourceOver);
-                }
+        covered.sort_unstable_by_key(|(y, x, _)| (*y, *x));
+        for pixel in covered.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+            let (y, x, _) = pixel[0];
+            if in_clips(clips, x as f32 + 0.5, y as f32 + 0.5) {
+                let cov = pixel.iter().map(|(_, _, cov)| *cov).fold(0.0, f32::max);
+                let src = canvas.to_working(color, cov);
+                canvas.blend_pixel(x, y, src, BlendMode::SourceOver);
             }
         }
     }

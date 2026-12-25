@@ -332,20 +332,30 @@ fn without_antialias_there_are_two_colours() {
 #[test]
 fn a_translucent_outline_has_no_beads_and_a_gradient_fades_to_its_own_colour() {
     let mut b = Bench::new();
-    let mut cmd = stroke(Shape::circle(32.0, 32.0, 20.0), 6.0, true);
-    if let DisplayCmd::DrawGeometry {
-        stroke: Some(st), ..
-    } = &mut cmd
-    {
-        st.color = Color::rgba(255, 255, 255, 128);
+    let circle = Shape::circle(32.0, 32.0, 20.0);
+    let rect = Shape::rect(12.0, 12.0, 40.0, 40.0);
+    let low = Shape::rect(12.0, 12.0, 40.0, 3.0);
+    let mut cases = Vec::new();
+    for shape in [circle, rect, low, triangle()] {
+        for antialias in [true, false] {
+            for (x, y) in [(0.0, 0.0), (0.7, 0.5)] {
+                let mut cmd = stroke(shape.clone(), 6.0, antialias);
+                if let DisplayCmd::DrawGeometry {
+                    stroke: Some(st), ..
+                } = &mut cmd
+                {
+                    st.color = Color::rgba(255, 255, 255, 128);
+                }
+                cases.push(DisplayCmd::Group {
+                    matrix: Affine2D::translate(x, y),
+                    children: vec![cmd],
+                });
+            }
+        }
     }
-    let place = |x, y| DisplayCmd::Group {
-        matrix: Affine2D::translate(x, y),
-        children: vec![cmd.clone()],
-    };
-    for (x, y) in [(0.0, 0.0), (0.7, 0.5)] {
-        let img = b.draw(vec![place(x, y)], 1.0);
-        let dl = Bench::list(vec![place(x, y)], ColorProfile::SrgbCompatibility);
+    for cmd in cases {
+        let img = b.draw(vec![cmd.clone()], 1.0);
+        let dl = Bench::list(vec![cmd.clone()], ColorProfile::SrgbCompatibility);
         let cpu = CpuReferenceRenderer::new(&b.fonts)
             .render(&dl)
             .expect("cpu");
@@ -353,7 +363,10 @@ fn a_translucent_outline_has_no_beads_and_a_gradient_fades_to_its_own_colour() {
         let cpu_top = (0..64 * 64).map(|i| cpu.pixel(i % 64, i / 64)[3]).max();
         let top = reds(&img).into_iter().flatten().max();
         for top in [top, cpu_top] {
-            assert!(top.is_some_and(|t| (126..=130).contains(&t)), "{top:?}");
+            assert!(
+                top.is_some_and(|t| (126..=130).contains(&t)),
+                "{top:?} {cmd:?}"
+            );
         }
     }
 

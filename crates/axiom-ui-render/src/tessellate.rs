@@ -500,12 +500,14 @@ fn fill_outline_aa(
     }
 }
 
-/// Stroke a path given in device pixels. Open ends are round, so that lines drawn one after the
-/// other join without a gap.
-fn stroke_path_aa(
+/// Stroke a path given in device pixels, with edges that fade over `band` to both sides (0 for hard
+/// ones). Open ends are round, so that lines drawn one after the other join without a gap.
+#[allow(clippy::too_many_arguments)]
+fn stroke_path(
     mut pts: Vec<[f32; 2]>,
     closed: bool,
     half: f32,
+    band: f32,
     rgba: [f32; 4],
     profile: ColorProfile,
     verts: &mut Vec<UiVertex>,
@@ -517,8 +519,8 @@ fn stroke_path_aa(
         return;
     }
     let closed = closed && n > 2;
-    let solid = (half - HALF_BAND).max(0.0);
-    let reach = half + HALF_BAND;
+    let solid = (half - band).max(0.0);
+    let reach = half + band;
     let vertex = |p: [f32; 2], d: [f32; 2], by: f32| {
         let pos = [p[0] + d[0] * by, p[1] + d[1] * by];
         let alpha = if by.abs() > solid { 0.0 } else { 1.0 };
@@ -548,7 +550,8 @@ fn stroke_path_aa(
         let a = base + 4 * i as u32;
         let b = base + 4 * ((i + 1) % n) as u32;
         for k in 0..3 {
-            if k == 1 && solid <= 0.0 {
+            let empty = if k == 1 { solid <= 0.0 } else { band <= 0.0 };
+            if empty {
                 continue;
             }
             indices.extend_from_slice(&[a + k, a + k + 1, b + k + 1, a + k, b + k + 1, b + k]);
@@ -731,6 +734,58 @@ pub fn tessellate_shape_fill_aa(
     }
 }
 
+/// Outline of a shape without antialiasing, in triangles that do not overlap.
+#[allow(clippy::too_many_arguments)]
+fn tessellate_shape_stroke(
+    shape: &Shape,
+    width: f32,
+    transform: Affine2D,
+    color: Color,
+    profile: ColorProfile,
+    verts: &mut Vec<UiVertex>,
+    indices: &mut Vec<u32>,
+) {
+    if width <= 0.0 || shape.is_empty() {
+        return;
+    }
+    let half = device_stroke_width(width, transform) * 0.5;
+    let rgba = color_to_profile_rgba(color, profile);
+    let Shape::Rect { x, y, w, h, radius } = *shape else {
+        let pts = device_points(shape, transform);
+        stroke_path(pts, true, half, 0.0, rgba, profile, verts, indices);
+        return;
+    };
+    if radius > 0.01 || !is_axis_aligned(transform) {
+        let pts = device_points(shape, transform);
+        stroke_path(pts, true, half, 0.0, rgba, profile, verts, indices);
+        return;
+    }
+    // Four bars from corner to corner; the upright ones leave out what the others cover.
+    let r = transform.transform_rect_bounds(axiom_ui_core::Rect::new(x, y, w, h));
+    let (x0, x1, y0, y1) = (r.x, r.right(), r.y, r.bottom());
+    let (below_top, above_bottom) = (y0 + half, (y1 - half).max(y0 + half));
+    let mut bar = |x0: f32, x1: f32, y0: f32, y1: f32| {
+        if x1 > x0 && y1 > y0 {
+            let base = verts.len() as u32;
+            verts.extend(
+                [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(|pos| UiVertex {
+                    pos,
+                    uv: [0.0, 0.0],
+                    color: rgba,
+                }),
+            );
+            indices.extend([0, 1, 2, 0, 2, 3].map(|i| base + i));
+        }
+    };
+    bar(x0, x1, y0 - half, below_top);
+    bar(x0, x1, above_bottom, y1 + half);
+    bar(x0 - half, x0, y0, y1);
+    bar(x1, x1 + half, y0, y1);
+    let (left, right) = ((x0 + half).min(x1), (x1 - half).max((x0 + half).min(x1)));
+    bar(x0, left, below_top, above_bottom);
+    bar(right, x1, below_top, above_bottom);
+}
+
 /// Antialiased outline of a shape.
 pub fn tessellate_shape_stroke_aa(
     shape: &Shape,
@@ -746,8 +801,7 @@ pub fn tessellate_shape_stroke_aa(
     }
     if matches!(*shape, Shape::Rect { radius, .. } if radius <= 0.01) && is_axis_aligned(transform)
     {
-        let pts = shape.to_polygon_points(48);
-        tessellate_polyline_stroke(&pts, true, width, transform, color, profile, verts, indices);
+        tessellate_shape_stroke(shape, width, transform, color, profile, verts, indices);
         return;
     }
     let mut half = device_stroke_width(width, transform) * 0.5;
@@ -760,7 +814,7 @@ pub fn tessellate_shape_stroke_aa(
         None => device_points(shape, transform),
     };
     let rgba = color_to_profile_rgba(color, profile);
-    stroke_path_aa(pts, true, half, rgba, profile, verts, indices);
+    stroke_path(pts, true, half, HALF_BAND, rgba, profile, verts, indices);
 }
 
 /// Antialiased straight line. Horizontal and vertical lines keep their hard edges.
@@ -785,7 +839,16 @@ pub fn tessellate_line_aa(
     if (a[0] - b[0]).abs() < 1e-3 || (a[1] - b[1]).abs() < 1e-3 {
         push_segment_quad(a, b, half, rgba, verts, indices);
     } else {
-        stroke_path_aa(vec![a, b], false, half, rgba, profile, verts, indices);
+        stroke_path(
+            vec![a, b],
+            false,
+            half,
+            HALF_BAND,
+            rgba,
+            profile,
+            verts,
+            indices,
+        );
     }
 }
 
@@ -818,7 +881,9 @@ pub fn tessellate_arc_stroke_aa(
         .collect();
     let half = device_stroke_width(width, transform) * 0.5;
     let rgba = color_to_profile_rgba(color, profile);
-    stroke_path_aa(pts, whole_turn, half, rgba, profile, verts, indices);
+    stroke_path(
+        pts, whole_turn, half, HALF_BAND, rgba, profile, verts, indices,
+    );
 }
 
 /// Everything of one `DisplayCmd::DrawGeometry`: shadow, fill and outline, in paint order.
@@ -876,9 +941,8 @@ pub fn tessellate_geometry(
                 shape, st.width, transform, st.color, profile, verts, indices,
             );
         } else {
-            let pts = shape.to_polygon_points(48);
-            tessellate_polyline_stroke(
-                &pts, true, st.width, transform, st.color, profile, verts, indices,
+            tessellate_shape_stroke(
+                shape, st.width, transform, st.color, profile, verts, indices,
             );
         }
     }

@@ -775,6 +775,25 @@ impl UnifiedUiEngine {
     /// Cancel all active presses, pointer captures, gestures, and IME preedit for a surface
     /// (called on OS focus loss or window blur, `M8.5`).
     pub fn cancel_surface_interactions(&mut self, surface_id: u64) {
+        // While they still have their captures: the widgets must hear that their drags are over.
+        let captured: Vec<u32> = self
+            .instances
+            .surface_capture
+            .keys()
+            .filter_map(|(sid, pid)| (*sid == surface_id).then_some(*pid))
+            .collect();
+        let ([x, y], now_ms) = (self.last_pointer_pos, self.last_time_ms);
+        for pid in captured {
+            let _ = self.pointer_event_ex(
+                surface_id,
+                pid,
+                "pointercancel",
+                PointerButton::None,
+                x,
+                y,
+                now_ms,
+            );
+        }
         self.active_press_chains
             .retain(|(sid, _, _), _| *sid != surface_id);
         if !self.pressed.is_empty() {
@@ -814,17 +833,42 @@ impl UnifiedUiEngine {
             .and_then(|p| node_at_path(&self.active_root, p))
             .and_then(|n| self.widget_registry.get(&n.kind))
             .cloned();
+        let props = self.current_props(&id);
         let (Some(provider), Some(state)) = (provider, self.instances.state_mut(&id)) else {
             return false;
         };
-        let none = IndexMap::new();
-        provider.reset_edit_state(self.resolved_props.get(&id).unwrap_or(&none), state);
+        provider.reset_edit_state(&props, state);
         if self.instances.focus.as_ref() == Some(&id) {
             self.ime_preedit.clear();
             self.ime_preedit_cursor = None;
         }
         self.dirty_paint = true;
         true
+    }
+
+    /// Properties of `id` by the bindings as they are now: the last frame may have seen older ones.
+    fn current_props(&self, id: &InstanceId) -> IndexMap<String, TypedValue> {
+        let mut props = self.resolved_props.get(id).cloned().unwrap_or_default();
+        let node = self
+            .id_to_node_index
+            .get(id)
+            .and_then(|p| node_at_path(&self.active_root, p));
+        let (Some(node), true) = (node, self.reactive.revision() != self.last_reactive_rev) else {
+            return props;
+        };
+        let Ok(bindings) = self.reactive.evaluate_all() else {
+            return props;
+        };
+        let state = self.instances.state(id);
+        let state = state.map(typed_state_to_expr).unwrap_or_default();
+        let mut budget = ExecutionBudget::default();
+        for (key, value) in &node.props {
+            let theme = &self.template.theme;
+            if let Ok(Some(value)) = eval_prop_value(value, theme, &bindings, &state, &mut budget) {
+                props.insert(key.clone(), value);
+            }
+        }
+        props
     }
 
     /// Whether any button of this pointer is held on this session.
@@ -842,21 +886,15 @@ impl UnifiedUiEngine {
         self.dirty_paint |= self.pressed.len() != held;
     }
 
-    /// The button this pointer's capture goes by, or else the one it holds (the left one first).
+    /// The button this pointer's capture goes by, or else the one it has held for the longest time.
     fn held_button(&self, pointer: (u64, u32)) -> Option<PointerButton> {
-        let holds = |button: &PointerButton| {
+        let held = || {
             self.active_press_chains
-                .contains_key(&(pointer.0, pointer.1, *button))
+                .keys()
+                .find(|(sid, pid, _)| (*sid, *pid) == pointer)
+                .map(|(_, _, button)| *button)
         };
-        self.capture_buttons.get(&pointer).copied().or_else(|| {
-            [
-                PointerButton::Left,
-                PointerButton::Right,
-                PointerButton::Middle,
-            ]
-            .into_iter()
-            .find(holds)
-        })
+        self.capture_buttons.get(&pointer).copied().or_else(held)
     }
 
     /// Update tracked keyboard modifiers (`Ctrl`/`Shift`/`Alt`/`Meta`) for pointer multi-select
@@ -1710,15 +1748,23 @@ impl UnifiedUiEngine {
         {
             self.drag_candidate = None;
         }
+        // What another button of this pointer holds is not part of the drag.
+        let pointer = (drag.surface_id, drag.pointer_id);
+        let dragged_by = self.drag_button;
+        let captured_by_it = self
+            .capture_buttons
+            .get(&pointer)
+            .is_none_or(|b| *b == dragged_by);
         let mut released_ids: Vec<InstanceId> = Vec::new();
-        self.active_press_chains.retain(|(sid, pid, _), chain| {
-            if *sid == drag.surface_id && *pid == drag.pointer_id {
-                released_ids.extend(chain.iter().cloned());
-                false
-            } else {
-                true
-            }
-        });
+        self.active_press_chains
+            .retain(|(sid, pid, button), chain| {
+                if (*sid, *pid) == pointer && (captured_by_it || *button == dragged_by) {
+                    released_ids.extend(chain.iter().cloned());
+                    false
+                } else {
+                    true
+                }
+            });
         for id in released_ids {
             let still_pressed = self
                 .active_press_chains
@@ -1737,8 +1783,10 @@ impl UnifiedUiEngine {
                 self.pressed.shift_remove(&src_id);
             }
         }
-        self.instances
-            .release_capture_on_surface(drag.surface_id, drag.pointer_id);
+        if captured_by_it {
+            self.instances
+                .release_capture_on_surface(drag.surface_id, drag.pointer_id);
+        }
         self.gestures.cancel_pointer(drag.pointer_id);
         self.dirty_paint = true;
         Some(drag)
@@ -4935,12 +4983,38 @@ impl UnifiedUiEngine {
         .and_then(|id| self.author_to_instance_id.get(&id));
         if let Some(beneath) = beneath {
             let line = self.ancestor_chain(beneath);
+            if self.is_covered(beneath, point, passed) {
+                return;
+            }
             if let Some(depth) = line.iter().position(|id| *id == parent) {
                 for id in line.into_iter().take(depth).rev() {
                     chain.push_front(id);
                 }
             }
         }
+    }
+
+    /// Whether a painted container (a scrim, a panel) lies on `beneath` at `point`, leaving out the
+    /// leaves in `passed`.
+    fn is_covered(&self, beneath: &InstanceId, point: [f32; 2], passed: &[InstanceId]) -> bool {
+        let is_leaf = |id: &str| {
+            let node = self.author_to_instance_id.get(id);
+            let node = node.and_then(|id| self.id_to_node_index.get(id));
+            node.and_then(|p| node_at_path(&self.active_root, p))
+                .and_then(|n| self.catalog.node_kind(&n.kind))
+                .is_some_and(|s| !s.is_container)
+        };
+        let top = hit_test_slice_filtered(&self.query_hit_tree, point, &|id| {
+            id == beneath.author_id
+                || self.is_hit_author_live(id)
+                    && !is_leaf(id)
+                    && !passed.iter().any(|p| p.author_id == id)
+        })
+        .and_then(|id| self.author_to_instance_id.get(&id));
+        top.is_some_and(|top| {
+            !self.ancestor_chain(top).contains(beneath)
+                && !self.ancestor_chain(beneath).contains(top)
+        })
     }
 
     /// `pointer_events` of the widget or the nearest container that sets it.

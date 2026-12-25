@@ -382,6 +382,83 @@ fn g89_a_pointer_of_another_surface_leaves_a_captured_field_alone() {
 }
 
 #[test]
+fn g89_a_drag_handed_over_leaves_what_another_button_holds() {
+    let aul = r#"
+use Studio
+Row #root:
+  DragsOnRight #d w=100 h=100
+  Slider #s <-> v min=0 max=100 w=200 h=30
+"#;
+    let mut app = App::new()
+        .register_widget("DragsOnRight", std::sync::Arc::new(DragsOnRight))
+        .load_aul(aul)
+        .state("v", 0.0)
+        .into_headless()
+        .expect("headless");
+    app.frame(500.0, 200.0).expect("frame");
+    let s = app.layout_rect("s").expect("s");
+    down(&mut app, PointerButton::Right, 30.0, 30.0);
+    mv(&mut app, 60.0, 30.0);
+    down(&mut app, PointerButton::Left, s.x + 50.0, 15.0);
+    assert!(app.session.take_active_drag(1).is_some());
+    mv(&mut app, s.x + 150.0, 150.0);
+    let v = app.state_f64("v").expect("v");
+    assert!(v > 60.0, "{v}");
+}
+
+#[test]
+fn g89_only_the_left_button_drags_a_slider_or_a_splitter() {
+    let aul = r#"
+use Studio
+Column #root:
+  Slider #s <-> v min=0 max=100 w=300 h=30
+  Row #r h=60:
+    Panel w=100 h=60
+    Splitter #bar <-> at unit="px" min=40 max=250 w=10 h=60
+"#;
+    for (id, key) in [("s", "v"), ("bar", "at")] {
+        let mut app = App::new()
+            .load_aul(aul)
+            .state("v", 50.0)
+            .state("at", 100.0)
+            .into_headless()
+            .expect("headless");
+        app.frame(400.0, 200.0).expect("frame");
+        let r = app.layout_rect(id).expect("rect");
+        let (x, y) = (r.x + 3.0, r.y + 15.0);
+        for (button, drags) in [
+            (PointerButton::Right, false),
+            (PointerButton::Left, true),
+            (PointerButton::Right, false),
+        ] {
+            let before = app.state_f64(key);
+            down(&mut app, button, x, y);
+            mv(&mut app, x + 3.0, y);
+            mv(&mut app, x + 6.0, y);
+            up(&mut app, button, x + 6.0, y);
+            assert_eq!(app.state_f64(key) != before, drags, "{id} {button:?}");
+        }
+    }
+}
+
+#[test]
+fn g89_a_drag_asked_for_while_moving_goes_by_the_button_held_first() {
+    let mut app = App::new()
+        .register_widget("DragsOnMove", std::sync::Arc::new(DragsOnMove))
+        .load_aul("use Studio\nColumn #root:\n  DragsOnMove #d w=200 h=100")
+        .into_headless()
+        .expect("headless");
+    app.frame(300.0, 200.0).expect("frame");
+    down(&mut app, PointerButton::Right, 30.0, 30.0);
+    down(&mut app, PointerButton::Left, 30.0, 30.0);
+    mv(&mut app, 32.0, 30.0);
+    mv(&mut app, 80.0, 30.0);
+    assert!(app.active_drag().is_some());
+    up(&mut app, PointerButton::Right, 80.0, 30.0);
+    assert!(app.active_drag().is_none());
+}
+
+#[test]
 fn g89_a_disabled_part_of_a_card_leaves_its_click_alone() {
     let aul = r#"
 use Studio
@@ -924,6 +1001,45 @@ fn g92_a_reset_field_cannot_undo_into_the_previous_text() {
     }
 }
 
+#[test]
+fn g92_a_reset_goes_by_the_document_shown_now() {
+    use axiom_ui::TypedValue;
+    let aul = "use Studio\nColumn #root:\n  TextArea #f <-> v doc_id=@doc w=200 h=60";
+    let mut app = App::new()
+        .load_aul(aul)
+        .state("v", "")
+        .state("tab", "a")
+        .into_headless()
+        .expect("headless");
+    let reactive = &mut app.session.engine.reactive;
+    reactive.define_computed("doc", vec!["tab".into()], |deps| {
+        let tab = deps[0].as_str().unwrap_or_default();
+        Ok(TypedValue::String(format!("doc-{tab}")))
+    });
+    app.frame(300.0, 100.0).expect("frame");
+    app.click(150.0, 15.0).expect("focus");
+    let open = |app: &mut HeadlessApp, tab: &str, text: &str| {
+        app.set_state("tab", tab);
+        app.set_state("v", text);
+    };
+    for tab in ["b", "a"] {
+        open(&mut app, tab, tab);
+        app.frame(300.0, 100.0).expect("frame");
+        app.type_text("!").expect("type");
+    }
+    // Another text takes the place of document b, which is reset before it is shown.
+    open(&mut app, "b", "new");
+    assert!(app.reset_edit_state("f").expect("reset"));
+    app.frame(300.0, 100.0).expect("frame");
+    app.shortcut("Ctrl+Z").expect("undo");
+    assert_eq!(app.state_str("v"), Some("new"));
+    // Document a still has its history.
+    open(&mut app, "a", "a!");
+    app.frame(300.0, 100.0).expect("frame");
+    app.shortcut("Ctrl+Z").expect("undo");
+    assert_eq!(app.state_str("v"), Some("a"));
+}
+
 // ---------------------------------------------------------------------------------------------
 // G-93: a wheel turn that a leaf on top of a list does not use reaches the list
 // ---------------------------------------------------------------------------------------------
@@ -977,6 +1093,28 @@ Overlay #root w=300 h=200:
         app.wheel(20.0, 10.0, 0.0, -50.0).expect("wheel");
         let y = app.scroll_offset("list").map_or(0.0, |(_, y)| y);
         assert_eq!(y, at, "{events} {inner}");
+    }
+}
+
+#[test]
+fn g93_the_wheel_stops_at_a_scrim_between_a_leaf_and_a_list() {
+    let list = "  ScrollView #list w=300 h=200:\n    Column #tall w=250 h=900\n";
+    let button = "  Button #ok \"ok\" w=80 h=30";
+    let scrim = "  Box #scrim bg=#00000080 w=300 h=200\n";
+    for (stack, at) in [
+        (format!("{list}{scrim}{button}"), 0.0),
+        // Painted beneath the list it is not in the way.
+        (format!("{scrim}{list}{button}"), 50.0),
+        (format!("{list}{button}"), 50.0),
+    ] {
+        let mut app = App::new()
+            .load_aul(format!("use Studio\nOverlay #root w=300 h=200:\n{stack}"))
+            .into_headless()
+            .expect("headless");
+        app.frame(300.0, 200.0).expect("frame");
+        app.wheel(20.0, 10.0, 0.0, -50.0).expect("wheel");
+        let y = app.scroll_offset("list").map_or(0.0, |(_, y)| y);
+        assert_eq!(y, at, "{stack}");
     }
 }
 
@@ -1639,16 +1777,22 @@ fn g122_a_hint_is_found_where_it_is_painted_while_composing() {
 
 #[test]
 fn g122_a_field_lets_go_of_its_bar_when_the_window_loses_the_pointer() {
-    let mut app = area_app(&code(60), "");
-    let r = app.layout_rect("t").expect("t");
-    down(&mut app, PointerButton::Left, r.right() - 5.0, r.y + 6.0);
-    mv(&mut app, r.right() + 80.0, r.y + 40.0);
-    let held = scroll_y(&app);
-    assert!(held > 0.0);
-    app.session.cancel_pointer_on_surface(1);
-    down(&mut app, PointerButton::Right, r.x + 100.0, r.y + 60.0);
-    mv(&mut app, r.x + 100.0, r.y + 100.0);
-    assert_eq!(scroll_y(&app), held);
+    for through_the_engine in [false, true] {
+        let mut app = area_app(&code(60), "");
+        let r = app.layout_rect("t").expect("t");
+        down(&mut app, PointerButton::Left, r.right() - 5.0, r.y + 6.0);
+        mv(&mut app, r.right() + 80.0, r.y + 40.0);
+        let held = scroll_y(&app);
+        assert!(held > 0.0);
+        if through_the_engine {
+            app.session.engine.cancel_surface_interactions(1);
+        } else {
+            app.session.cancel_pointer_on_surface(1);
+        }
+        down(&mut app, PointerButton::Right, r.x + 100.0, r.y + 60.0);
+        mv(&mut app, r.x + 100.0, r.y + 100.0);
+        assert_eq!(scroll_y(&app), held, "{through_the_engine}");
+    }
 }
 
 #[test]
@@ -1745,14 +1889,24 @@ fn g122_hovering_a_long_scrolled_text_does_not_measure_all_of_it() {
     text.insert(3000, "W".repeat(60));
     let wide = TypedValue::String(text.join("\n"));
     let mut state = indexmap::IndexMap::new();
-    for (step, scroll) in [60.0, 60.0, 740.0, 740.0].into_iter().enumerate() {
+    let short: Vec<String> = (0..5000).map(|i| format!("{i:0>9}")).collect();
+    let short = TypedValue::String(short.join("\n"));
+    for (step, scroll) in [60.0, 60.0, 740.0, 740.0, 740.0, -1.0]
+        .into_iter()
+        .enumerate()
+    {
         if step == 1 {
             props.insert("diagnostics".into(), with_hint.clone());
         }
         if step == 2 {
             props.insert("value".into(), wide.clone());
         }
-        state.insert("scroll_x".to_string(), TypedValue::Float(scroll));
+        if step == 4 {
+            props.insert("value".into(), short.clone());
+        }
+        if scroll >= 0.0 {
+            state.insert("scroll_x".to_string(), TypedValue::Float(scroll));
+        }
         let rect = Rect::new(0.0, 0.0, 300.0, 200.0);
         let mut ctx = axiom_ui::WidgetEventCtx {
             author_id: "t",
@@ -1786,7 +1940,8 @@ fn g122_hovering_a_long_scrolled_text_does_not_measure_all_of_it() {
         measurer.0.store(0, std::sync::atomic::Ordering::Relaxed);
         area.on_pointer_event(&mut ctx, "pointermove", PointerButton::None, 100.0, 50.0);
         let measured = measurer.0.load(std::sync::atomic::Ordering::Relaxed);
-        // The first move over the new text has to look for its longest line.
-        assert!(measured < 300 || step == 2, "{step}: {measured}");
+        // The first move over a new text has to look for its longest line.
+        let new = step == 2 || step == 4;
+        assert!(measured < 300 || new, "{step}: {measured}");
     }
 }
