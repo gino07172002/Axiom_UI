@@ -805,6 +805,17 @@ fn what_is_not_drawn_needs_no_texture() {
             color_profile: ColorProfile::SrgbCompatibility,
             sync_fence: 0,
         },
+        DisplayCmd::DrawMaterial {
+            shape: Shape::rect(4.0, 4.0, 0.0, 16.0),
+            material_id: "loading".into(),
+            uniforms: Default::default(),
+            textures: vec![missing],
+        },
+        DisplayCmd::DrawMesh {
+            vertices: vec![],
+            indices: vec![],
+            texture: Some(missing),
+        },
         DisplayCmd::Clip {
             shape: Shape::rect(4.0, 4.0, 0.0, 16.0),
             rule: FillRule::EvenOdd,

@@ -2436,7 +2436,9 @@ impl<'a> TextAreaView<'a> {
         let size = prop_f32(props, "font").unwrap_or(13.0).clamp(9.0, 32.0);
         let fam = prop_str(props, "font_family").unwrap_or("monospace");
         let wrap = TextAreaWidget::wraps(props);
-        let wrap_w = wrap.then(|| (rect.w - Self::GUTTER_W - 24.0).max(size * 2.0));
+        // In a field without room for a single character there is nothing to wrap for.
+        let has_room = rect.w > Self::GUTTER_W + Self::PAD_X + 2.0;
+        let wrap_w = (wrap && has_room).then(|| (rect.w - Self::GUTTER_W - 24.0).max(size));
         let mut view = Self {
             rect,
             text,

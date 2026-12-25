@@ -1597,7 +1597,9 @@ impl AxiomWgpuRenderer {
         for cmd in cmds {
             match cmd {
                 // Nothing of these is drawn, so they need nothing.
-                DisplayCmd::Clip { shape, .. } if shape.is_empty() => {}
+                DisplayCmd::Clip { shape, .. } | DisplayCmd::DrawMaterial { shape, .. }
+                    if shape.is_empty() => {}
+                DisplayCmd::DrawMesh { indices, .. } if indices.is_empty() => {}
                 DisplayCmd::Layer {
                     bounds: Some(b), ..
                 } if !b.is_positive() => {}

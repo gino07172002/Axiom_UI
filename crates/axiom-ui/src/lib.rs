@@ -1363,9 +1363,9 @@ impl UiSession {
 
     /// Take ownership of any in-flight drag started on `surface_id` for cross-session delivery (`A3`, `G-102`).
     pub fn take_active_drag(&mut self, surface_id: u64) -> Option<ActiveDrag> {
-        let (drag, outcome) = self
-            .ensure_surface_engine(surface_id)
-            .take_active_drag_with_outcome()?;
+        let engine = self.ensure_surface_engine(surface_id);
+        let drag = engine.take_active_drag()?;
+        let outcome = engine.take_cancel_outcome();
         self.process_input_outcome(&outcome);
         Some(drag)
     }
@@ -1913,9 +1913,9 @@ impl UiSession {
             .unwrap_or(self.cursor_pos);
         // While it still has its capture: the widget must hear that its drag is over.
         let _ = self.pointer_event(surface_id, "pointercancel", PointerButton::None, x, y);
-        let outcome = self
-            .ensure_surface_engine(surface_id)
-            .cancel_surface_interactions(surface_id);
+        let engine = self.ensure_surface_engine(surface_id);
+        engine.cancel_surface_interactions(surface_id);
+        let outcome = engine.take_cancel_outcome();
         self.process_input_outcome(&outcome);
     }
 

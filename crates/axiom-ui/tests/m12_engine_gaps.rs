@@ -725,7 +725,7 @@ impl axiom_ui::WidgetPaintProvider for Takes {
             let value = axiom_ui::TypedValue::Bool(on);
             ctx.write_proposals.push(("dragging".into(), value));
         };
-        if kind == self.0 && button == self.1 {
+        if kind == self.0 && (button == self.1 || kind == "wheel") {
             tell(true);
             ctx.request_capture = Some(true);
         } else if kind == "pointercancel" {
@@ -761,6 +761,110 @@ fn g89_a_capture_goes_by_the_button_the_move_names() {
     assert!(owner(&app).is_some(), "the right button still holds it");
     up(&mut app, PointerButton::Right, 40.0, 20.0);
     assert!(owner(&app).is_none());
+}
+
+#[test]
+fn g89_a_capture_goes_by_the_named_button_even_when_it_went_down_elsewhere() {
+    let mut app = takes_app(
+        "pointermove",
+        PointerButton::Right,
+        "\n  Box #o hit w=200 h=40",
+    );
+    down(&mut app, PointerButton::Right, 30.0, 60.0);
+    down(&mut app, PointerButton::Left, 30.0, 20.0);
+    app.session
+        .pointer_event(1, "pointermove", PointerButton::Right, 40.0, 20.0)
+        .expect("move");
+    up(&mut app, PointerButton::Left, 40.0, 20.0);
+    let owner = |app: &HeadlessApp| app.session.engine.instances.capture_owner(1, 1).cloned();
+    assert!(owner(&app).is_some(), "the right button still holds it");
+    up(&mut app, PointerButton::Right, 40.0, 20.0);
+    assert!(owner(&app).is_none());
+}
+
+/// Takes the pointer when pressed and asks for it again at every wheel turn.
+struct TakesOnWheel;
+
+impl axiom_ui::WidgetPaintProvider for TakesOnWheel {
+    fn emit_display_cmds(
+        &self,
+        _rect: Rect,
+        _props: &indexmap::IndexMap<String, axiom_ui::TypedValue>,
+        _state: &indexmap::IndexMap<String, axiom_ui::TypedValue>,
+        _out: &mut Vec<DisplayCmd>,
+    ) {
+    }
+
+    fn on_pointer_event(
+        &self,
+        ctx: &mut axiom_ui::WidgetEventCtx<'_>,
+        kind: &str,
+        _button: PointerButton,
+        x: f32,
+        _y: f32,
+    ) -> bool {
+        if kind == "pointerdown" {
+            ctx.request_capture = Some(true);
+        }
+        let at = axiom_ui::TypedValue::Float(x as f64);
+        ctx.write_proposals.push(("at".into(), at));
+        true
+    }
+
+    fn on_wheel(&self, ctx: &mut axiom_ui::WidgetEventCtx<'_>, _dx: f32, _dy: f32) -> bool {
+        ctx.request_capture = Some(true);
+        true
+    }
+}
+
+#[test]
+fn g89_a_wheel_turn_does_not_take_what_a_pointer_has() {
+    let mut app = App::new()
+        .register_widget("Turns", std::sync::Arc::new(TakesOnWheel))
+        .load_aul("use Studio\nColumn #root:\n  Turns #w <-> at w=200 h=40")
+        .state("at", 0.0)
+        .into_headless()
+        .expect("headless");
+    app.frame(400.0, 200.0).expect("frame");
+    down(&mut app, PointerButton::Left, 30.0, 20.0);
+    let engine = &mut app.session.engine;
+    engine.wheel_event(1, 30.0, 20.0, 0.0, 10.0).expect("wheel");
+    mv(&mut app, 70.0, 20.0);
+    assert_eq!(app.state_f64("at"), Some(70.0));
+}
+
+#[test]
+fn g89_an_engine_without_a_session_hears_what_a_widget_wrote_when_it_lost_the_pointer() {
+    /// A host's handler from before there was an outcome.
+    fn on_blur(engine: &mut axiom_ui_core::UnifiedUiEngine, surface: u64) {
+        engine.cancel_surface_interactions(surface)
+    }
+    let ends = |outcome: &axiom_ui::FrameInputOutcome| {
+        let writes = &outcome.write_proposals;
+        writes
+            .iter()
+            .any(|w| w.path == "dragging" && matches!(w.value, axiom_ui::TypedValue::Bool(false)))
+    };
+    for (handed_over, asks) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut app = takes_app("pointerdown", PointerButton::Left, "draggable=true");
+        down(&mut app, PointerButton::Left, 30.0, 20.0);
+        mv(&mut app, 80.0, 20.0);
+        let engine = &mut app.session.engine;
+        if handed_over {
+            assert!(engine.take_active_drag().is_some());
+        } else {
+            on_blur(engine, 1);
+        }
+        let told = if asks {
+            engine.take_cancel_outcome()
+        } else {
+            engine
+                .pointer_event_ex(1, 1, "pointermove", PointerButton::None, 5.0, 150.0, 0)
+                .expect("move")
+        };
+        assert!(ends(&told), "{handed_over} {asks}");
+        assert!(!ends(&engine.take_cancel_outcome()));
+    }
 }
 
 #[test]
@@ -1498,6 +1602,48 @@ fn g92_a_reset_in_a_repeat_goes_by_the_item_shown_now() {
 }
 
 #[test]
+fn g92_a_repeat_over_a_computed_list_follows_it() {
+    use axiom_ui::TypedValue;
+    let aul = "use Studio\nColumn #root:\n  for item in @fields key=item.slot:\n    TextArea <-> v doc_id=@item.doc w=200 h=60";
+    let mut app = App::new()
+        .load_aul(aul)
+        .state("v", "")
+        .state("doc", "a")
+        .into_headless()
+        .expect("headless");
+    let reactive = &mut app.session.engine.reactive;
+    reactive.define_computed("fields", vec!["doc".into()], |deps| {
+        Ok(TypedValue::List(vec![TypedValue::Record(
+            indexmap::IndexMap::from([
+                ("slot".to_string(), TypedValue::String("one".into())),
+                ("doc".to_string(), deps[0].clone()),
+            ]),
+        )]))
+    });
+    app.frame(300.0, 100.0).expect("frame");
+    app.click(150.0, 15.0).expect("focus");
+    let focus = app.session.engine.instances.focus.as_ref();
+    let field = focus.expect("focus").author_id.clone();
+    for doc in ["b", "a"] {
+        app.set_state("doc", doc);
+        app.set_state("v", doc);
+        app.frame(300.0, 100.0).expect("frame");
+        app.type_text("!").expect("type");
+    }
+    app.set_state("doc", "b");
+    app.set_state("v", "new");
+    assert!(app.reset_edit_state(&field).expect("reset"));
+    app.frame(300.0, 100.0).expect("frame");
+    app.shortcut("Ctrl+Z").expect("undo");
+    assert_eq!(app.state_str("v"), Some("new"));
+    app.set_state("doc", "a");
+    app.set_state("v", "a!");
+    app.frame(300.0, 100.0).expect("frame");
+    app.shortcut("Ctrl+Z").expect("undo");
+    assert_eq!(app.state_str("v"), Some("a"));
+}
+
+#[test]
 fn g92_a_field_hidden_by_its_condition_is_reset_too() {
     let aul = "use Studio\nColumn #root:\n  TextArea #f <-> v doc_id=\"a\" w=200 h=60";
     let mut app = App::new()
@@ -1690,6 +1836,20 @@ Column #root:
 }
 
 /// Every built-in kind paints without an error in any room, down to none at all.
+#[test]
+fn g94_what_a_layer_without_room_does_not_show_cannot_be_clicked() {
+    for (w, hidden) in [(0, true), (150, false)] {
+        let aul = format!(
+            "use Studio\nOverlay #root:\n  Button #under text=\"a\" w=100 h=40 -> under\n  Box w={w} h=100 opacity=0.5:\n    Button #over text=\"b\" w=100 h=40 -> over"
+        );
+        let mut app = App::new().load_aul(aul).into_headless().expect("headless");
+        app.frame(300.0, 200.0).expect("frame");
+        let hit = app.session.engine.hit_test_query(20.0, 20.0);
+        let expected = if hidden { "under" } else { "over" };
+        assert_eq!(hit.map(|h| h.author_id).as_deref(), Some(expected));
+    }
+}
+
 #[test]
 fn g94_every_kind_can_be_squeezed_to_nothing() {
     let app = App::new()
@@ -2187,9 +2347,17 @@ fn g122_the_wheel_stops_at_the_last_line_and_the_bar_can_be_dragged() {
 
 #[test]
 fn g122_a_narrow_wrapped_field_shows_the_end_of_every_line() {
-    for w in [82.0, 100.0, 130.0, 200.0] {
-        let aul =
-            format!("use Studio\nColumn #root:\n  TextArea #f <-> v w={w} h=300 word_wrap=true");
+    for (w, font) in [
+        (82, 13),
+        (100, 13),
+        (130, 13),
+        (200, 13),
+        (100, 32),
+        (120, 24),
+    ] {
+        let aul = format!(
+            "use Studio\nColumn #root:\n  TextArea #f <-> v w={w} h=300 font={font} word_wrap=true"
+        );
         let text = "0123456789".repeat(5);
         let mut app = App::new()
             .load_aul(aul)
@@ -2200,7 +2368,7 @@ fn g122_a_narrow_wrapped_field_shows_the_end_of_every_line() {
         app.click(60.0, 14.0).expect("focus");
         app.shortcut("Ctrl+Home").expect("start");
         for at in 0..=text.len() {
-            assert!(caret_seen(&mut app, 400.0, 320.0), "{w}: {at}");
+            assert!(caret_seen(&mut app, 400.0, 320.0), "{w} {font}: {at}");
             app.shortcut("ArrowRight").expect("right");
         }
     }

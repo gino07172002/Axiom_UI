@@ -571,16 +571,26 @@ pub struct FrameInputOutcome {
 }
 
 impl FrameInputOutcome {
-    /// Add what `later` asks the host to do.
-    fn append(&mut self, later: Self) {
-        self.emitted_actions.extend(later.emitted_actions);
-        self.write_proposals.extend(later.write_proposals);
-        self.gestures.extend(later.gestures);
-        self.file_dialog_requests.extend(later.file_dialog_requests);
-        self.drag_drop_events.extend(later.drag_drop_events);
-        self.rejected_writes.extend(later.rejected_writes);
-        self.clipboard_write = later.clipboard_write.or(self.clipboard_write.take());
-        self.consumed |= later.consumed;
+    /// This outcome with what `earlier` asked the host to do before it.
+    fn after(mut self, mut earlier: Self) -> Self {
+        earlier.emitted_actions.append(&mut self.emitted_actions);
+        earlier.write_proposals.append(&mut self.write_proposals);
+        earlier.gestures.append(&mut self.gestures);
+        earlier
+            .file_dialog_requests
+            .append(&mut self.file_dialog_requests);
+        earlier.drag_drop_events.append(&mut self.drag_drop_events);
+        earlier.rejected_writes.append(&mut self.rejected_writes);
+        Self {
+            emitted_actions: earlier.emitted_actions,
+            write_proposals: earlier.write_proposals,
+            gestures: earlier.gestures,
+            file_dialog_requests: earlier.file_dialog_requests,
+            drag_drop_events: earlier.drag_drop_events,
+            rejected_writes: earlier.rejected_writes,
+            clipboard_write: self.clipboard_write.or(earlier.clipboard_write),
+            ..self
+        }
     }
 }
 
@@ -594,6 +604,9 @@ pub struct UnifiedUiEngine {
     has_repeat_nodes: bool,
     repeat_sources: IndexSet<String>,
     last_repeat_revs: IndexMap<String, u64>,
+    /// The lists of computed bindings the repeats were expanded from.
+    last_computed_lists: IndexMap<String, TypedValue>,
+    cancel_outcome: FrameInputOutcome,
     borrowed_list_props: IndexMap<InstanceId, Vec<(String, String)>>,
     /// Revision snapshot `(bind_path, path_revision)` of borrowed list properties on non-fixed-box
     /// nodes so `check_borrowed_intrinsic_layout_changed` detects list edits without cloning lists.
@@ -707,6 +720,8 @@ impl UnifiedUiEngine {
             has_repeat_nodes,
             repeat_sources,
             last_repeat_revs: IndexMap::new(),
+            last_computed_lists: IndexMap::new(),
+            cancel_outcome: FrameInputOutcome::default(),
             borrowed_list_props: IndexMap::new(),
             last_borrowed_list_revs: IndexMap::new(),
             last_borrowed_intrinsic_sizes: IndexMap::new(),
@@ -788,10 +803,8 @@ impl UnifiedUiEngine {
 
     /// Cancel all active presses, pointer captures, gestures, and IME preedit for a surface
     /// (called on OS focus loss or window blur, `M8.5`).
-    /// Returns what the widgets that lost a capture did about it: the host applies it like the
-    /// outcome of a pointer event.
-    pub fn cancel_surface_interactions(&mut self, surface_id: u64) -> FrameInputOutcome {
-        let mut outcome = FrameInputOutcome::default();
+    /// What the widgets that lose a capture do about it is for [`Self::take_cancel_outcome`].
+    pub fn cancel_surface_interactions(&mut self, surface_id: u64) {
         let captured: Vec<u32> = self
             .instances
             .surface_capture
@@ -799,7 +812,8 @@ impl UnifiedUiEngine {
             .filter_map(|(sid, pid)| (*sid == surface_id).then_some(*pid))
             .collect();
         for pid in captured {
-            outcome.append(self.cancel_capture((surface_id, pid)));
+            let told = self.cancel_capture((surface_id, pid));
+            self.keep_cancel_outcome(told);
         }
         self.active_press_chains
             .retain(|(sid, _, _), _| *sid != surface_id);
@@ -831,7 +845,18 @@ impl UnifiedUiEngine {
         let candidate = self.drag_candidate.take_if(|c| c.surface_id == surface_id);
         let drag = self.active_drag.take_if(|d| d.surface_id == surface_id);
         self.dirty_paint |= candidate.is_some() || drag.is_some();
-        outcome
+    }
+
+    fn keep_cancel_outcome(&mut self, told: FrameInputOutcome) {
+        let earlier = std::mem::take(&mut self.cancel_outcome);
+        self.cancel_outcome = told.after(earlier);
+    }
+
+    /// What widgets did when [`Self::cancel_surface_interactions`] or [`Self::take_active_drag`]
+    /// took the pointer away from them, for the host to apply like the outcome of a pointer event.
+    /// When nobody asks, the outcome of the next pointer event has it.
+    pub fn take_cancel_outcome(&mut self) -> FrameInputOutcome {
+        std::mem::take(&mut self.cancel_outcome)
     }
 
     /// Take the capture of `pointer` away. The widget that has it hears that its drag is over.
@@ -843,7 +868,7 @@ impl UnifiedUiEngine {
         let presses = self.active_press_chains.clone();
         let candidate = self.drag_candidate.clone();
         let ([x, y], now_ms) = (self.last_pointer_pos, self.last_time_ms);
-        let outcome = self.pointer_event_ex(
+        let outcome = self.pointer_event_inner(
             pointer.0,
             pointer.1,
             "pointercancel",
@@ -1800,13 +1825,8 @@ impl UnifiedUiEngine {
     ///
     /// Releases the source session's corresponding pointer press chain, pressed state, capture,
     /// and gesture tracker without emitting a duplicate drop event.
+    /// What the widget that had the capture does about it is for [`Self::take_cancel_outcome`].
     pub fn take_active_drag(&mut self) -> Option<ActiveDrag> {
-        self.take_active_drag_with_outcome().map(|(drag, _)| drag)
-    }
-
-    /// [`Self::take_active_drag`] with what the widget that had the capture did when it lost it: the
-    /// host applies it like the outcome of a pointer event.
-    pub fn take_active_drag_with_outcome(&mut self) -> Option<(ActiveDrag, FrameInputOutcome)> {
         let drag = self.active_drag.take()?;
         // What another button of this pointer holds is not part of the drag.
         let pointer = (drag.surface_id, drag.pointer_id);
@@ -1845,14 +1865,13 @@ impl UnifiedUiEngine {
                 self.pressed.shift_remove(&src_id);
             }
         }
-        let outcome = if captured_by_it {
-            self.cancel_capture(pointer)
-        } else {
-            FrameInputOutcome::default()
-        };
+        if captured_by_it {
+            let told = self.cancel_capture(pointer);
+            self.keep_cancel_outcome(told);
+        }
         self.gestures.cancel_pointer(drag.pointer_id);
         self.dirty_paint = true;
-        Some((drag, outcome))
+        Some(drag)
     }
 
     /// Set or clear an external drag ghost pill rendered over this overlay session (`A3`, `G-102`).
@@ -2736,6 +2755,7 @@ impl UnifiedUiEngine {
         self.repeat_sources.clear();
         collect_repeat_sources(&next.root, &mut self.repeat_sources);
         self.last_repeat_revs.clear();
+        self.last_computed_lists.clear();
         self.has_repeat_nodes = tree_has_repeat(&next.root);
         self.template = next;
         self.dirty_layout = true;
@@ -2750,6 +2770,8 @@ impl UnifiedUiEngine {
                 || self.repeat_sources.iter().any(|src| {
                     self.last_repeat_revs.get(src).copied()
                         != Some(self.reactive.path_revision(src))
+                        || self.reactive.is_computed(src)
+                            && self.last_computed_lists.get(src) != self.last_bindings.get(src)
                 }));
         if changed {
             self.sync_template_reconcile()?;
@@ -2782,6 +2804,12 @@ impl UnifiedUiEngine {
             self.template.root.clone()
         };
         for src in &self.repeat_sources {
+            // Computed values have no revision of their own.
+            if self.reactive.is_computed(src) {
+                if let Some(list) = self.last_bindings.get(src) {
+                    self.last_computed_lists.insert(src.clone(), list.clone());
+                }
+            }
             self.last_repeat_revs
                 .insert(src.clone(), self.reactive.path_revision(src));
         }
@@ -3114,6 +3142,22 @@ impl UnifiedUiEngine {
     /// interactive `WidgetPaintProvider` hooks, and atomic authored `BehaviorCmd` execution (`P1.1`, `M8.1`).
     #[allow(clippy::too_many_arguments)]
     pub fn pointer_event_ex(
+        &mut self,
+        surface_id: u64,
+        pointer_id: u32,
+        kind: &str,
+        button: PointerButton,
+        x: f32,
+        y: f32,
+        now_ms: u64,
+    ) -> Result<FrameInputOutcome, UiError> {
+        let outcome =
+            self.pointer_event_inner(surface_id, pointer_id, kind, button, x, y, now_ms)?;
+        Ok(outcome.after(self.take_cancel_outcome()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pointer_event_inner(
         &mut self,
         surface_id: u64,
         pointer_id: u32,
@@ -4062,11 +4106,9 @@ impl UnifiedUiEngine {
             .capture_owner(surface_id, pointer_id)
             .filter(|_| !self.capture_buttons.contains_key(&pointer))
         {
-            // The button of the event, when it is held on that widget.
-            let named = self
-                .active_press_chains
-                .get(&(surface_id, pointer_id, button));
-            let taken_by = if named.is_some_and(|chain| chain.contains(owner)) {
+            // The button of the event, when it is one that is held.
+            let named = (surface_id, pointer_id, button);
+            let taken_by = if self.active_press_chains.contains_key(&named) {
                 Some(button)
             } else {
                 self.held_button_on(pointer, owner)
@@ -4982,9 +5024,17 @@ impl UnifiedUiEngine {
         staged_writes.extend(wctx.write_proposals);
         if let Some(req_cap) = wctx.request_capture {
             if req_cap {
-                let _ =
-                    self.instances
-                        .set_capture_on_surface(surface_id, pointer_id, inst_id.clone());
+                // One pointer at a time (a wheel turn comes as pointer 0).
+                if !self
+                    .instances
+                    .is_captured_by_other((surface_id, pointer_id), inst_id)
+                {
+                    let _ = self.instances.set_capture_on_surface(
+                        surface_id,
+                        pointer_id,
+                        inst_id.clone(),
+                    );
+                }
             } else {
                 self.instances
                     .release_capture_on_surface(surface_id, pointer_id);
@@ -6310,6 +6360,14 @@ impl UnifiedUiEngine {
                     has_spinners,
                 );
                 path.pop();
+            }
+        }
+
+        if needs_layer && !rect.is_positive() {
+            // Nothing of a layer without room is drawn: nothing in it can be hit.
+            child_buf = PaintLayerBuffers::default();
+            for (_, run) in ordered_composite.iter_mut().flatten() {
+                *run = PaintLayerBuffers::default();
             }
         }
 

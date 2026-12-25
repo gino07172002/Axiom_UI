@@ -745,6 +745,10 @@ impl ReactiveGraph {
         !self.computed.is_empty()
     }
 
+    pub(crate) fn is_computed(&self, path: &str) -> bool {
+        self.computed.contains_key(path)
+    }
+
     pub fn inputs(&self) -> &IndexMap<String, TypedValue> {
         &self.inputs
     }
