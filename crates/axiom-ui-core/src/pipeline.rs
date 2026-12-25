@@ -213,8 +213,6 @@ pub struct WidgetEventCtx<'a> {
     pub bind_path: Option<&'a str>,
     pub action: Option<&'a ActionRef>,
     pub clipboard_text: &'a str,
-    /// Text the IME is composing in this widget (empty otherwise): it is painted at the caret.
-    pub ime_preedit: &'a str,
     pub text_measurer: &'a dyn TextMeasurer,
     /// Currently active framework drag, if any (`C5`).
     pub active_drag: Option<&'a ActiveDrag>,
@@ -397,6 +395,21 @@ pub trait WidgetPaintProvider: Send + Sync {
         _y: f32,
     ) -> bool {
         false
+    }
+
+    /// [`Self::on_pointer_event`] with the text the IME is composing in this widget (empty when it is
+    /// not composing). Text fields paint it at the caret and need it to find the character under the
+    /// pointer. This is what the pipeline calls; it defaults to `on_pointer_event`.
+    fn on_pointer_event_with_preedit(
+        &self,
+        ctx: &mut WidgetEventCtx<'_>,
+        _preedit: &str,
+        kind: &str,
+        button: PointerButton,
+        x: f32,
+        y: f32,
+    ) -> bool {
+        self.on_pointer_event(ctx, kind, button, x, y)
     }
 
     /// Mouse wheel / trackpad scroll hook (`dx`, `dy` in logical pixels). Return `true` if consumed.
@@ -3080,16 +3093,27 @@ impl UnifiedUiEngine {
             }
         }
 
+        // The button that drags goes down again: its release never came.
+        if kind == "pointerdown" && button == self.drag_button {
+            if let Some(drag) = self
+                .active_drag
+                .take_if(|d| (d.surface_id, d.pointer_id) == pointer)
+            {
+                outcome.drag_drop_events.push(DragDropEvent::DragCancel {
+                    source_id: drag.source_author_id,
+                    payload: drag.payload,
+                });
+                self.dirty_paint = true;
+            }
+        }
+
         // 0b. Framework Drag & Drop tracking across pointermove / pointerup / pointercancel (`C5`, `G-45`)
         if kind == "pointermove" {
             if let Some(cand) = self.drag_candidate.clone() {
                 if cand.surface_id == surface_id
                     && cand.pointer_id == pointer_id
-                    // One drag at a time: another pointer's goes on until it ends.
-                    && self
-                        .active_drag
-                        .as_ref()
-                        .is_none_or(|d| (d.surface_id, d.pointer_id) == pointer)
+                    // One drag at a time: that of another pointer or button goes on until it ends.
+                    && self.active_drag.is_none()
                     && (x - cand.start_pos[0]).hypot(y - cand.start_pos[1]) >= 5.0
                 {
                     self.drag_candidate = None;
@@ -3527,8 +3551,21 @@ impl UnifiedUiEngine {
                 && hit_chain.contains(&inst_id);
 
             // 3a. Registered widget interactive provider hook
+            // A widget that was disabled while it was held only learns that this is over.
+            let held_until_now = kind == "pointercancel"
+                || kind == "pointerup"
+                    && ends_capture
+                    && (pressed_chain
+                        .as_ref()
+                        .is_some_and(|ch| ch.contains(&inst_id))
+                        || self.instances.capture_owner(surface_id, pointer_id) == Some(&inst_id));
+            let told = match disabled {
+                false => Some(kind),
+                true => held_until_now.then_some("pointercancel"),
+            };
             // While one pointer has a widget captured, the others do not disturb it.
-            if !disabled && !self.instances.is_captured_by_other(pointer, &inst_id) {
+            let told = told.filter(|_| !self.instances.is_captured_by_other(pointer, &inst_id));
+            if let Some(told) = told {
                 if let Some(provider) = self.widget_registry.get(&ir_node.kind).cloned() {
                     let was_ctx_menu_open = matches!(ir_node.kind.as_str(), "ContextMenu" | "Menu")
                         && self.is_context_menu_open(&inst_id);
@@ -3572,7 +3609,6 @@ impl UnifiedUiEngine {
                         bind_path: ir_node.bind.as_deref(),
                         action: ir_node.action.as_ref(),
                         clipboard_text: &clip_copy,
-                        ime_preedit: &preedit,
                         text_measurer: measurer.as_ref(),
                         active_drag: active_drag_clone.as_ref(),
                         emitted_actions: Vec::new(),
@@ -3585,7 +3621,12 @@ impl UnifiedUiEngine {
                         dirty_layout: false,
                         dirty_paint: false,
                     };
-                    let handled = provider.on_pointer_event(&mut wctx, kind, button, x, y);
+                    let handled = provider
+                        .on_pointer_event_with_preedit(&mut wctx, &preedit, told, button, x, y);
+                    if disabled {
+                        wctx.emitted_actions.clear();
+                        wctx.write_proposals.clear();
+                    }
                     if kind == "pointerup" && !ends_capture {
                         // Not the button that took the capture.
                         wctx.request_capture = wctx.request_capture.filter(|take| *take);
@@ -3634,7 +3675,7 @@ impl UnifiedUiEngine {
                     if let Some((menu_id, mx, my)) = req_ctx_menu {
                         self.open_context_menu(&menu_id, mx, my);
                     }
-                    if handled {
+                    if handled && !disabled {
                         widget_handled = true;
                         outcome.consumed = true;
                     }
@@ -3746,7 +3787,7 @@ impl UnifiedUiEngine {
                             pointer_id,
                             inst_id.clone(),
                         );
-                    } else {
+                    } else if kind != "pointerup" || ends_capture {
                         self.instances
                             .release_capture_on_surface(surface_id, pointer_id);
                     }
@@ -3817,7 +3858,6 @@ impl UnifiedUiEngine {
                                     bind_path: ir_node.bind.as_deref(),
                                     action: ir_node.action.as_ref(),
                                     clipboard_text: &clip_copy,
-                                    ime_preedit: &preedit,
                                     text_measurer: measurer.as_ref(),
                                     active_drag: None,
                                     emitted_actions: Vec::new(),
@@ -3830,8 +3870,9 @@ impl UnifiedUiEngine {
                                     dirty_layout: false,
                                     dirty_paint: false,
                                 };
-                                let handled = provider.on_pointer_event(
+                                let handled = provider.on_pointer_event_with_preedit(
                                     &mut wctx,
+                                    &preedit,
                                     "doubleclick",
                                     button,
                                     x,
@@ -3965,7 +4006,6 @@ impl UnifiedUiEngine {
                     .unwrap_or_default();
                 let swapped_lists = self.swap_in_borrowed_lists(&inst_id, &mut props);
                 let clip_copy = self.clipboard_text.clone();
-                let preedit = self.preedit_in(&inst_id);
                 let measurer = Arc::clone(&self.text_measurer);
                 let mut state_buf = self.instances.state(&inst_id).cloned().unwrap_or_default();
                 let mut wctx = WidgetEventCtx {
@@ -3985,7 +4025,6 @@ impl UnifiedUiEngine {
                     bind_path: ir_node.bind.as_deref(),
                     action: ir_node.action.as_ref(),
                     clipboard_text: &clip_copy,
-                    ime_preedit: &preedit,
                     text_measurer: measurer.as_ref(),
                     active_drag: None,
                     emitted_actions: Vec::new(),
@@ -4150,7 +4189,6 @@ impl UnifiedUiEngine {
                         .unwrap_or_default();
                     let swapped_lists = self.swap_in_borrowed_lists(&inst_id, &mut props);
                     let clip_copy = self.clipboard_text.clone();
-                    let preedit = self.preedit_in(&inst_id);
                     let measurer = Arc::clone(&self.text_measurer);
                     let mut state_buf = self.instances.state(&inst_id).cloned().unwrap_or_default();
                     let mut wctx = WidgetEventCtx {
@@ -4170,7 +4208,6 @@ impl UnifiedUiEngine {
                         bind_path: ir_node.bind.as_deref(),
                         action: ir_node.action.as_ref(),
                         clipboard_text: &clip_copy,
-                        ime_preedit: &preedit,
                         text_measurer: measurer.as_ref(),
                         active_drag: None,
                         emitted_actions: Vec::new(),
@@ -4295,7 +4332,6 @@ impl UnifiedUiEngine {
                 .unwrap_or_default();
             let swapped_lists = self.swap_in_borrowed_lists(&focused_id, &mut props);
             let clip_copy = self.clipboard_text.clone();
-            let preedit = self.preedit_in(&focused_id);
             let measurer = Arc::clone(&self.text_measurer);
             let mut state_buf = self
                 .instances
@@ -4319,7 +4355,6 @@ impl UnifiedUiEngine {
                 bind_path: ir_node.bind.as_deref(),
                 action: ir_node.action.as_ref(),
                 clipboard_text: &clip_copy,
-                ime_preedit: &preedit,
                 text_measurer: measurer.as_ref(),
                 active_drag: None,
                 emitted_actions: Vec::new(),
@@ -4901,11 +4936,25 @@ impl UnifiedUiEngine {
         }
     }
 
+    /// `pointer_events` of the widget or the nearest container that sets it.
+    fn takes_pointer_events(&self, id: &InstanceId) -> bool {
+        self.ancestor_chain(id)
+            .iter()
+            .find_map(
+                |id| match self.resolved_props.get(id)?.get("pointer_events")? {
+                    TypedValue::Enum(s) | TypedValue::String(s) if s == "none" => Some(false),
+                    TypedValue::Enum(s) | TypedValue::String(s) if s == "auto" => Some(true),
+                    _ => None,
+                },
+            )
+            .unwrap_or(true)
+    }
+
     fn deepest_container_at(&self, x: f32, y: f32) -> Option<InstanceId> {
         let mut found: Option<InstanceId> = None;
         for id in self.id_to_node_index.keys() {
             if let Some(r) = self.layout.rects.get(&id.author_id) {
-                if r.contains(x, y) {
+                if r.contains(x, y) && self.takes_pointer_events(id) {
                     found = Some(id.clone());
                 }
             }
@@ -7663,7 +7712,8 @@ pub fn apply_resolved_props_to_layout_style(
         Some(TypedValue::GridTracks(tracks)) => style.grid_cols = tracks.clone(),
         // `cols=3`: that many columns of equal width.
         Some(TypedValue::Int(n)) => {
-            style.grid_cols = vec![Length::Fr(1.0); (*n).clamp(1, 1024) as usize];
+            style.grid_cols =
+                vec![Length::Fr(1.0); (*n).clamp(1, crate::catalog::MAX_GRID_COLS) as usize];
         }
         _ => {}
     }

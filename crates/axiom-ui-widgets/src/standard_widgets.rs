@@ -1647,6 +1647,15 @@ impl WidgetPaintProvider for SliderWidget {
 // 5. Input (Single-line Text Editor with Caret, Selection, Clipboard, Undo, IME)
 // ============================================================================
 
+/// Place in the text for a place in the line shown with composed text at `caret`.
+fn without_composed(byte: usize, caret: usize, composed_len: usize) -> usize {
+    if byte <= caret {
+        byte
+    } else {
+        byte.saturating_sub(composed_len).max(caret)
+    }
+}
+
 /// Smallest change of `scroll` that shows `caret_x` in a view that is `view_w` wide.
 fn scroll_to_caret(scroll: f32, caret_x: f32, view_w: f32) -> f32 {
     scroll.min(caret_x).max(caret_x - view_w.max(1.0))
@@ -1772,11 +1781,10 @@ impl InputWidget {
         Self::follow_caret(ctx, text, caret);
     }
 
-    fn byte_at(ctx: &WidgetEventCtx<'_>, text: &str, x: f32) -> usize {
+    fn byte_at(ctx: &WidgetEventCtx<'_>, preedit: &str, text: &str, x: f32) -> usize {
         let (fam, size) = Self::font(ctx.props);
         let caret = ctx.state.get("caret").and_then(TypedValue::as_f64);
         let caret = clamp_boundary(text, caret.map_or(text.len(), |c| c as usize));
-        let preedit = ctx.ime_preedit;
         let (scroll, _) = Self::composing_caret(
             ctx.rect,
             ctx.props,
@@ -1795,11 +1803,7 @@ impl InputWidget {
         }
         // The composed text is painted at the caret but is not part of the text yet.
         let byte = at(&format!("{}{preedit}{}", &text[..caret], &text[caret..]));
-        if byte <= caret {
-            byte
-        } else {
-            byte.saturating_sub(preedit.len()).max(caret)
-        }
+        without_composed(byte, caret, preedit.len())
     }
 
     fn sync_from_props(ctx: &mut WidgetEventCtx<'_>) -> (String, usize, usize) {
@@ -2159,14 +2163,26 @@ impl WidgetPaintProvider for InputWidget {
         kind: &str,
         button: PointerButton,
         x: f32,
+        y: f32,
+    ) -> bool {
+        self.on_pointer_event_with_preedit(ctx, "", kind, button, x, y)
+    }
+
+    fn on_pointer_event_with_preedit(
+        &self,
+        ctx: &mut WidgetEventCtx<'_>,
+        preedit: &str,
+        kind: &str,
+        button: PointerButton,
+        x: f32,
         _y: f32,
     ) -> bool {
         match kind {
             "pointerdown" if button == PointerButton::Left => {
                 let (text, _, _) = Self::sync_from_props(ctx);
-                let caret = Self::byte_at(ctx, &text, x);
+                let caret = Self::byte_at(ctx, preedit, &text, x);
                 Self::place_caret(ctx, &text, caret, false);
-                if !ctx.ime_preedit.is_empty() {
+                if !preedit.is_empty() {
                     // The composition may have scrolled further than the text alone.
                     Self::follow_caret(ctx, &text, caret);
                 }
@@ -2177,7 +2193,7 @@ impl WidgetPaintProvider for InputWidget {
             }
             "pointermove" if ctx.pressed && ctx.state.contains_key("__selecting") => {
                 let (text, _, _) = Self::sync_from_props(ctx);
-                let caret = Self::byte_at(ctx, &text, x);
+                let caret = Self::byte_at(ctx, preedit, &text, x);
                 Self::place_caret(ctx, &text, caret, true);
                 // Only a pointer past the edge scrolls: the text under it stays put otherwise.
                 if x < ctx.rect.x + Self::PAD || x > ctx.rect.right() - Self::PAD {
@@ -2374,13 +2390,25 @@ struct TextAreaView<'a> {
     /// Offsets of the shown part, never past the end of the text.
     scroll: [f32; 2],
     longest: std::cell::OnceCell<f32>,
+    composing: Option<ComposingLine>,
     measurer: &'a dyn TextMeasurer,
+}
+
+/// The line with the caret while the IME composes text there, as it is painted.
+struct ComposingLine {
+    row: usize,
+    shown: String,
+    /// Caret in the line without the composed text.
+    caret: usize,
+    composed_len: usize,
 }
 
 impl<'a> TextAreaView<'a> {
     const GUTTER_W: f32 = 44.0;
     const PAD_X: f32 = 10.0;
     const PAD_Y: f32 = 8.0;
+    /// Space behind the longest line when it is scrolled to its end.
+    const SPACE_AT_END: f32 = 24.0;
 
     fn new(
         rect: Rect,
@@ -2403,6 +2431,7 @@ impl<'a> TextAreaView<'a> {
             lines: TextAreaWidget::build_visual_lines(text, wrap_w, fam, size, measurer),
             scroll: [0.0, 0.0],
             longest: std::cell::OnceCell::new(),
+            composing: None,
             measurer,
         };
         let stored = |of_doc: &str, last: &str| {
@@ -2414,14 +2443,56 @@ impl<'a> TextAreaView<'a> {
         };
         let x = stored(&TextAreaWidget::scroll_x_key(props), "scroll_x");
         let y = stored(&TextAreaWidget::scroll_key(props), "scroll_y");
-        // The longest line is only measured for a text that is scrolled sideways.
         if x > 0.0 {
-            view.scroll[0] = x.min(view.max_scroll(0));
+            view.scroll[0] = if view.reaches(x) {
+                x
+            } else {
+                x.min(view.max_scroll(0))
+            };
         }
         if y > 0.0 {
             view.scroll[1] = y.min(view.max_scroll(1));
         }
         view
+    }
+
+    /// Show `preedit` at the caret, with its end in view.
+    fn compose(&mut self, caret: usize, preedit: &str) {
+        if preedit.is_empty() {
+            return;
+        }
+        let row = self.row_of_byte(caret);
+        let (_, s, e, _) = self.lines[row];
+        let line = ComposingLine {
+            row,
+            shown: format!("{}{preedit}{}", &self.text[s..caret], &self.text[caret..e]),
+            caret: caret - s,
+            composed_len: preedit.len(),
+        };
+        if !self.wrap {
+            let end_x = self.x_in_line(&line.shown, line.caret + line.composed_len);
+            self.scroll[0] = scroll_to_caret(self.scroll[0], end_x, self.code_w());
+        }
+        self.composing = Some(line);
+    }
+
+    /// Whether the text can be scrolled sideways as far as `x`, going by its line with the most bytes:
+    /// that saves measuring all of them. `false` when that line does not tell.
+    fn reaches(&self, x: f32) -> bool {
+        if self.wrap {
+            return false;
+        }
+        let most_bytes = self.lines.iter().max_by_key(|&&(_, s, e, _)| e - s);
+        most_bytes.is_some_and(|&(_, s, e, _)| {
+            let w = self.line_w(s, e);
+            w > self.code_w() && x <= w - self.code_w() + Self::SPACE_AT_END
+        })
+    }
+
+    fn line_w(&self, start: usize, end: usize) -> f32 {
+        self.measurer
+            .measure_text(&self.text[start..end], self.fam, self.size, None)
+            .0
     }
 
     fn code_w(&self) -> f32 {
@@ -2436,11 +2507,7 @@ impl<'a> TextAreaView<'a> {
         *self.longest.get_or_init(|| {
             self.lines
                 .iter()
-                .map(|&(_, s, e, _)| {
-                    self.measurer
-                        .measure_text(&self.text[s..e], self.fam, self.size, None)
-                        .0
-                })
+                .map(|&(_, s, e, _)| self.line_w(s, e))
                 .fold(0.0, f32::max)
         })
     }
@@ -2453,7 +2520,7 @@ impl<'a> TextAreaView<'a> {
         if self.wrap || self.longest() <= self.code_w() {
             0.0
         } else {
-            self.longest() - self.code_w() + 24.0
+            self.longest() - self.code_w() + Self::SPACE_AT_END
         }
     }
 
@@ -2491,7 +2558,12 @@ impl<'a> TextAreaView<'a> {
     fn byte_at(&self, x: f32, y: f32) -> usize {
         let row = self.row_at(y).min(self.lines.len().saturating_sub(1));
         let (_, s, e, _) = self.lines[row];
-        s + self.byte_in_line(&self.text[s..e], x)
+        match self.composing.as_ref().filter(|c| c.row == row) {
+            Some(c) => {
+                s + without_composed(self.byte_in_line(&c.shown, x), c.caret, c.composed_len)
+            }
+            None => s + self.byte_in_line(&self.text[s..e], x),
+        }
     }
 
     /// Smallest change of the scroll offsets that shows the caret at `byte`.
@@ -3340,11 +3412,8 @@ impl WidgetPaintProvider for TextAreaWidget {
         let (sel_lo, sel_hi) = (caret.min(anchor), caret.max(anchor));
         let mut view = TextAreaView::new(ctx.rect, ctx.props, ctx.state, &text, ctx.text_measurer);
         let caret_vis_idx = view.row_of_byte(caret);
-        if ctx.focused && !ctx.ime_preedit.is_empty() && !view.wrap {
-            let (_, s, e, _) = view.lines[caret_vis_idx];
-            let composed = format!("{}{}{}", &text[s..caret], ctx.ime_preedit, &text[caret..e]);
-            let end_x = view.x_in_line(&composed, caret - s + ctx.ime_preedit.len());
-            view.scroll[0] = scroll_to_caret(view.scroll[0], end_x, view.code_w());
+        if ctx.focused {
+            view.compose(caret, ctx.ime_preedit);
         }
         let (size, line_h, fam) = (view.size, view.line_h, view.fam);
         let gutter_w = TextAreaView::GUTTER_W;
@@ -3468,18 +3537,9 @@ impl WidgetPaintProvider for TextAreaWidget {
                     "monospace",
                 );
             }
-            let display_line: Cow<'_, str> = if is_caret_row && !ctx.ime_preedit.is_empty() {
-                let rel = clamp_boundary(line, caret.saturating_sub(line_start));
-                Cow::Owned(format!(
-                    "{}{}{}",
-                    &line[..rel],
-                    ctx.ime_preedit,
-                    &line[rel..]
-                ))
-            } else {
-                Cow::Borrowed(line)
-            };
-            let spans = if is_caret_row && !ctx.ime_preedit.is_empty() {
+            let composing = view.composing.as_ref().filter(|c| c.row == vi);
+            let display_line = composing.map_or(line, |c| c.shown.as_str());
+            let spans = if composing.is_some() {
                 Vec::new()
             } else {
                 Self::collect_line_spans(ctx.props, li, line, syntax, base_text_col)
@@ -3487,7 +3547,7 @@ impl WidgetPaintProvider for TextAreaWidget {
             if spans.is_empty() {
                 push_text(
                     &mut code_cmds,
-                    display_line.as_ref(),
+                    display_line,
                     text_x,
                     ly + line_h * 0.5,
                     size,
@@ -3680,9 +3740,22 @@ impl WidgetPaintProvider for TextAreaWidget {
         x: f32,
         y: f32,
     ) -> bool {
+        self.on_pointer_event_with_preedit(ctx, "", kind, button, x, y)
+    }
+
+    fn on_pointer_event_with_preedit(
+        &self,
+        ctx: &mut WidgetEventCtx<'_>,
+        preedit: &str,
+        kind: &str,
+        button: PointerButton,
+        x: f32,
+        y: f32,
+    ) -> bool {
         if kind == "pointerdown" && button == PointerButton::Left {
-            let (text, _, _) = Self::sync_from_props(ctx);
-            let view = Self::view(ctx, &text);
+            let (text, caret, _) = Self::sync_from_props(ctx);
+            let mut view = Self::view(ctx, &text);
+            view.compose(caret, preedit);
             for key in ["__selecting", "__drag_bar", "__drag_bar_at"] {
                 ctx.state.shift_remove(key);
             }
@@ -3703,6 +3776,10 @@ impl WidgetPaintProvider for TextAreaWidget {
             } else {
                 let caret = view.byte_at(x, y);
                 Self::place_caret(ctx, &text, caret, caret);
+                if !preedit.is_empty() {
+                    // The composition may have scrolled further than the text alone.
+                    Self::set_scroll(ctx, 0, view.scroll_showing(caret)[0]);
+                }
                 ctx.state
                     .insert("__selecting".into(), TypedValue::Bool(true));
             }
@@ -3722,8 +3799,9 @@ impl WidgetPaintProvider for TextAreaWidget {
                 return true;
             }
             if ctx.state.contains_key("__selecting") {
-                let (text, _, anchor) = Self::sync_from_props(ctx);
-                let view = Self::view(ctx, &text);
+                let (text, caret, anchor) = Self::sync_from_props(ctx);
+                let mut view = Self::view(ctx, &text);
+                view.compose(caret, preedit);
                 let caret = view.byte_at(x, y);
                 let to = view.scroll_showing(caret);
                 Self::place_caret(ctx, &text, caret, anchor);
@@ -3741,6 +3819,10 @@ impl WidgetPaintProvider for TextAreaWidget {
 
         // Hover over diagnostic underline populates `__hover_tooltip` for C3 Tooltip system (`C9`)
         if kind == "pointermove" {
+            if !matches!(ctx.props.get("diagnostics"), Some(TypedValue::List(l)) if !l.is_empty()) {
+                ctx.state.shift_remove("__hover_tooltip");
+                return false;
+            }
             let text = Self::current_text(ctx.props, ctx.state);
             let view = Self::view(ctx, &text);
             let mut found_msg: Option<String> = None;

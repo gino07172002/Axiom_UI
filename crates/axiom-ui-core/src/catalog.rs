@@ -10,6 +10,9 @@ use crate::types::{
 use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
 
+/// Most columns `Grid cols=N` makes: a bound number may be anything.
+pub(crate) const MAX_GRID_COLS: i64 = 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PropertyValidator {
@@ -2496,6 +2499,9 @@ pub fn parse_typed_literal(ty: &ValueType, raw: &str) -> Result<TypedValue, Stri
                     .map_err(|_| format!("invalid cols '{s}' (expected int or [tracks])"))?;
                 if n <= 0 {
                     return Err(format!("cols must be positive, got {n}"));
+                }
+                if n > MAX_GRID_COLS {
+                    return Err(format!("cols must be at most {MAX_GRID_COLS}, got {n}"));
                 }
                 Ok(TypedValue::Int(n))
             }

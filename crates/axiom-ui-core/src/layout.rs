@@ -708,6 +708,10 @@ fn fit_heights(
             let h = fit_heights(c, w, inner_max_h, registry, measurer, measured);
             changed |= h != size.1;
             size.1 = h;
+            if s.algorithm == "flex_wrap" {
+                // The lines break by these widths: `w=50%` was measured in another width.
+                size.0 = w;
+            }
         }
         // A wrapping row can also need more lines without any of its children changing.
         if explicit_h.is_some() || !(changed || s.algorithm == "flex_wrap") {
@@ -722,6 +726,14 @@ fn fit_heights(
         size.1 = h;
     }
     h
+}
+
+/// Width a child of a wrapping row gets in a line of `limit`.
+fn wrapped_child_width(child: &LayoutNode, limit: f32, measured_w: f32) -> f32 {
+    let s = &child.style;
+    resolve_dim(s.width, limit, s.min_width, s.max_width)
+        .unwrap_or(measured_w)
+        .min(limit.max(measured_w))
 }
 
 /// Widths the children of a built-in container are arranged with when it is `inner_w` wide inside.
@@ -744,6 +756,12 @@ fn child_widths(node: &LayoutNode, inner_w: f32, child_sizes: &[(f32, f32)]) -> 
                 .map(|i| cols[i % cols.len()])
                 .collect()
         }
+        "flex_wrap" => node
+            .children
+            .iter()
+            .zip(child_sizes)
+            .map(|(c, &(mw, _))| wrapped_child_width(c, inner_w, mw))
+            .collect(),
         algorithm => node
             .children
             .iter()
@@ -752,7 +770,6 @@ fn child_widths(node: &LayoutNode, inner_w: f32, child_sizes: &[(f32, f32)]) -> 
                 explicit(c).unwrap_or(match algorithm {
                     "flex_column" | "dock" if s.align == AlignItems::Stretch => inner_w,
                     "flex_column" | "dock" => mw.min(inner_w),
-                    "flex_wrap" => mw,
                     "scroll" => mw.max(inner_w),
                     _ if c.style.flex_grow > 0.0 => inner_w,
                     _ => mw,
@@ -948,9 +965,7 @@ fn arrange_flex_wrap(
         if !c.style.visible {
             continue;
         }
-        let cw = resolve_dim(c.style.width, inner.w, c.style.min_width, c.style.max_width)
-            .unwrap_or(child_sizes[i].0)
-            .min(limit.max(child_sizes[i].0));
+        let cw = wrapped_child_width(c, limit, child_sizes[i].0);
         let ch = resolve_dim(
             c.style.height,
             inner.h,

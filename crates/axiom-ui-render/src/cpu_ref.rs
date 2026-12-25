@@ -303,6 +303,9 @@ impl<'a> CpuReferenceRenderer<'a> {
                     }
                 }
                 DisplayCmd::Layer {
+                    bounds: Some(b), ..
+                } if !b.is_positive() => {}
+                DisplayCmd::Layer {
                     bounds,
                     opacity,
                     blend,

@@ -198,7 +198,8 @@ fn paint_gradient(
         .chain(grad.stops.iter().map(|s| s.offset))
         .collect();
     cuts.sort_by(f32::total_cmp);
-    cuts.dedup_by(|b, a| *b - *a < 1e-5);
+    // What is closer is never as wide as the 1/256 pixel a GPU places corners by.
+    cuts.dedup_by(|b, a| *b - *a < 1e-6);
     cuts.push(f32::INFINITY);
 
     // Corners of a piece: position in device pixels, coverage, position along the gradient.
@@ -239,7 +240,7 @@ fn paint_gradient(
             if before.len() >= 3 {
                 let base = verts.len() as u32;
                 // Inside of the piece, for the right side of two stops at one offset.
-                let inside = ((cut - start) * 0.02).min(1e-4);
+                let inside = ((cut - start) * 0.02).clamp(2.5e-7, 1e-4);
                 verts.extend(before.iter().map(|&(pos, coverage, t)| {
                     let color = grad.sample(t.clamp(start + inside, cut - inside));
                     UiVertex {
@@ -372,8 +373,10 @@ const HALF_BAND: f32 = 0.5;
 /// How far a corner may reach out, as a multiple of the offset of its edges.
 const MITER_LIMIT: f32 = 4.0;
 
+/// Whether horizontal and vertical edges stay so (a quarter turn swaps them).
 fn is_axis_aligned(transform: Affine2D) -> bool {
-    transform.0[1].abs() < 1e-5 && transform.0[2].abs() < 1e-5
+    let [a, b, c, d, ..] = transform.0;
+    b.abs() < 1e-5 && c.abs() < 1e-5 || a.abs() < 1e-5 && d.abs() < 1e-5
 }
 
 fn faded(rgba: [f32; 4], alpha: f32, profile: ColorProfile) -> [f32; 4] {

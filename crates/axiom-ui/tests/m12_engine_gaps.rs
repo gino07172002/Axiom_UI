@@ -293,6 +293,120 @@ Row #root:
     assert_eq!(moves(&app), Some(1.0));
 }
 
+#[test]
+fn g89_an_authored_release_of_another_button_keeps_the_capture() {
+    let aul = r#"
+use Studio
+Column #root:
+  Panel #p hit w=100 h=60:
+    on press:
+      request_capture
+    on release:
+      release_capture
+"#;
+    let mut app = App::new()
+        .allow_capture_control(true)
+        .load_aul(aul)
+        .into_headless()
+        .expect("headless");
+    app.frame(300.0, 200.0).expect("frame");
+    let mut send = |kind, button| {
+        let engine = &mut app.session.engine;
+        engine
+            .pointer_event_ex(1, 7, kind, button, 30.0, 30.0, 0)
+            .expect(kind);
+        engine.instances.capture_owner(1, 7).is_some()
+    };
+    assert!(send("pointerdown", PointerButton::Left));
+    assert!(send("pointerdown", PointerButton::Right));
+    assert!(send("pointerup", PointerButton::Right));
+    assert!(!send("pointerup", PointerButton::Left));
+}
+
+#[test]
+fn g89_a_disabled_part_of_a_card_leaves_its_click_alone() {
+    let aul = r#"
+use Studio
+Column #root:
+  Panel #card hit w=200 h=60 -> open:
+    Slider #s <-> v disabled=true min=0 max=100 w=200 h=60
+"#;
+    let mut app = App::new()
+        .load_aul(aul)
+        .state("v", 0.0)
+        .into_headless()
+        .expect("headless");
+    app.frame(300.0, 200.0).expect("frame");
+    let out = app.click(50.0, 30.0).expect("click");
+    let names: Vec<_> = out.emitted_actions.iter().map(|a| &a.name).collect();
+    assert_eq!(names, ["open"]);
+    assert_eq!(app.state_f64("v"), Some(0.0));
+}
+
+#[test]
+fn g89_another_button_does_not_replace_a_drag() {
+    let mut app = App::new()
+        .register_widget("DragsOnAny", std::sync::Arc::new(DragsOnAny))
+        .load_aul("use Studio\nColumn #root:\n  DragsOnAny #d w=200 h=100")
+        .into_headless()
+        .expect("headless");
+    app.frame(300.0, 200.0).expect("frame");
+    let dragged = |app: &HeadlessApp| app.active_drag().map(|d| d.payload.data.clone());
+    down(&mut app, PointerButton::Left, 30.0, 30.0);
+    mv(&mut app, 50.0, 30.0);
+    down(&mut app, PointerButton::Right, 50.0, 30.0);
+    mv(&mut app, 80.0, 30.0);
+    assert_eq!(dragged(&app).as_deref(), Some("Left"));
+    up(&mut app, PointerButton::Right, 80.0, 30.0);
+    assert_eq!(dragged(&app).as_deref(), Some("Left"));
+    // Its release got lost: the next press of the button starts afresh and says so.
+    let out = app
+        .session
+        .pointer_event(1, "pointerdown", PointerButton::Left, 90.0, 30.0)
+        .expect("pointerdown");
+    assert!(
+        matches!(
+            out.drag_drop_events.as_slice(),
+            [axiom_ui::DragDropEvent::DragCancel { payload, .. }] if payload.data == "Left"
+        ),
+        "{:?}",
+        out.drag_drop_events
+    );
+    assert_eq!(dragged(&app), None);
+}
+
+/// Every button drags something else.
+struct DragsOnAny;
+
+impl axiom_ui::WidgetPaintProvider for DragsOnAny {
+    fn emit_display_cmds(
+        &self,
+        _rect: Rect,
+        _props: &indexmap::IndexMap<String, axiom_ui::TypedValue>,
+        _state: &indexmap::IndexMap<String, axiom_ui::TypedValue>,
+        _out: &mut Vec<DisplayCmd>,
+    ) {
+    }
+
+    fn on_pointer_event(
+        &self,
+        ctx: &mut axiom_ui::WidgetEventCtx<'_>,
+        kind: &str,
+        button: PointerButton,
+        _x: f32,
+        _y: f32,
+    ) -> bool {
+        if kind == "pointerdown" {
+            ctx.start_drag = Some(axiom_ui::DragPayload {
+                kind: "asset".into(),
+                data: format!("{button:?}"),
+                label: String::new(),
+            });
+        }
+        true
+    }
+}
+
 /// Takes the pointer on the left button and lets it go on any release.
 struct LetsGo;
 
@@ -636,6 +750,41 @@ fn g91_text_cut_off_with_an_ellipsis_stays_one_line_high() {
 }
 
 #[test]
+fn g91_a_wrapping_row_in_a_narrow_cell_reserves_the_lines_it_breaks_into() {
+    for w in ["w=100", ""] {
+        let aul = format!(
+            r#"
+use Studio
+Column #root gap=0:
+  Grid #g w=300 cols=[200px,100px] gap=0:
+    WrapRow #r {w} gap=0:
+      Button #a "a" w=75% h=30
+      Button #b "b" w=70 h=30
+  Box #next w=300 h=20
+"#
+        );
+        let mut app = App::new().load_aul(aul).into_headless().expect("headless");
+        app.frame(400.0, 300.0).expect("frame");
+        let b = app.layout_rect("b").expect("b");
+        let next = app.layout_rect("next").expect("next");
+        assert!(b.y >= 30.0, "wraps: {b:?}");
+        assert!(next.y >= b.bottom() - 0.01, "{w}: {b:?} {next:?}");
+    }
+}
+
+#[test]
+fn more_columns_than_a_grid_makes_are_an_error() {
+    let app = |n: u32| {
+        App::new()
+            .load_aul(format!("use Studio\nGrid #g cols={n}:\n  Box #a h=20"))
+            .into_headless()
+    };
+    assert!(app(1024).is_ok());
+    let said = app(1025).err().expect("refused").to_string();
+    assert!(said.contains("at most 1024"), "{said}");
+}
+
+#[test]
 fn a_number_of_columns_makes_that_many_columns() {
     let aul = "use Studio\nGrid #g cols=3 gap=10 w=320 h=100:\n  Box #a h=20\n  Box #b h=20\n  Box #c h=20\n  Box #d h=20";
     let mut app = App::new().load_aul(aul).into_headless().expect("headless");
@@ -711,6 +860,29 @@ fn g93_the_wheel_goes_through_a_leaf_that_does_not_use_it() {
         app.frame(300.0, 200.0).expect("frame");
         app.wheel(20.0, 10.0, 0.0, -50.0).expect("wheel");
         assert_eq!(app.scroll_offset("list"), Some((0.0, 50.0)), "{top}");
+    }
+}
+
+#[test]
+fn g93_the_wheel_passes_a_list_that_takes_no_pointer() {
+    for (events, inner, at) in [
+        ("pointer_events=none", "", 0.0),
+        ("pointer_events=none", "pointer_events=auto", 50.0),
+        ("", "", 50.0),
+    ] {
+        let aul = format!(
+            r#"
+use Studio
+Overlay #root w=300 h=200:
+  ScrollView #list {events} w=300 h=200:
+    Column #tall {inner} w=250 h=900
+"#
+        );
+        let mut app = App::new().load_aul(aul).into_headless().expect("headless");
+        app.frame(300.0, 200.0).expect("frame");
+        app.wheel(20.0, 10.0, 0.0, -50.0).expect("wheel");
+        let y = app.scroll_offset("list").map_or(0.0, |(_, y)| y);
+        assert_eq!(y, at, "{events} {inner}");
     }
 }
 
@@ -1308,4 +1480,140 @@ fn g122_shift_arrows_still_select_after_a_drag() {
             .expect("shift+right");
     }
     assert_eq!(copied(&mut app).as_deref(), Some("one"));
+}
+
+#[test]
+fn g122_a_click_while_composing_goes_by_what_is_painted() {
+    let text = "0123456789012345678901234567890123456789";
+    let mono = |app: &HeadlessApp, text: &str| {
+        let fonts: &FontSystem = app.session.fonts.as_ref();
+        fonts.cursor_x_for_byte(text, text.len(), "monospace", 13.0, 400)
+    };
+    // The long composition scrolls the text; the third click is behind the composed text.
+    for (preedit, digits_from_composition, expected) in [
+        ("a rather long composition", -3, 17),
+        ("ab", -3, 17),
+        ("ab", 2, 22),
+    ] {
+        let mut app = area_app(text, "");
+        let r = app.layout_rect("t").expect("t");
+        let y = r.y + 8.0 + LINE_H * 0.5;
+        let digit = mono(&app, "0");
+        app.click(r.x + 54.0 + 20.0 * digit, y).expect("click");
+        app.session.ime_preedit(1, preedit, None);
+        let dl = app.frame(500.0, 300.0).expect("frame");
+        let mut lines = Vec::new();
+        caret_lines(&dl.commands, None, &mut lines);
+        let end = lines.last().expect("caret").0.x;
+        let from = if digits_from_composition < 0 {
+            end - mono(&app, preedit)
+        } else {
+            end
+        };
+        let at = from + digits_from_composition as f32 * digit;
+        assert!(at > r.x + 44.0 && at < r.right(), "{at}");
+        app.click(at, y).expect("click");
+        app.session.ime_preedit(1, "", None);
+        assert!(caret_seen(&mut app, 500.0, 300.0));
+        app.type_text("X").expect("type");
+        let v = app.state_str("v").expect("v");
+        assert_eq!(v.find('X'), Some(expected), "{preedit} {v}");
+    }
+}
+
+#[test]
+fn g122_a_field_disabled_while_its_bar_is_held_lets_go_of_it() {
+    let aul = "use Studio\nColumn #root pad=10:\n  TextArea #t <-> v disabled=@off w=300 h=160";
+    let mut app = App::new()
+        .load_aul(aul)
+        .state("v", code(60))
+        .state("off", false)
+        .into_headless()
+        .expect("headless");
+    app.frame(500.0, 300.0).expect("frame");
+    let r = app.layout_rect("t").expect("t");
+    let bar = r.right() - 5.0;
+    down(&mut app, PointerButton::Left, bar, r.y + 6.0);
+    mv(&mut app, bar, r.y + 40.0);
+    let held = scroll_y(&app);
+    assert!(held > 0.0);
+    app.set_state("off", true);
+    app.frame(500.0, 300.0).expect("frame");
+    mv(&mut app, bar, r.y + 60.0);
+    assert_eq!(scroll_y(&app), held, "a disabled field does not scroll");
+    up(&mut app, PointerButton::Left, bar, r.y + 60.0);
+    app.set_state("off", false);
+    app.frame(500.0, 300.0).expect("frame");
+    down(&mut app, PointerButton::Right, r.x + 100.0, r.y + 60.0);
+    mv(&mut app, r.x + 100.0, r.y + 100.0);
+    assert_eq!(scroll_y(&app), held);
+}
+
+/// Counts what is measured. Every character is 8 wide.
+#[derive(Default)]
+struct Counting(std::sync::atomic::AtomicUsize);
+
+impl TextMeasurer for Counting {
+    fn measure_text(&self, text: &str, _: &str, size: f32, _: Option<f32>) -> (f32, f32) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        (text.chars().count() as f32 * 8.0, size)
+    }
+}
+
+/// Also shows that a host can still build the context itself.
+#[test]
+fn g122_hovering_a_long_scrolled_text_does_not_measure_all_of_it() {
+    use axiom_ui::TypedValue;
+    let mut registry = axiom_ui::WidgetPaintRegistry::new();
+    axiom_ui_widgets::register_standard_widgets(&mut registry);
+    let area = registry.get("TextArea").expect("TextArea");
+    let measurer = Counting::default();
+    let text: Vec<String> = (0..5000).map(|i| format!("{i:0>90}")).collect();
+    let mut props = indexmap::IndexMap::new();
+    props.insert("value".to_string(), TypedValue::String(text.join("\n")));
+    let mut hint = indexmap::IndexMap::new();
+    hint.insert("line".to_string(), TypedValue::Int(1));
+    hint.insert("message".to_string(), TypedValue::String("here".into()));
+    let with_hint = TypedValue::List(vec![TypedValue::Record(hint)]);
+    for diagnostics in [None, Some(with_hint)] {
+        if let Some(list) = diagnostics {
+            props.insert("diagnostics".into(), list);
+        }
+        let mut state = indexmap::IndexMap::new();
+        state.insert("scroll_x".to_string(), TypedValue::Float(60.0));
+        let rect = Rect::new(0.0, 0.0, 300.0, 200.0);
+        let mut ctx = axiom_ui::WidgetEventCtx {
+            author_id: "t",
+            kind: "TextArea",
+            rect,
+            parent_rect: rect,
+            props: &props,
+            state: &mut state,
+            hovered: true,
+            pressed: false,
+            focused: false,
+            disabled: false,
+            press_matched: false,
+            modifiers: KeyModifiers::default(),
+            viewport: rect,
+            bind_path: None,
+            action: None,
+            clipboard_text: "",
+            text_measurer: &measurer,
+            active_drag: None,
+            emitted_actions: Vec::new(),
+            write_proposals: Vec::new(),
+            request_capture: None,
+            clipboard_write: None,
+            request_file_dialog: None,
+            start_drag: None,
+            open_context_menu: None,
+            dirty_layout: false,
+            dirty_paint: false,
+        };
+        measurer.0.store(0, std::sync::atomic::Ordering::Relaxed);
+        area.on_pointer_event(&mut ctx, "pointermove", PointerButton::None, 100.0, 50.0);
+        let measured = measurer.0.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(measured < 300, "{measured}");
+    }
 }

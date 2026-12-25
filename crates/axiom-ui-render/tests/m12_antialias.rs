@@ -1,9 +1,9 @@
 //! `G-120` / `G-94`: antialiased geometry on the GPU, and geometry without any extent.
 
 use axiom_ui_core::{
-    Affine2D, BlendMode, Color, ColorProfile, DisplayCmd, DisplayList, FillRule, GradientStop,
-    LinearGradient, NineSlice, NineSliceCenter, PaintFill, Rect, ResourceHandle, Shape,
-    StrokeStyle,
+    Affine2D, BlendMode, Color, ColorProfile, DisplayCmd, DisplayList, FillRule, FilterOp,
+    GradientStop, LinearGradient, NineSlice, NineSliceCenter, PaintFill, Rect, ResourceHandle,
+    Shape, StrokeStyle,
 };
 use axiom_ui_render::{
     AxiomWgpuRenderer, CpuImage, CpuReferenceRenderer, FontSystem, HeadlessGpuContext,
@@ -517,6 +517,71 @@ fn a_narrow_highlight_in_a_gradient_is_seen() {
     let img = b.draw(vec![cmd], 1.0);
     let row = &reds(&img)[30];
     assert!(row.iter().any(|v| *v > 120), "{row:?}");
+
+    // Far thinner than a pixel, on the centre of one.
+    let cmd = DisplayCmd::DrawGeometry {
+        shape: Shape::rect(-1217.5, 0.0, 2500.0, 64.0),
+        fill: Some(PaintFill::LinearGradient {
+            rect: Rect::new(-1217.5, 0.0, 2500.0, 64.0),
+            gradient: LinearGradient {
+                angle_deg: 0.0,
+                stops: vec![
+                    stop(0.0, 0),
+                    stop(0.499996, 0),
+                    stop(0.5, 255),
+                    stop(0.500004, 0),
+                    stop(1.0, 0),
+                ],
+            },
+        }),
+        stroke: None,
+        shadow: None,
+        antialias: true,
+    };
+    let dl = Bench::list(vec![cmd.clone()], ColorProfile::SrgbCompatibility);
+    let cpu = CpuReferenceRenderer::new(&b.fonts)
+        .render(&dl)
+        .expect("cpu");
+    let gpu = b.draw(vec![cmd], 1.0);
+    assert_eq!((cpu.pixel(32, 30)[0], cpu.pixel(33, 30)[0]), (255, 0));
+    assert!(gpu.pixel(32, 30)[0] > 120, "{:?}", gpu.pixel(32, 30));
+    assert_eq!(gpu.pixel(33, 30)[0], 0);
+}
+
+#[test]
+fn a_quarter_turn_keeps_straight_edges_hard() {
+    let mut b = Bench::new();
+    for degrees in [90.0_f32, 180.0, 270.0] {
+        let turned = Affine2D::translate(32.0, 32.25).compose(Affine2D::trs(
+            0.0,
+            0.0,
+            1.0,
+            degrees.to_radians(),
+        ));
+        for shape in [
+            Shape::rect(-20.0, -10.0, 40.0, 20.0),
+            Shape::rounded_rect(-20.0, -10.0, 40.0, 20.0, 6.0),
+        ] {
+            let square = matches!(shape, Shape::Rect { radius, .. } if radius == 0.0);
+            for cmd in [fill(shape.clone(), true), stroke(shape.clone(), 2.0, true)] {
+                let img = b.draw(
+                    vec![DisplayCmd::Group {
+                        matrix: turned,
+                        children: vec![cmd],
+                    }],
+                    1.0,
+                );
+                // Along the middle of all four sides.
+                let r = reds(&img);
+                let soft = (0..64)
+                    .flat_map(|i| [r[i][32], r[32][i]])
+                    .filter(|v| (20..=235).contains(v))
+                    .count();
+                assert_eq!(soft, 0, "{degrees} {shape:?}");
+                assert!(!square || between(&img) == 0, "{degrees} {shape:?}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -583,6 +648,16 @@ fn geometry_without_extent_is_valid_and_draws_nothing() {
             filters: Vec::new(),
             children: vec![fill(shape.clone(), true)],
         });
+        for filters in [Vec::new(), vec![FilterOp::Brightness { factor: 1.0 }]] {
+            cmds.push(DisplayCmd::Layer {
+                bounds: Some(shape.bounds()),
+                opacity: 1.0,
+                blend: BlendMode::SourceOver,
+                mask: None,
+                filters,
+                children: inside(),
+            });
+        }
         // A clip in a clip, and one around a layer.
         cmds.push(DisplayCmd::Clip {
             shape: shape.clone(),
