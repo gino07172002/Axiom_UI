@@ -411,6 +411,22 @@ pub trait WidgetPaintProvider: Send + Sync {
         false
     }
 
+    /// Start editing afresh: forget undo history, selection, caret and scroll offsets, keeping the
+    /// text itself. Called through [`UnifiedUiEngine::reset_edit_state`] when the host lets the same
+    /// field edit something else (`G-92`).
+    fn reset_edit_state(
+        &self,
+        _props: &IndexMap<String, TypedValue>,
+        _state: &mut IndexMap<String, TypedValue>,
+    ) {
+    }
+
+    /// Whether dragging with the left button belongs to this widget (e.g. selecting text), so that a
+    /// `draggable` ancestor must not start its drag and drop from here.
+    fn owns_left_drag(&self) -> bool {
+        false
+    }
+
     /// Optional container child-rect override hook for rich composite widgets (e.g. `Dock`,
     /// `FloatingWindow`, `Popup`) (`C6`, `N5`, `N9`).
     ///
@@ -596,6 +612,10 @@ pub struct UnifiedUiEngine {
     texture_sizes: IndexMap<u32, (u32, u32)>,
     text_measurer: Arc<dyn TextMeasurer>,
     active_press_chains: IndexMap<(u64, u32, PointerButton), Vec<InstanceId>>,
+    /// Button that took each `(surface_id, pointer_id)` capture: only its release ends it (`G-89`).
+    capture_buttons: IndexMap<(u64, u32), PointerButton>,
+    /// Button that started `drag_candidate` / `active_drag`.
+    drag_button: PointerButton,
     id_to_node_index: IndexMap<InstanceId, Vec<usize>>,
     author_to_instance_id: IndexMap<String, InstanceId>,
     focus_order: Vec<InstanceId>,
@@ -683,6 +703,8 @@ impl UnifiedUiEngine {
             texture_sizes: IndexMap::new(),
             text_measurer: Arc::new(HeuristicTextMeasurer),
             active_press_chains: IndexMap::new(),
+            capture_buttons: IndexMap::new(),
+            drag_button: PointerButton::Left,
             id_to_node_index: IndexMap::new(),
             author_to_instance_id: IndexMap::new(),
             focus_order: Vec::new(),
@@ -745,6 +767,50 @@ impl UnifiedUiEngine {
             self.dirty_paint = true;
         }
         if self.drag_candidate.take().is_some() || self.active_drag.take().is_some() {
+            self.dirty_paint = true;
+        }
+    }
+
+    /// Let a text field start afresh because it now edits something else: its undo history, selection
+    /// and scroll offsets are forgotten, its text stays until the bound value changes (`G-92`).
+    /// Returns `false` when there is no such widget.
+    pub fn reset_edit_state(&mut self, author_id: &str) -> bool {
+        let Some(id) = self.instance_id_by_author(author_id) else {
+            return false;
+        };
+        let provider = self
+            .id_to_node_index
+            .get(&id)
+            .and_then(|p| node_at_path(&self.active_root, p))
+            .and_then(|n| self.widget_registry.get(&n.kind))
+            .cloned();
+        let (Some(provider), Some(state)) = (provider, self.instances.state_mut(&id)) else {
+            return false;
+        };
+        let none = IndexMap::new();
+        provider.reset_edit_state(self.resolved_props.get(&id).unwrap_or(&none), state);
+        if self.instances.focus.as_ref() == Some(&id) {
+            self.ime_preedit.clear();
+            self.ime_preedit_cursor = None;
+        }
+        self.dirty_paint = true;
+        true
+    }
+
+    /// Whether any button of this pointer is held on this session.
+    fn is_pointer_held(&self, surface_id: u64, pointer_id: u32) -> bool {
+        self.active_press_chains
+            .keys()
+            .any(|(sid, pid, _)| (*sid, *pid) == (surface_id, pointer_id))
+    }
+
+    /// Take `id` out of `pressed` unless another button still holds it.
+    fn release_pressed(&mut self, id: &InstanceId) {
+        let held = self
+            .active_press_chains
+            .values()
+            .any(|chain| chain.first() == Some(id));
+        if !held && self.pressed.shift_remove(id) {
             self.dirty_paint = true;
         }
     }
@@ -2615,6 +2681,31 @@ impl UnifiedUiEngine {
         color_profile: ColorProfile,
         measurer: &dyn TextMeasurer,
     ) -> Result<&DisplayList, UiError> {
+        if let Err(e) = self.resolve_cached_frame(
+            viewport,
+            ui_unscaled_dt_ms,
+            game_sim_dt_ms,
+            color_profile,
+            measurer,
+        ) {
+            // The layout may already belong to the frame that failed: never reuse it (`G-94`).
+            self.dirty_layout = true;
+            return Err(e);
+        }
+        self.cached_display_list
+            .as_ref()
+            .ok_or_else(|| UiError::code("no_frame", "no display list was resolved"))
+    }
+
+    /// Bring `cached_display_list` up to date.
+    fn resolve_cached_frame(
+        &mut self,
+        viewport: Rect,
+        ui_unscaled_dt_ms: f64,
+        game_sim_dt_ms: f64,
+        color_profile: ColorProfile,
+        measurer: &dyn TextMeasurer,
+    ) -> Result<(), UiError> {
         self.counters.total_frames += 1;
 
         let anim_was_active = self.animations.active_count() > 0;
@@ -2651,11 +2742,10 @@ impl UnifiedUiEngine {
             && !pseudo_changed
             && !self.has_time_materials
             && !self.has_spinners
+            && self.cached_display_list.is_some()
         {
-            if let Some(ref cached) = self.cached_display_list {
-                self.counters.cache_hit_frames += 1;
-                return Ok(cached);
-            }
+            self.counters.cache_hit_frames += 1;
+            return Ok(());
         }
 
         if bindings_changed {
@@ -2836,7 +2926,8 @@ impl UnifiedUiEngine {
         if overrides_changed {
             self.last_overrides = self.instance_overrides.clone();
         }
-        Ok(&*self.cached_display_list.insert(dl))
+        self.cached_display_list = Some(dl);
+        Ok(())
     }
 
     /// Backwards-compatible coordinate-only pointer event entry point (left button, `now_ms = 0`).
@@ -2870,6 +2961,16 @@ impl UnifiedUiEngine {
             self.last_time_ms = now_ms;
         }
 
+        let pointer = (surface_id, pointer_id);
+        if self
+            .instances
+            .capture_owner(surface_id, pointer_id)
+            .is_none()
+        {
+            self.capture_buttons.shift_remove(&pointer);
+        }
+        let ends_drag = button == self.drag_button || button == PointerButton::None;
+
         // 1. Determine target via surface capture or coordinate-only hit_test!
         let hit_at_point = self.hit_instance_at(x, y);
         let hit_chain: Vec<InstanceId> = hit_at_point
@@ -2883,10 +2984,11 @@ impl UnifiedUiEngine {
         };
 
         // Always consume press origin on pointerup/pointercancel even when releasing off-target (`M8.5`).
-        let pressed_chain = if kind == "pointerup" {
+        let pressed_chain = if kind == "pointerup" && button != PointerButton::None {
             self.active_press_chains
                 .shift_remove(&(surface_id, pointer_id, button))
-        } else if kind == "pointercancel" {
+        } else if kind == "pointerup" || kind == "pointercancel" {
+            // A release that names no button ends them all.
             self.active_press_chains
                 .retain(|(sid, pid, _), _| !(*sid == surface_id && *pid == pointer_id));
             None
@@ -3001,12 +3103,12 @@ impl UnifiedUiEngine {
             if self
                 .drag_candidate
                 .as_ref()
-                .is_some_and(|c| c.surface_id == surface_id && c.pointer_id == pointer_id)
+                .is_some_and(|c| (c.surface_id, c.pointer_id) == pointer && ends_drag)
             {
                 self.drag_candidate = None;
             }
             if let Some(drag) = self.active_drag.take() {
-                if drag.surface_id == surface_id && drag.pointer_id == pointer_id {
+                if (drag.surface_id, drag.pointer_id) == pointer && ends_drag {
                     let is_self_drop = hit_at_point
                         .as_ref()
                         .is_some_and(|h| h.author_id == drag.source_author_id);
@@ -3120,9 +3222,8 @@ impl UnifiedUiEngine {
                     self.dirty_paint = true;
                 }
             } else if kind == "pointerup" || kind == "pointercancel" {
-                if !self.pressed.is_empty() {
-                    self.pressed.clear();
-                    self.dirty_paint = true;
+                for id in self.pressed.clone() {
+                    self.release_pressed(&id);
                 }
                 self.instances
                     .release_capture_on_surface(surface_id, pointer_id);
@@ -3156,7 +3257,10 @@ impl UnifiedUiEngine {
                     self.tooltip_visible = immediate;
                     self.dirty_paint = true;
                 } else {
-                    if self.hover_target_for_tooltip.as_ref() != Some(&target) {
+                    // A press hides the tooltip; the next move without a button waits for it again.
+                    let after_press = self.hover_started_ms.is_none()
+                        && !self.is_pointer_held(surface_id, pointer_id);
+                    if after_press || self.hover_target_for_tooltip.as_ref() != Some(&target) {
                         self.hover_target_for_tooltip = Some(target.clone());
                         self.hover_started_ms = Some(self.last_time_ms);
                         self.tooltip_visible = false;
@@ -3204,13 +3308,9 @@ impl UnifiedUiEngine {
                 }
             }
             "pointerup" => {
-                if self.pressed.shift_remove(&target) {
-                    self.dirty_paint = true;
-                }
+                self.release_pressed(&target);
                 if let Some(orig) = pressed_chain.as_ref().and_then(|c| c.first()) {
-                    if self.pressed.shift_remove(orig) {
-                        self.dirty_paint = true;
-                    }
+                    self.release_pressed(orig);
                 }
                 if button == PointerButton::Left {
                     outcome.gestures.extend(self.gestures.pointer_up(
@@ -3292,6 +3392,7 @@ impl UnifiedUiEngine {
                     Some(TypedValue::Bool(true))
                 );
                 if is_draggable {
+                    self.drag_button = button;
                     let props = self.resolved_props.get(cand_id);
                     let drag_kind = props
                         .and_then(|p| p.get("drag_kind"))
@@ -3323,8 +3424,32 @@ impl UnifiedUiEngine {
                     });
                     break;
                 }
+                let node = self
+                    .id_to_node_index
+                    .get(cand_id)
+                    .and_then(|p| node_at_path(&self.active_root, p));
+                if node.is_some_and(|n| {
+                    !is_node_disabled(n, self.resolved_props.get(cand_id))
+                        && self
+                            .widget_registry
+                            .get(&n.kind)
+                            .is_some_and(|p| p.owns_left_drag())
+                }) {
+                    break;
+                }
             }
         }
+
+        // What a widget says about the thing under the pointer, before and after it sees the move.
+        let said = |engine: &Self| {
+            let state = engine.instances.state(&target)?;
+            state.get("__hover_tooltip").cloned()
+        };
+        let said_before = if kind == "pointermove" {
+            said(self)
+        } else {
+            None
+        };
 
         for inst_id in visited_targets {
             let Some(path) = self.id_to_node_index.get(&inst_id).cloned() else {
@@ -3418,6 +3543,7 @@ impl UnifiedUiEngine {
                         self.restore_focus_for_closed_overlay(&inst_id);
                     }
                     if let Some(payload) = req_drag {
+                        self.drag_button = button;
                         self.drag_candidate = Some(DragCandidate {
                             surface_id,
                             pointer_id,
@@ -3549,6 +3675,15 @@ impl UnifiedUiEngine {
             }
         }
 
+        // Another thing under the pointer of the same widget waits for its own tooltip (`G-121`).
+        if kind == "pointermove" && self.hover_started_ms.is_some() && said(self) != said_before {
+            self.hover_started_ms = Some(self.last_time_ms);
+            self.tooltip_visible = self
+                .resolve_tooltip_for(&target)
+                .is_some_and(|(_, delay)| delay == 0);
+            self.dirty_paint = true;
+        }
+
         if kind == "pointerdown" {
             let is_dbl =
                 self.last_pointer_down
@@ -3656,7 +3791,30 @@ impl UnifiedUiEngine {
             }
         }
 
-        if kind == "pointerup" {
+        if self
+            .instances
+            .capture_owner(surface_id, pointer_id)
+            .is_some()
+            && !self.capture_buttons.contains_key(&pointer)
+        {
+            let taken_by = if kind == "pointerdown" {
+                Some(button)
+            } else {
+                self.active_press_chains
+                    .keys()
+                    .find(|(sid, pid, _)| (*sid, *pid) == pointer)
+                    .map(|(_, _, held)| *held)
+            };
+            if let Some(taken_by) = taken_by {
+                self.capture_buttons.insert(pointer, taken_by);
+            }
+        }
+        if kind == "pointerup"
+            && self
+                .capture_buttons
+                .get(&pointer)
+                .is_none_or(|b| *b == button || button == PointerButton::None)
+        {
             self.instances
                 .release_capture_on_surface(surface_id, pointer_id);
         }
@@ -3709,7 +3867,9 @@ impl UnifiedUiEngine {
         } else {
             (dx, dy)
         };
-        for inst_id in chain {
+        let mut chain = std::collections::VecDeque::from(chain);
+        let mut passed: Vec<InstanceId> = Vec::new();
+        while let Some(inst_id) = chain.pop_front() {
             let Some(path) = self.id_to_node_index.get(&inst_id).cloned() else {
                 continue;
             };
@@ -3717,6 +3877,7 @@ impl UnifiedUiEngine {
                 continue;
             };
             if is_node_disabled(&ir_node, self.resolved_props.get(&inst_id)) {
+                self.pass_wheel_beneath(inst_id, &ir_node, [x, y], &mut passed, &mut chain);
                 continue;
             }
             if let Some(provider) = self.widget_registry.get(&ir_node.kind).cloned() {
@@ -3817,6 +3978,7 @@ impl UnifiedUiEngine {
                     break;
                 }
             }
+            self.pass_wheel_beneath(inst_id, &ir_node, [x, y], &mut passed, &mut chain);
         }
 
         outcome.emitted_actions.extend(staged_actions);
@@ -4589,6 +4751,59 @@ impl UnifiedUiEngine {
         )
     }
 
+    /// A wheel turn that a leaf lying on its siblings in an `Overlay` did not use goes on to the
+    /// sibling beneath it (`G-93`). Containers (panels, dialogs, scrims) and open drop-downs do not
+    /// let it through. `chain` holds the ancestors of `leaf`; `passed` the leaves gone through.
+    fn pass_wheel_beneath(
+        &self,
+        leaf: InstanceId,
+        node: &IrNode,
+        point: [f32; 2],
+        passed: &mut Vec<InstanceId>,
+        chain: &mut std::collections::VecDeque<InstanceId>,
+    ) {
+        let spec = self.catalog.node_kind(&node.kind);
+        let is_leaf = node.children.is_empty()
+            && spec.is_none_or(|s| !s.is_container || s.default_role.as_deref() == Some("button"));
+        let Some(parent) = chain.front().cloned() else {
+            return;
+        };
+        let stacked = self
+            .id_to_node_index
+            .get(&parent)
+            .and_then(|p| node_at_path(&self.active_root, p))
+            .and_then(|n| self.catalog.node_kind(&n.kind))
+            .is_some_and(|s| s.layout_algorithm.as_deref() == Some("stack"));
+        if !is_leaf || !stacked {
+            return;
+        }
+        let none = IndexMap::new();
+        let open = self.widget_registry.get(&node.kind).is_some_and(|p| {
+            p.overlay_hit_shape(
+                self.screen_rect_for_instance(&leaf).unwrap_or_default(),
+                self.resolved_props.get(&leaf).unwrap_or(&none),
+                self.instances.state(&leaf).unwrap_or(&none),
+            )
+            .is_some()
+        });
+        if open {
+            return;
+        }
+        passed.push(leaf);
+        let beneath = hit_test_slice_filtered(&self.hit_tree, point, &|id| {
+            self.is_hit_author_live(id) && !passed.iter().any(|p| p.author_id == id)
+        })
+        .and_then(|id| self.author_to_instance_id.get(&id));
+        if let Some(beneath) = beneath {
+            let line = self.ancestor_chain(beneath);
+            if let Some(depth) = line.iter().position(|id| *id == parent) {
+                for id in line.into_iter().take(depth).rev() {
+                    chain.push_front(id);
+                }
+            }
+        }
+    }
+
     fn deepest_container_at(&self, x: f32, y: f32) -> Option<InstanceId> {
         let mut found: Option<InstanceId> = None;
         for id in self.id_to_node_index.keys() {
@@ -5013,6 +5228,16 @@ impl UnifiedUiEngine {
                 )
             }
         });
+
+        // Text cut off with an ellipsis is one line high in any width.
+        let truncate =
+            props.is_some_and(|p| matches!(p.get("truncate"), Some(TypedValue::Bool(true))));
+        let intrinsic_size = match (&text, intrinsic_size) {
+            (Some((txt, fam, size)), None) if truncate && node.children.is_empty() => {
+                Some(measurer.measure_text_weighted(txt, fam, *size, text_weight, None))
+            }
+            (_, size) => size,
+        };
 
         let mut children = Vec::with_capacity(node.children.len());
         if style.visible && !collapsible_collapsed {
@@ -7337,8 +7562,13 @@ pub fn apply_resolved_props_to_layout_style(
             style.offset_y = f as f32;
         }
     }
-    if let Some(TypedValue::GridTracks(tracks)) = props.get("cols") {
-        style.grid_cols = tracks.clone();
+    match props.get("cols") {
+        Some(TypedValue::GridTracks(tracks)) => style.grid_cols = tracks.clone(),
+        // `cols=3`: that many columns of equal width.
+        Some(TypedValue::Int(n)) => {
+            style.grid_cols = vec![Length::Fr(1.0); (*n).clamp(1, 1024) as usize];
+        }
+        _ => {}
     }
     if let Some(TypedValue::String(s)) = props.get("text") {
         let size = prop_f32(props, "font")

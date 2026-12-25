@@ -415,3 +415,27 @@ Toolchain: `rustc 1.99.1` / `cargo 1.99.1` (Windows GNU / MinGW64, caches pinned
 - **Verification Results:**
   - `.\scripts\check-deps.ps1` (7/7 crates, 0 forbidden), `cargo fmt --all` clean, `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings in both `D:\Axiom_UI` and `D:\Axiom_UI_Samples`), `cargo clippy -p axiom-ui --no-default-features --offline -- -D warnings` (0 warnings).
   - `cargo test --workspace --offline`: **125** main unit/integration tests + **1** doc-test (**126/126**, including **35/35** new regression tests in `crates/axiom-ui/tests/m11c_codex_review_fixes.rs`) + **5/5** external sample apps (`file-explorer`, `game-character-menu`, `hmi-monitor`, `node-editor`, `text-editor`) = **131/131 PASS**, live `standalone_app --smoke 3` (PASS). Tagged **`v0.11.0-m11c`**.
+
+---
+
+## M12 — Text Editing, GPU Antialiasing & Layout Fixes from the Engine Migration (`G-89`, `G-91`–`G-96`, `G-120`–`G-122`, 2026-12-25)
+
+- **Scope:** First batch of gaps the Axiom editor recorded while moving off egui that `M11`–`M11c` did not cover, plus two defects found on the way (stroke width on the GPU, `Grid cols=N`).
+- **Highlights:**
+  - **Text fields (`standard_widgets.rs`):**
+    - `G-95` / `G-96`: `InputWidget` selects with the mouse (captured drag) and scrolls sideways with the caret. Painting, hit-testing and the IME rect share one offset (`InputWidget::scroll_x`); the IME rect uses the field's own font.
+    - `G-122`: `TextAreaView` is the one description of rows, scroll offsets and scroll bars for painting, pointer, wheel and keyboard. Drag selection, caret kept in view, draggable scroll bars, wheel bounded by the content; text shortened by the host is never left scrolled out of view.
+    - `G-92`: `WidgetPaintProvider::reset_edit_state` (default no-op), exposed on `UnifiedUiEngine`, `UiSession`, `CommandCtx` and `HeadlessApp`.
+    - `WidgetPaintProvider::owns_left_drag` (default `false`): selecting text inside a `draggable` card does not drag the card.
+  - **Pointer routing (`pipeline.rs`):**
+    - `G-89`: the engine remembers which button took a capture or started a drag; only its release (or one that names no button) ends it. `ScrollView`, `TreeView`, `Dock`, `Splitter` and `FloatingWindow` ignore other buttons' releases.
+    - `G-93`: a wheel turn not used by a leaf lying on its siblings in an `Overlay` goes on to the sibling beneath. Containers and open drop-downs keep it.
+    - `G-121`: a tooltip comes back after a click once the pointer moves without a button, and another thing under the pointer of the same widget waits for its own.
+  - **Layout (`layout.rs`):** `G-91`: second measuring step `fit_heights` measures wrapped text with the width its column is arranged with and corrects the containers around it. `Text truncate=true` is measured as one line. `Grid cols=N` makes N equal columns (it made one).
+  - **No room is not an error (`types.rs`, `display_list.rs`, renderers):** `G-94`: shapes, clips and images without extent are valid and draw nothing; negative or non-finite sizes are still refused. A failed frame never leaves its layout behind as current.
+  - **Antialiasing (`tessellate.rs`, `wgpu_renderer.rs`, `cpu_ref.rs`):** `G-120`: `DrawGeometry antialias=true`, `DrawLine` and `DrawArc` get a one pixel fading band on slanted and curved edges; horizontal and vertical edges stay hard. Both renderers honour `antialias=false`. Stroke width on the GPU now follows the DPI scale, as the CPU reference always did.
+- **Known limits:** dragging past the edge of a `TextArea` or `Input` scrolls while the pointer moves, not while it rests there. Children of custom layouts keep the height measured with the full width.
+- **Cost (release, median of 100 frames, one machine):** tree of 300 rows with two columns each, width changing every frame: 28.5 → 28.6 ms where no text wraps, 28.4 → 36.9 ms where all 300 descriptions wrap. `TextArea` with 3000 lines, one key or wheel step plus frame: 0.86 → 0.95 ms and 0.69 → 0.76 ms.
+- **Verification Results:**
+  - `.\scripts\check-deps.ps1` (0 forbidden), `cargo fmt --all` clean, `cargo clippy --workspace --all-targets --offline -- -D warnings` and `cargo clippy -p axiom-ui --no-default-features --offline -- -D warnings` (0 warnings), `D:\Axiom_UI_Samples` clippy (0 warnings) and tests (5/5).
+  - `cargo test --workspace --offline`: **158/158** (new: `m12_engine_gaps` 23, `m12_antialias` 9), live `standalone_app --smoke 3` (PASS). Offscreen GPU pictures at 1.0 and 1.5 scale looked at.

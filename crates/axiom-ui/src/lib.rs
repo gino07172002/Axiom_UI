@@ -459,6 +459,12 @@ impl<'a> CommandCtx<'a> {
         self.engine.scroll_to(author_id, x, y)
     }
 
+    /// Let a text field start afresh because it now edits something else: its undo history,
+    /// selection and scroll offsets are forgotten, its text stays (`G-92`).
+    pub fn reset_edit_state(&mut self, author_id: &str) -> bool {
+        self.engine.reset_edit_state(author_id)
+    }
+
     /// Read private instance state from a widget by its AUL `#author_id` (e.g. `TextArea`'s `"cursor_line"`).
     pub fn widget_state(&self, author_id: &str, key: &str) -> Option<&TypedValue> {
         let id = self.engine.instance_id_by_author(author_id)?;
@@ -1846,6 +1852,13 @@ impl UiSession {
             .scroll_to(author_id, x, y)
     }
 
+    /// Let a text field start afresh because it now edits something else: its undo history,
+    /// selection and scroll offsets are forgotten, its text stays (`G-92`).
+    pub fn reset_edit_state(&mut self, surface_id: u64, author_id: &str) -> bool {
+        self.ensure_surface_engine(surface_id)
+            .reset_edit_state(author_id)
+    }
+
     /// Read the current 2D scroll offset `(scroll_x, scroll_y)` of a node (`N6`).
     pub fn scroll_offset(&self, surface_id: u64, author_id: &str) -> Option<(f32, f32)> {
         self.engine_for_surface(surface_id).scroll_offset(author_id)
@@ -2700,6 +2713,12 @@ impl HeadlessApp {
 
     pub fn scroll_to(&mut self, author_id: &str, x: f32, y: f32) -> Result<bool> {
         let ok = self.session.scroll_to(1, author_id, x, y);
+        self.refresh_if_sized()?;
+        Ok(ok)
+    }
+
+    pub fn reset_edit_state(&mut self, author_id: &str) -> Result<bool> {
+        let ok = self.session.reset_edit_state(1, author_id);
         self.refresh_if_sized()?;
         Ok(ok)
     }

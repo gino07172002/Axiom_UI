@@ -798,6 +798,17 @@ impl Shape {
         Self::Polygon { points }
     }
 
+    /// A rect, circle or sector without any extent (a part of the interface that got no room):
+    /// valid, contains no point, and is drawn as nothing at all (`G-94`).
+    pub fn is_empty(&self) -> bool {
+        match *self {
+            Self::Rect { w, h, .. } => w <= 0.0 || h <= 0.0,
+            Self::Circle { r, .. } => r <= 0.0,
+            Self::Sector { outer_r, .. } => outer_r <= 0.0,
+            Self::Polygon { .. } => false,
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         match self {
             Self::Rect { x, y, w, h, radius } => {
@@ -806,15 +817,15 @@ impl Shape {
                     || !(*w).is_finite()
                     || !(*h).is_finite()
                     || !(*radius).is_finite()
-                    || *w <= 0.0
-                    || *h <= 0.0
+                    || *w < 0.0
+                    || *h < 0.0
                     || *radius < 0.0
                 {
                     return Err(format!("invalid rect shape ({x},{y},{w},{h},r={radius})"));
                 }
             }
             Self::Circle { x, y, r } => {
-                if !x.is_finite() || !y.is_finite() || !r.is_finite() || *r <= 0.0 {
+                if !x.is_finite() || !y.is_finite() || !r.is_finite() || *r < 0.0 {
                     return Err(format!("invalid circle shape ({x},{y},r={r})"));
                 }
             }
@@ -835,9 +846,9 @@ impl Shape {
                 if ![cx, cy, outer_r, inner_r, start_deg, end_deg]
                     .iter()
                     .all(|v| v.is_finite())
-                    || *outer_r <= 0.0
+                    || *outer_r < 0.0
                     || *inner_r < 0.0
-                    || *inner_r >= *outer_r
+                    || (*inner_r >= *outer_r && *outer_r > 0.0)
                 {
                     return Err("invalid sector shape".to_string());
                 }

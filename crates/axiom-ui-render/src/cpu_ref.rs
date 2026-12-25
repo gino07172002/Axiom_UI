@@ -413,6 +413,9 @@ impl<'a> CpuReferenceRenderer<'a> {
                         }
                     }
                 }
+                DisplayCmd::DrawGeometry { shape, .. } | DisplayCmd::DrawMaterial { shape, .. }
+                    if shape.is_empty() => {}
+                DisplayCmd::DrawArc { r, .. } if *r <= 0.0 => {}
                 DisplayCmd::DrawGeometry {
                     shape,
                     fill,
@@ -452,7 +455,9 @@ impl<'a> CpuReferenceRenderer<'a> {
                         self.raster_shape_fill(canvas, shape, f, world, clips, *antialias);
                     }
                     if let Some(st) = stroke {
-                        self.raster_shape_stroke(canvas, shape, st.color, st.width, world, clips);
+                        self.raster_shape_stroke(
+                            canvas, shape, st.color, st.width, world, clips, *antialias,
+                        );
                     }
                 }
                 DisplayCmd::DrawArc {
@@ -491,6 +496,7 @@ impl<'a> CpuReferenceRenderer<'a> {
                         stroke.width,
                         world,
                         clips,
+                        true,
                     );
                 }
                 DisplayCmd::DrawGlyphRun {
@@ -726,6 +732,7 @@ impl<'a> CpuReferenceRenderer<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn raster_shape_stroke(
         &self,
         canvas: &mut FloatCanvas,
@@ -734,6 +741,7 @@ impl<'a> CpuReferenceRenderer<'a> {
         width: f32,
         world: Affine2D,
         clips: &[ClipEntry],
+        antialias: bool,
     ) {
         if width <= 0.0 || color.a == 0 {
             return;
@@ -751,6 +759,7 @@ impl<'a> CpuReferenceRenderer<'a> {
                 width,
                 world,
                 clips,
+                antialias,
             );
         }
     }
@@ -776,7 +785,7 @@ impl<'a> CpuReferenceRenderer<'a> {
             let a = (start_deg + (end_deg - start_deg) * t).to_radians();
             let cur = [cx + r * a.cos(), cy + r * a.sin()];
             if let Some(p) = prev {
-                self.raster_segment(canvas, p, cur, color, width, world, clips);
+                self.raster_segment(canvas, p, cur, color, width, world, clips, true);
             }
             prev = Some(cur);
         }
@@ -792,6 +801,7 @@ impl<'a> CpuReferenceRenderer<'a> {
         width: f32,
         world: Affine2D,
         clips: &[ClipEntry],
+        antialias: bool,
     ) {
         let wa = world.transform_point(a);
         let wb = world.transform_point(b);
@@ -821,7 +831,11 @@ impl<'a> CpuReferenceRenderer<'a> {
                 let cx = wa[0] + dx * t;
                 let cy = wa[1] + dy * t;
                 let dist = (px - cx).hypot(py - cy);
-                let cov = (half + 0.5 - dist).clamp(0.0, 1.0);
+                let cov = if antialias {
+                    (half + 0.5 - dist).clamp(0.0, 1.0)
+                } else {
+                    f32::from(u8::from(dist <= half))
+                };
                 if cov > 0.0 {
                     let src = canvas.to_working(color, cov);
                     canvas.blend_pixel(x, y, src, BlendMode::SourceOver);
@@ -908,6 +922,9 @@ impl<'a> CpuReferenceRenderer<'a> {
         clips: &[ClipEntry],
         allow_normalized_uv: bool,
     ) {
+        if !src_rect.is_positive() || !dst_rect.is_positive() {
+            return;
+        }
         let Some(inv) = world.inverse() else {
             return;
         };

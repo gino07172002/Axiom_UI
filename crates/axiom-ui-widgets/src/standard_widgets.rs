@@ -1647,6 +1647,11 @@ impl WidgetPaintProvider for SliderWidget {
 // 5. Input (Single-line Text Editor with Caret, Selection, Clipboard, Undo, IME)
 // ============================================================================
 
+/// Smallest change of `scroll` that shows `caret_x` in a view that is `view_w` wide.
+fn scroll_to_caret(scroll: f32, caret_x: f32, view_w: f32) -> f32 {
+    scroll.min(caret_x).max(caret_x - view_w.max(1.0))
+}
+
 struct InputWidget;
 
 impl InputWidget {
@@ -1670,6 +1675,70 @@ impl InputWidget {
             return s.clone();
         }
         prop_str(props, "text").unwrap_or("").to_string()
+    }
+
+    /// Distance of the text from the sides of the field.
+    const PAD: f32 = 8.0;
+
+    fn font(props: &IndexMap<String, TypedValue>) -> (&str, f32) {
+        (
+            prop_str(props, "font_family").unwrap_or("sans"),
+            prop_f32(props, "font").unwrap_or(13.0),
+        )
+    }
+
+    /// How far `text` is shifted to the left: painting, clicking and the IME all use this offset.
+    fn scroll_x(
+        rect: Rect,
+        props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+        text: &str,
+        measurer: &dyn TextMeasurer,
+    ) -> f32 {
+        let stored = state
+            .get("scroll_x")
+            .and_then(TypedValue::as_f64)
+            .unwrap_or(0.0) as f32;
+        if stored <= 0.0 {
+            return 0.0;
+        }
+        let (fam, size) = Self::font(props);
+        let width = measurer.cursor_x_for_byte(text, text.len(), fam, size, 400);
+        stored.min((width - (rect.w - 2.0 * Self::PAD).max(1.0)).max(0.0))
+    }
+
+    fn follow_caret(ctx: &mut WidgetEventCtx<'_>, text: &str, caret: usize) {
+        let (fam, size) = Self::font(ctx.props);
+        let caret_x = ctx
+            .text_measurer
+            .cursor_x_for_byte(text, caret, fam, size, 400);
+        let scroll = Self::scroll_x(ctx.rect, ctx.props, ctx.state, text, ctx.text_measurer);
+        let next = scroll_to_caret(scroll, caret_x, ctx.rect.w - 2.0 * Self::PAD);
+        ctx.state
+            .insert("scroll_x".into(), TypedValue::Float(next as f64));
+    }
+
+    fn place_caret(ctx: &mut WidgetEventCtx<'_>, caret: usize, select: bool) {
+        ctx.state
+            .insert("caret".into(), TypedValue::Int(caret as i64));
+        if !select {
+            ctx.state
+                .insert("sel_anchor".into(), TypedValue::Int(caret as i64));
+        }
+        ctx.dirty_paint = true;
+    }
+
+    fn move_caret(ctx: &mut WidgetEventCtx<'_>, text: &str, caret: usize, select: bool) {
+        Self::place_caret(ctx, caret, select);
+        Self::follow_caret(ctx, text, caret);
+    }
+
+    fn byte_at(ctx: &WidgetEventCtx<'_>, text: &str, x: f32) -> usize {
+        let (fam, size) = Self::font(ctx.props);
+        let scroll = Self::scroll_x(ctx.rect, ctx.props, ctx.state, text, ctx.text_measurer);
+        let rel_x = (x - (ctx.rect.x + Self::PAD) + scroll).max(0.0);
+        ctx.text_measurer
+            .byte_offset_for_x(text, rel_x, fam, size, 400)
     }
 
     fn sync_from_props(ctx: &mut WidgetEventCtx<'_>) -> (String, usize, usize) {
@@ -1738,6 +1807,7 @@ impl InputWidget {
             .insert("caret".into(), TypedValue::Int(caret as i64));
         ctx.state
             .insert("sel_anchor".into(), TypedValue::Int(anchor as i64));
+        Self::follow_caret(ctx, &new_text, caret);
         if prev != new_text {
             ctx.propose_bind_write(TypedValue::String(new_text));
         }
@@ -1823,9 +1893,12 @@ impl WidgetPaintProvider for InputWidget {
                 .map(|n| n as usize)
                 .unwrap_or(text.len()),
         );
-        let cx = rect.x + 8.0 + measurer.cursor_x_for_byte(&text, caret, "sans", 13.0, 400);
+        let (fam, size) = Self::font(props);
+        let scroll = Self::scroll_x(rect, props, state, &text, measurer);
+        let cx =
+            rect.x + Self::PAD + measurer.cursor_x_for_byte(&text, caret, fam, size, 400) - scroll;
         Some(Rect::new(
-            cx.min(rect.right() - 4.0),
+            cx.max(rect.x).min(rect.right() - 4.0),
             rect.y + 4.0,
             2.0,
             rect.h - 8.0,
@@ -1883,8 +1956,7 @@ impl WidgetPaintProvider for InputWidget {
 
         let text = Self::current_text(ctx.props, ctx.state);
         let placeholder = prop_str(ctx.props, "placeholder").unwrap_or("");
-        let size = prop_f32(ctx.props, "font").unwrap_or(13.0);
-        let fam = prop_str(ctx.props, "font_family").unwrap_or("sans");
+        let (fam, size) = Self::font(ctx.props);
         let caret = clamp_boundary(
             &text,
             ctx.state
@@ -1904,7 +1976,20 @@ impl WidgetPaintProvider for InputWidget {
 
         let mut inner = Vec::new();
         let baseline_y = ctx.rect.y + ctx.rect.h * 0.5;
-        let tx = ctx.rect.x + 8.0;
+        let display_str = if !ctx.ime_preedit.is_empty() && ctx.focused {
+            format!("{}{}{}", &text[..caret], ctx.ime_preedit, &text[caret..])
+        } else {
+            text.clone()
+        };
+        let mut scroll = Self::scroll_x(ctx.rect, ctx.props, ctx.state, &text, ctx.text_measurer);
+        if ctx.focused && !ctx.ime_preedit.is_empty() {
+            let end = caret + ctx.ime_preedit.len();
+            let end_x = ctx
+                .text_measurer
+                .cursor_x_for_byte(&display_str, end, fam, size, 400);
+            scroll = scroll_to_caret(scroll, end_x, ctx.rect.w - 2.0 * Self::PAD);
+        }
+        let tx = ctx.rect.x + Self::PAD - scroll;
 
         if ctx.focused && caret != anchor {
             let (lo, hi) = (caret.min(anchor), caret.max(anchor));
@@ -1925,12 +2010,6 @@ impl WidgetPaintProvider for InputWidget {
                 None,
             );
         }
-
-        let display_str = if !ctx.ime_preedit.is_empty() && ctx.focused {
-            format!("{}{}{}", &text[..caret], ctx.ime_preedit, &text[caret..])
-        } else {
-            text.clone()
-        };
 
         if display_str.is_empty() {
             push_text(
@@ -2019,22 +2098,56 @@ impl WidgetPaintProvider for InputWidget {
         x: f32,
         _y: f32,
     ) -> bool {
-        if button == PointerButton::Left && kind == "pointerdown" {
-            let (text, _, _) = Self::sync_from_props(ctx);
-            let size = prop_f32(ctx.props, "font").unwrap_or(13.0);
-            let fam = prop_str(ctx.props, "font_family").unwrap_or("sans");
-            let rel_x = (x - (ctx.rect.x + 8.0)).max(0.0);
-            let byte_idx = ctx
-                .text_measurer
-                .byte_offset_for_x(&text, rel_x, fam, size, 400);
-            ctx.state
-                .insert("caret".into(), TypedValue::Int(byte_idx as i64));
-            ctx.state
-                .insert("sel_anchor".into(), TypedValue::Int(byte_idx as i64));
-            ctx.dirty_paint = true;
-            return true;
+        match kind {
+            "pointerdown" if button == PointerButton::Left => {
+                let (text, _, _) = Self::sync_from_props(ctx);
+                let caret = Self::byte_at(ctx, &text, x);
+                Self::place_caret(ctx, caret, false);
+                ctx.state
+                    .insert("__selecting".into(), TypedValue::Bool(true));
+                ctx.request_capture = Some(true);
+                true
+            }
+            "pointermove" if ctx.pressed && ctx.state.contains_key("__selecting") => {
+                let (text, _, _) = Self::sync_from_props(ctx);
+                let caret = Self::byte_at(ctx, &text, x);
+                Self::place_caret(ctx, caret, true);
+                // Only a pointer past the edge scrolls: the text under it stays put otherwise.
+                if x < ctx.rect.x + Self::PAD || x > ctx.rect.right() - Self::PAD {
+                    Self::follow_caret(ctx, &text, caret);
+                }
+                true
+            }
+            "pointerup" if button == PointerButton::Left => {
+                ctx.state.shift_remove("__selecting");
+                true
+            }
+            "pointercancel" => {
+                ctx.state.shift_remove("__selecting");
+                false
+            }
+            _ => false,
         }
-        button == PointerButton::Left && kind == "pointerup"
+    }
+
+    fn owns_left_drag(&self) -> bool {
+        true
+    }
+
+    fn reset_edit_state(
+        &self,
+        _props: &IndexMap<String, TypedValue>,
+        state: &mut IndexMap<String, TypedValue>,
+    ) {
+        for key in [
+            "undo_stack",
+            "caret",
+            "sel_anchor",
+            "scroll_x",
+            "__selecting",
+        ] {
+            state.shift_remove(key);
+        }
     }
 
     fn on_text_input(&self, ctx: &mut WidgetEventCtx<'_>, text: &str) -> bool {
@@ -2115,41 +2228,20 @@ impl WidgetPaintProvider for InputWidget {
             }
             "ArrowLeft" => {
                 let next = prev_grapheme(&text, caret);
-                ctx.state
-                    .insert("caret".into(), TypedValue::Int(next as i64));
-                if !key.modifiers.shift {
-                    ctx.state
-                        .insert("sel_anchor".into(), TypedValue::Int(next as i64));
-                }
-                ctx.dirty_paint = true;
+                Self::move_caret(ctx, &text, next, key.modifiers.shift);
                 true
             }
             "ArrowRight" => {
                 let next = next_grapheme(&text, caret);
-                ctx.state
-                    .insert("caret".into(), TypedValue::Int(next as i64));
-                if !key.modifiers.shift {
-                    ctx.state
-                        .insert("sel_anchor".into(), TypedValue::Int(next as i64));
-                }
-                ctx.dirty_paint = true;
+                Self::move_caret(ctx, &text, next, key.modifiers.shift);
                 true
             }
             "Home" => {
-                ctx.state.insert("caret".into(), TypedValue::Int(0));
-                if !key.modifiers.shift {
-                    ctx.state.insert("sel_anchor".into(), TypedValue::Int(0));
-                }
-                ctx.dirty_paint = true;
+                Self::move_caret(ctx, &text, 0, key.modifiers.shift);
                 true
             }
             "End" => {
-                let n = text.len() as i64;
-                ctx.state.insert("caret".into(), TypedValue::Int(n));
-                if !key.modifiers.shift {
-                    ctx.state.insert("sel_anchor".into(), TypedValue::Int(n));
-                }
-                ctx.dirty_paint = true;
+                Self::move_caret(ctx, &text, text.len(), key.modifiers.shift);
                 true
             }
             "Enter" => {
@@ -2171,9 +2263,259 @@ impl WidgetPaintProvider for InputWidget {
 // 6. TextArea (Multi-Line Editor with Line Numbers, Scrolling, Caret, Selection, Undo/Redo, Clipboard)
 // ============================================================================
 
+/// A scroll bar along one axis: where its track and its thumb start, and how long they are.
+struct TextAreaBar {
+    track: [f32; 2],
+    thumb: [f32; 2],
+    max_scroll: f32,
+}
+
+impl TextAreaBar {
+    fn new(track: [f32; 2], shown: f32, scroll: f32, max_scroll: f32) -> Self {
+        let len = (track[1] * shown).clamp(24.0_f32.min(track[1]), track[1]);
+        let at = track[0] + (scroll / max_scroll).clamp(0.0, 1.0) * (track[1] - len);
+        Self {
+            track,
+            thumb: [at, len],
+            max_scroll,
+        }
+    }
+
+    /// Scroll offset that puts the start of the thumb at `at`.
+    fn scroll_at(&self, at: f32) -> f32 {
+        let room = self.track[1] - self.thumb[1];
+        if room <= 0.0 {
+            return 0.0;
+        }
+        ((at - self.track[0]) / room).clamp(0.0, 1.0) * self.max_scroll
+    }
+}
+
+/// Where the rows, the scroll bars and the shown part of a `TextArea` are. Painting, the pointer,
+/// the wheel and the keyboard all go by this (`G-122`).
+struct TextAreaView<'a> {
+    rect: Rect,
+    text: &'a str,
+    fam: &'a str,
+    size: f32,
+    line_h: f32,
+    wrap: bool,
+    /// See `TextAreaWidget::build_visual_lines`.
+    lines: Vec<(usize, usize, usize, bool)>,
+    /// Offsets of the shown part, never past the end of the text.
+    scroll: [f32; 2],
+    longest: std::cell::OnceCell<f32>,
+    measurer: &'a dyn TextMeasurer,
+}
+
+impl<'a> TextAreaView<'a> {
+    const GUTTER_W: f32 = 44.0;
+    const PAD_X: f32 = 10.0;
+    const PAD_Y: f32 = 8.0;
+
+    fn new(
+        rect: Rect,
+        props: &'a IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+        text: &'a str,
+        measurer: &'a dyn TextMeasurer,
+    ) -> Self {
+        let size = prop_f32(props, "font").unwrap_or(13.0).clamp(9.0, 32.0);
+        let fam = prop_str(props, "font_family").unwrap_or("monospace");
+        let wrap = TextAreaWidget::wraps(props);
+        let wrap_w = wrap.then(|| (rect.w - Self::GUTTER_W - 24.0).max(80.0));
+        let mut view = Self {
+            rect,
+            text,
+            fam,
+            size,
+            line_h: (size * 1.54).ceil(),
+            wrap,
+            lines: TextAreaWidget::build_visual_lines(text, wrap_w, fam, size, measurer),
+            scroll: [0.0, 0.0],
+            longest: std::cell::OnceCell::new(),
+            measurer,
+        };
+        let stored = |of_doc: &str, last: &str| {
+            state
+                .get(of_doc)
+                .or_else(|| state.get(last))
+                .and_then(TypedValue::as_f64)
+                .unwrap_or(0.0) as f32
+        };
+        let x = stored(&TextAreaWidget::scroll_x_key(props), "scroll_x");
+        let y = stored(&TextAreaWidget::scroll_key(props), "scroll_y");
+        // The longest line is only measured for a text that is scrolled sideways.
+        if x > 0.0 {
+            view.scroll[0] = x.min(view.max_scroll(0));
+        }
+        if y > 0.0 {
+            view.scroll[1] = y.min(view.max_scroll(1));
+        }
+        view
+    }
+
+    fn code_w(&self) -> f32 {
+        (self.rect.w - Self::GUTTER_W - 2.0 * Self::PAD_X).max(1.0)
+    }
+
+    fn content_h(&self) -> f32 {
+        self.lines.len() as f32 * self.line_h + 2.0 * Self::PAD_Y
+    }
+
+    fn longest(&self) -> f32 {
+        *self.longest.get_or_init(|| {
+            self.lines
+                .iter()
+                .map(|&(_, s, e, _)| {
+                    self.measurer
+                        .measure_text(&self.text[s..e], self.fam, self.size, None)
+                        .0
+                })
+                .fold(0.0, f32::max)
+        })
+    }
+
+    /// How far the text can be scrolled along `axis` (0 across, 1 down).
+    fn max_scroll(&self, axis: usize) -> f32 {
+        if axis == 1 {
+            return (self.content_h() - self.rect.h).max(0.0);
+        }
+        if self.wrap || self.longest() <= self.code_w() {
+            0.0
+        } else {
+            self.longest() - self.code_w() + 24.0
+        }
+    }
+
+    fn text_x(&self) -> f32 {
+        self.rect.x + Self::GUTTER_W + Self::PAD_X - self.scroll[0]
+    }
+
+    fn row_y(&self, row: usize) -> f32 {
+        self.rect.y + Self::PAD_Y + row as f32 * self.line_h - self.scroll[1]
+    }
+
+    /// Row at `y`, which may be past the last one.
+    fn row_at(&self, y: f32) -> usize {
+        ((y - self.row_y(0)).max(0.0) / self.line_h).floor() as usize
+    }
+
+    fn row_of_byte(&self, byte: usize) -> usize {
+        self.lines
+            .iter()
+            .position(|&(_, s, e, _)| byte >= s && byte <= e)
+            .unwrap_or(self.lines.len().saturating_sub(1))
+    }
+
+    fn x_in_line(&self, line: &str, byte: usize) -> f32 {
+        self.measurer
+            .cursor_x_for_byte(line, byte, self.fam, self.size, 400)
+    }
+
+    fn byte_in_line(&self, line: &str, x: f32) -> usize {
+        let x = (x - self.text_x()).max(0.0);
+        self.measurer
+            .byte_offset_for_x(line, x, self.fam, self.size, 400)
+    }
+
+    fn byte_at(&self, x: f32, y: f32) -> usize {
+        let row = self.row_at(y).min(self.lines.len().saturating_sub(1));
+        let (_, s, e, _) = self.lines[row];
+        s + self.byte_in_line(&self.text[s..e], x)
+    }
+
+    /// Smallest change of the scroll offsets that shows the caret at `byte`.
+    fn scroll_showing(&self, byte: usize) -> [f32; 2] {
+        let row = self.row_of_byte(byte);
+        let (_, s, e, _) = self.lines[row];
+        let x = if self.wrap {
+            0.0
+        } else {
+            let caret_x = self.x_in_line(&self.text[s..e], byte - s);
+            scroll_to_caret(self.scroll[0], caret_x, self.code_w())
+        };
+        // Space kept above and below the row; a view lower than that centres it.
+        let pad = ((self.rect.h - self.line_h) * 0.5).clamp(0.0, Self::PAD_Y);
+        let top = Self::PAD_Y + row as f32 * self.line_h - pad;
+        let bottom = top + self.line_h + 2.0 * pad - self.rect.h;
+        let y = self.scroll[1].min(top).max(bottom);
+        [x, y.min(self.max_scroll(1)).max(0.0)]
+    }
+
+    /// The scroll bar along `axis`, if that much text does not fit.
+    fn bar(&self, axis: usize) -> Option<TextAreaBar> {
+        let max_scroll = self.max_scroll(axis);
+        let (track, shown) = if axis == 1 {
+            (
+                [self.rect.y + 4.0, self.rect.h - 8.0],
+                self.rect.h / self.content_h(),
+            )
+        } else {
+            (
+                [
+                    self.rect.x + Self::GUTTER_W + 4.0,
+                    self.rect.w - Self::GUTTER_W - 16.0,
+                ],
+                self.code_w() / self.longest().max(1.0),
+            )
+        };
+        (max_scroll > 0.0 && track[1] > 2.0)
+            .then(|| TextAreaBar::new(track, shown, self.scroll[axis], max_scroll))
+    }
+
+    /// The scroll bar under the pointer and its axis.
+    fn bar_at(&self, x: f32, y: f32) -> Option<(usize, TextAreaBar)> {
+        let axis = if x >= self.rect.right() - 10.0 {
+            1
+        } else if y >= self.rect.bottom() - 10.0 && x >= self.rect.x + Self::GUTTER_W {
+            0
+        } else {
+            return None;
+        };
+        Some((axis, self.bar(axis)?))
+    }
+}
+
 struct TextAreaWidget;
 
 impl TextAreaWidget {
+    fn wraps(props: &IndexMap<String, TypedValue>) -> bool {
+        prop_bool(props, "word_wrap")
+            .or_else(|| prop_bool(props, "wrap"))
+            .unwrap_or(false)
+    }
+
+    fn view<'a>(ctx: &WidgetEventCtx<'a>, text: &'a str) -> TextAreaView<'a> {
+        TextAreaView::new(ctx.rect, ctx.props, ctx.state, text, ctx.text_measurer)
+    }
+
+    fn set_scroll(ctx: &mut WidgetEventCtx<'_>, axis: usize, to: f32) {
+        let (of_doc, last) = if axis == 1 {
+            (Self::scroll_key(ctx.props), "scroll_y")
+        } else {
+            (Self::scroll_x_key(ctx.props), "scroll_x")
+        };
+        ctx.state.insert(of_doc, TypedValue::Float(to as f64));
+        ctx.state.insert(last.into(), TypedValue::Float(to as f64));
+        ctx.dirty_paint = true;
+    }
+
+    fn place_caret(ctx: &mut WidgetEventCtx<'_>, text: &str, caret: usize, anchor: usize) {
+        let (ln, col) = Self::line_col_for_byte(text, caret);
+        for (key, value) in [
+            ("cursor_line", ln + 1),
+            ("cursor_col", col + 1),
+            (Self::caret_key(ctx.props).as_str(), caret),
+            (Self::anchor_key(ctx.props).as_str(), anchor),
+            ("caret", caret),
+            ("sel_anchor", anchor),
+        ] {
+            ctx.state.insert(key.into(), TypedValue::Int(value as i64));
+        }
+        ctx.dirty_paint = true;
+    }
+
     fn doc_key(props: &IndexMap<String, TypedValue>) -> Option<&str> {
         prop_str(props, "doc_id").filter(|s| !s.is_empty())
     }
@@ -2791,8 +3133,6 @@ impl TextAreaWidget {
     ) {
         let uk = Self::undo_key(ctx.props);
         let rk = Self::redo_key(ctx.props);
-        let ck = Self::caret_key(ctx.props);
-        let ak = Self::anchor_key(ctx.props);
         if push_undo && prev != new_text {
             let mut undo = match ctx.state.get(&uk) {
                 Some(TypedValue::List(l)) => l.clone(),
@@ -2805,24 +3145,17 @@ impl TextAreaWidget {
             ctx.state.insert(uk, TypedValue::List(undo));
             ctx.state.insert(rk, TypedValue::List(Vec::new()));
         }
-        let (ln, col) = Self::line_col_for_byte(&new_text, caret);
         let line_count = new_text.split('\n').count();
-        ctx.state
-            .insert("cursor_line".into(), TypedValue::Int((ln + 1) as i64));
-        ctx.state
-            .insert("cursor_col".into(), TypedValue::Int((col + 1) as i64));
         ctx.state
             .insert("line_count".into(), TypedValue::Int(line_count as i64));
         ctx.state
             .insert("text".into(), TypedValue::String(new_text.clone()));
         ctx.state
             .insert("__last_prop".into(), TypedValue::String(new_text.clone()));
-        ctx.state.insert(ck, TypedValue::Int(caret as i64));
-        ctx.state.insert(ak, TypedValue::Int(anchor as i64));
-        ctx.state
-            .insert("caret".into(), TypedValue::Int(caret as i64));
-        ctx.state
-            .insert("sel_anchor".into(), TypedValue::Int(anchor as i64));
+        Self::place_caret(ctx, &new_text, caret, anchor);
+        let [x, y] = Self::view(ctx, &new_text).scroll_showing(caret);
+        Self::set_scroll(ctx, 0, x);
+        Self::set_scroll(ctx, 1, y);
         if prev != new_text {
             ctx.propose_bind_write(TypedValue::String(new_text));
         }
@@ -2911,35 +3244,11 @@ impl WidgetPaintProvider for TextAreaWidget {
         );
 
         let text = Self::current_text(ctx.props, ctx.state);
-        let size = prop_f32(ctx.props, "font").unwrap_or(13.0).clamp(9.0, 32.0);
-        let line_h = (size * 1.54).ceil();
-        let fam = prop_str(ctx.props, "font_family").unwrap_or("monospace");
         let syntax = prop_str(ctx.props, "syntax").unwrap_or("");
         let find_q = prop_str(ctx.props, "find_query").unwrap_or("");
         let find_q_lower = find_q.to_ascii_lowercase();
-        let wrap = prop_bool(ctx.props, "word_wrap")
-            .or_else(|| prop_bool(ctx.props, "wrap"))
-            .unwrap_or(false);
-        let gutter_w = 44.0;
-        let sk = Self::scroll_key(ctx.props);
-        let skx = Self::scroll_x_key(ctx.props);
         let ck = Self::caret_key(ctx.props);
         let ak = Self::anchor_key(ctx.props);
-        let scroll_y = ctx
-            .state
-            .get(&sk)
-            .or_else(|| ctx.state.get("scroll_y"))
-            .and_then(TypedValue::as_f64)
-            .unwrap_or(0.0) as f32;
-        let scroll_x = if wrap {
-            0.0
-        } else {
-            ctx.state
-                .get(&skx)
-                .or_else(|| ctx.state.get("scroll_x"))
-                .and_then(TypedValue::as_f64)
-                .unwrap_or(0.0) as f32
-        };
         let caret = clamp_boundary(
             &text,
             ctx.state
@@ -2957,16 +3266,16 @@ impl WidgetPaintProvider for TextAreaWidget {
                 .unwrap_or(caret),
         );
         let (sel_lo, sel_hi) = (caret.min(anchor), caret.max(anchor));
-        let wrap_w = if wrap {
-            Some((ctx.rect.w - gutter_w - 24.0).max(80.0))
-        } else {
-            None
-        };
-        let visual_lines = Self::build_visual_lines(&text, wrap_w, fam, size, ctx.text_measurer);
-        let caret_vis_idx = visual_lines
-            .iter()
-            .position(|&(_, s, e, _)| caret >= s && caret <= e)
-            .unwrap_or(visual_lines.len().saturating_sub(1));
+        let mut view = TextAreaView::new(ctx.rect, ctx.props, ctx.state, &text, ctx.text_measurer);
+        let caret_vis_idx = view.row_of_byte(caret);
+        if ctx.focused && !ctx.ime_preedit.is_empty() && !view.wrap {
+            let (_, s, e, _) = view.lines[caret_vis_idx];
+            let composed = format!("{}{}{}", &text[s..caret], ctx.ime_preedit, &text[caret..e]);
+            let end_x = view.x_in_line(&composed, caret - s + ctx.ime_preedit.len());
+            view.scroll[0] = scroll_to_caret(view.scroll[0], end_x, view.code_w());
+        }
+        let (size, line_h, fam) = (view.size, view.line_h, view.fam);
+        let gutter_w = TextAreaView::GUTTER_W;
 
         let mut inner = Vec::new();
         // Gutter background
@@ -2989,17 +3298,12 @@ impl WidgetPaintProvider for TextAreaWidget {
             },
         });
 
-        let text_x = ctx.rect.x + gutter_w + 10.0 - scroll_x;
+        let text_x = view.text_x();
         let base_text_col = prop_color(ctx.props, "color").unwrap_or(pal.text);
-        let mut max_line_w = 0.0f32;
         let mut code_cmds = Vec::new();
-        for (vi, &(li, line_start, line_end, is_first_wrap)) in visual_lines.iter().enumerate() {
+        for (vi, &(li, line_start, line_end, is_first_wrap)) in view.lines.iter().enumerate() {
             let line = &text[line_start..line_end];
-            if !wrap {
-                max_line_w =
-                    max_line_w.max(ctx.text_measurer.measure_text(line, fam, size, None).0);
-            }
-            let ly = ctx.rect.y + 8.0 + vi as f32 * line_h - scroll_y;
+            let ly = view.row_y(vi);
             if ly + line_h < ctx.rect.y || ly > ctx.rect.bottom() {
                 continue;
             }
@@ -3264,39 +3568,19 @@ impl WidgetPaintProvider for TextAreaWidget {
             children: code_cmds,
         });
 
-        // Vertical scrollbar thumb when content overflows (`G-68`: safe on short viewports)
-        let content_h = visual_lines.len() as f32 * line_h + 16.0;
-        let v_track_h = (ctx.rect.h - 8.0).max(0.0);
-        if content_h > ctx.rect.h && v_track_h > 2.0 {
-            let min_thumb = 24.0_f32.min(v_track_h);
-            let thumb_h =
-                (v_track_h * (ctx.rect.h / content_h.max(1.0))).clamp(min_thumb, v_track_h);
-            let max_scroll = (content_h - ctx.rect.h).max(1.0);
-            let ty = ctx.rect.y
-                + 4.0
-                + (scroll_y / max_scroll).clamp(0.0, 1.0) * (v_track_h - thumb_h).max(0.0);
+        // Scroll bars when the text overflows (`C9`, `G-68`: safe on short and narrow viewports)
+        let down = view.bar(1).map(|bar| {
+            let [at, len] = bar.thumb;
+            Rect::new(ctx.rect.right() - 8.0, at, 6.0, len)
+        });
+        let across = view.bar(0).map(|bar| {
+            let [at, len] = bar.thumb;
+            Rect::new(at, ctx.rect.bottom() - 8.0, len, 5.5)
+        });
+        for thumb in down.into_iter().chain(across) {
             push_rect(
                 &mut inner,
-                Rect::new(ctx.rect.right() - 8.0, ty, 6.0, thumb_h),
-                3.0,
-                Some(PaintFill::Solid(with_alpha(pal.border_strong, 200))),
-                None,
-                None,
-            );
-        }
-        // Horizontal scrollbar thumb when !wrap and lines exceed content width (`C9`, `G-68`)
-        let code_view_w = (ctx.rect.w - gutter_w - 20.0).max(1.0);
-        let h_track_w = (ctx.rect.w - gutter_w - 16.0).max(0.0);
-        if !wrap && max_line_w > code_view_w && h_track_w > 2.0 {
-            let track_x = ctx.rect.x + gutter_w + 4.0;
-            let min_thumb = 24.0_f32.min(h_track_w);
-            let thumb_w =
-                (h_track_w * (code_view_w / max_line_w.max(1.0))).clamp(min_thumb, h_track_w);
-            let max_sx = (max_line_w - code_view_w + 24.0).max(1.0);
-            let tx = track_x + (scroll_x / max_sx).clamp(0.0, 1.0) * (h_track_w - thumb_w).max(0.0);
-            push_rect(
-                &mut inner,
-                Rect::new(tx, ctx.rect.bottom() - 8.0, thumb_w, 5.5),
+                thumb,
                 3.0,
                 Some(PaintFill::Solid(with_alpha(pal.border_strong, 200))),
                 None,
@@ -3324,51 +3608,74 @@ impl WidgetPaintProvider for TextAreaWidget {
         x: f32,
         y: f32,
     ) -> bool {
-        let size = prop_f32(ctx.props, "font").unwrap_or(13.0).clamp(9.0, 32.0);
-        let line_h = (size * 1.54).ceil();
-        let fam = prop_str(ctx.props, "font_family").unwrap_or("monospace");
-        let wrap = prop_bool(ctx.props, "word_wrap")
-            .or_else(|| prop_bool(ctx.props, "wrap"))
-            .unwrap_or(false);
-        let gutter_w = 44.0;
-        let sk = Self::scroll_key(ctx.props);
-        let skx = Self::scroll_x_key(ctx.props);
-        let scroll_y = ctx
-            .state
-            .get(&sk)
-            .or_else(|| ctx.state.get("scroll_y"))
-            .and_then(TypedValue::as_f64)
-            .unwrap_or(0.0) as f32;
-        let scroll_x = if wrap {
-            0.0
-        } else {
-            ctx.state
-                .get(&skx)
-                .or_else(|| ctx.state.get("scroll_x"))
-                .and_then(TypedValue::as_f64)
-                .unwrap_or(0.0) as f32
-        };
+        if kind == "pointerdown" && button == PointerButton::Left {
+            let (text, _, _) = Self::sync_from_props(ctx);
+            let view = Self::view(ctx, &text);
+            for key in ["__selecting", "__drag_bar", "__drag_bar_at"] {
+                ctx.state.shift_remove(key);
+            }
+            if let Some((axis, bar)) = view.bar_at(x, y) {
+                let on_thumb = [x, y][axis] - bar.thumb[0];
+                // A press beside the thumb brings its middle under the pointer.
+                let grab = if (0.0..=bar.thumb[1]).contains(&on_thumb) {
+                    on_thumb
+                } else {
+                    let half = bar.thumb[1] * 0.5;
+                    Self::set_scroll(ctx, axis, bar.scroll_at([x, y][axis] - half));
+                    half
+                };
+                ctx.state
+                    .insert("__drag_bar".into(), TypedValue::Int(axis as i64));
+                ctx.state
+                    .insert("__drag_bar_at".into(), TypedValue::Float(grab as f64));
+            } else {
+                let caret = view.byte_at(x, y);
+                Self::place_caret(ctx, &text, caret, caret);
+                ctx.state
+                    .insert("__selecting".into(), TypedValue::Bool(true));
+            }
+            ctx.request_capture = Some(true);
+            return true;
+        }
+
+        if kind == "pointermove" && ctx.pressed {
+            let number = |key: &str| ctx.state.get(key).and_then(TypedValue::as_f64);
+            if let (Some(axis), Some(grab)) = (number("__drag_bar"), number("__drag_bar_at")) {
+                let axis = axis as usize;
+                let text = Self::current_text(ctx.props, ctx.state);
+                let bar = Self::view(ctx, &text).bar(axis);
+                if let Some(bar) = bar {
+                    Self::set_scroll(ctx, axis, bar.scroll_at([x, y][axis] - grab as f32));
+                }
+                return true;
+            }
+            if ctx.state.contains_key("__selecting") {
+                let (text, _, anchor) = Self::sync_from_props(ctx);
+                let view = Self::view(ctx, &text);
+                let caret = view.byte_at(x, y);
+                let to = view.scroll_showing(caret);
+                Self::place_caret(ctx, &text, caret, anchor);
+                // Only a pointer at the edge scrolls: the text under it stays put otherwise.
+                let r = ctx.rect;
+                if x < r.x + TextAreaView::GUTTER_W || x > r.right() - 4.0 {
+                    Self::set_scroll(ctx, 0, to[0]);
+                }
+                if y < r.y + 4.0 || y > r.bottom() - 4.0 {
+                    Self::set_scroll(ctx, 1, to[1]);
+                }
+                return true;
+            }
+        }
 
         // Hover over diagnostic underline populates `__hover_tooltip` for C3 Tooltip system (`C9`)
         if kind == "pointermove" {
             let text = Self::current_text(ctx.props, ctx.state);
-            let wrap_w = if wrap {
-                Some((ctx.rect.w - gutter_w - 24.0).max(80.0))
-            } else {
-                None
-            };
-            let visual_lines =
-                Self::build_visual_lines(&text, wrap_w, fam, size, ctx.text_measurer);
+            let view = Self::view(ctx, &text);
             let mut found_msg: Option<String> = None;
-            if y >= ctx.rect.y + 8.0 && x >= ctx.rect.x + gutter_w {
-                let vis_idx =
-                    (((y - (ctx.rect.y + 8.0) + scroll_y).max(0.0)) / line_h).floor() as usize;
-                if let Some(&(li, seg_start, seg_end, _)) = visual_lines.get(vis_idx) {
+            if y >= ctx.rect.y + TextAreaView::PAD_Y && x >= ctx.rect.x + TextAreaView::GUTTER_W {
+                if let Some(&(li, seg_start, seg_end, _)) = view.lines.get(view.row_at(y)) {
                     let seg = &text[seg_start..seg_end];
-                    let rel_x = (x - (ctx.rect.x + gutter_w + 10.0) + scroll_x).max(0.0);
-                    let rel_byte = ctx
-                        .text_measurer
-                        .byte_offset_for_x(seg, rel_x, fam, size, 400);
+                    let rel_byte = view.byte_in_line(seg, x);
                     for (ds, de, _, msg) in Self::collect_line_diagnostics(ctx.props, li, seg) {
                         if !msg.is_empty() && rel_byte >= ds && rel_byte <= de.max(ds + 1) {
                             found_msg = Some(msg);
@@ -3389,77 +3696,52 @@ impl WidgetPaintProvider for TextAreaWidget {
             return false;
         }
 
-        if button == PointerButton::Left && kind == "pointerdown" {
-            let (text, _, _) = Self::sync_from_props(ctx);
-            let wrap_w = if wrap {
-                Some((ctx.rect.w - gutter_w - 24.0).max(80.0))
-            } else {
-                None
-            };
-            let visual_lines =
-                Self::build_visual_lines(&text, wrap_w, fam, size, ctx.text_measurer);
-            let vis_idx =
-                (((y - (ctx.rect.y + 8.0) + scroll_y).max(0.0)) / line_h).floor() as usize;
-            let vis_idx = vis_idx.min(visual_lines.len().saturating_sub(1));
-            let (_, seg_start, seg_end, _) = visual_lines[vis_idx];
-            let seg = &text[seg_start..seg_end];
-            let rel_x = (x - (ctx.rect.x + gutter_w + 10.0) + scroll_x).max(0.0);
-            let rel_byte = ctx
-                .text_measurer
-                .byte_offset_for_x(seg, rel_x, fam, size, 400);
-            let byte_idx = (seg_start + rel_byte).min(text.len());
-            let (ln, col) = Self::line_col_for_byte(&text, byte_idx);
-            let ck = Self::caret_key(ctx.props);
-            let ak = Self::anchor_key(ctx.props);
-            ctx.state.insert(ck, TypedValue::Int(byte_idx as i64));
-            ctx.state.insert(ak, TypedValue::Int(byte_idx as i64));
-            ctx.state
-                .insert("caret".into(), TypedValue::Int(byte_idx as i64));
-            ctx.state
-                .insert("sel_anchor".into(), TypedValue::Int(byte_idx as i64));
-            ctx.state
-                .insert("cursor_line".into(), TypedValue::Int((ln + 1) as i64));
-            ctx.state
-                .insert("cursor_col".into(), TypedValue::Int((col + 1) as i64));
-            ctx.dirty_paint = true;
-            return true;
+        let released = kind == "pointerup" && button == PointerButton::Left;
+        if released || kind == "pointercancel" {
+            for key in ["__selecting", "__drag_bar", "__drag_bar_at"] {
+                ctx.state.shift_remove(key);
+            }
         }
-        button == PointerButton::Left && kind == "pointerup"
+        released
+    }
+
+    fn owns_left_drag(&self) -> bool {
+        true
+    }
+
+    fn reset_edit_state(
+        &self,
+        props: &IndexMap<String, TypedValue>,
+        state: &mut IndexMap<String, TypedValue>,
+    ) {
+        for key in [
+            Self::undo_key(props),
+            Self::redo_key(props),
+            Self::caret_key(props),
+            Self::anchor_key(props),
+            Self::scroll_key(props),
+            Self::scroll_x_key(props),
+        ] {
+            state.shift_remove(&key);
+        }
+        for key in ["caret", "sel_anchor", "scroll_y", "scroll_x", "__selecting"] {
+            state.shift_remove(key);
+        }
     }
 
     fn on_wheel(&self, ctx: &mut WidgetEventCtx<'_>, dx: f32, dy: f32) -> bool {
-        let wrap = prop_bool(ctx.props, "word_wrap")
-            .or_else(|| prop_bool(ctx.props, "wrap"))
-            .unwrap_or(false);
-        let sk = Self::scroll_key(ctx.props);
-        let skx = Self::scroll_x_key(ctx.props);
-        let (eff_dx, eff_dy) = if !wrap && ctx.modifiers.shift && dx.abs() < 1e-4 {
+        let text = Self::current_text(ctx.props, ctx.state);
+        let view = Self::view(ctx, &text);
+        let (eff_dx, eff_dy) = if !view.wrap && ctx.modifiers.shift && dx.abs() < 1e-4 {
             (dy, 0.0)
         } else {
             (dx, dy)
         };
-        if eff_dy.abs() > 1e-4 {
-            let cur = ctx
-                .state
-                .get(&sk)
-                .or_else(|| ctx.state.get("scroll_y"))
-                .and_then(TypedValue::as_f64)
-                .unwrap_or(0.0);
-            let next = (cur - eff_dy as f64).max(0.0);
-            ctx.state.insert(sk, TypedValue::Float(next));
-            ctx.state.insert("scroll_y".into(), TypedValue::Float(next));
-        }
-        if !wrap && eff_dx.abs() > 1e-4 {
-            let cur_x = ctx
-                .state
-                .get(&skx)
-                .or_else(|| ctx.state.get("scroll_x"))
-                .and_then(TypedValue::as_f64)
-                .unwrap_or(0.0);
-            let next_x = (cur_x - eff_dx as f64).max(0.0);
-            ctx.state.insert(skx, TypedValue::Float(next_x));
-            ctx.state
-                .insert("scroll_x".into(), TypedValue::Float(next_x));
+        for (axis, by) in [(1, eff_dy), (0, eff_dx)] {
+            if by.abs() > 1e-4 {
+                let to = (view.scroll[axis] - by).min(view.max_scroll(axis)).max(0.0);
+                Self::set_scroll(ctx, axis, to);
+            }
         }
         ctx.dirty_paint = true;
         true
@@ -4361,6 +4643,7 @@ impl WidgetPaintProvider for ScrollViewWidget {
                 }
                 false
             }
+            "pointerup" if button != PointerButton::Left => false,
             "pointerup" | "pointercancel" => {
                 if ctx.state.shift_remove("drag_sb").is_some() {
                     ctx.request_capture = Some(false);
@@ -5135,6 +5418,9 @@ impl WidgetPaintProvider for TreeViewWidget {
 
         if kind != "pointerup" {
             return kind == "pointerdown";
+        }
+        if button != PointerButton::Left && ctx.state.contains_key("drag_row_id") {
+            return false;
         }
 
         // Complete internal tree reparent / reorder if active (`C2`)
@@ -10220,6 +10506,7 @@ impl WidgetPaintProvider for DockWidget {
                 }
                 false
             }
+            "pointerup" if button != PointerButton::Left => false,
             "pointerup" => {
                 ctx.request_capture = Some(false);
                 if ctx.state.shift_remove("drag_float_move").is_some()
@@ -10888,6 +11175,7 @@ impl WidgetPaintProvider for SplitterWidget {
                 ctx.dirty_paint = true;
                 true
             }
+            "pointerup" if button != PointerButton::Left => false,
             "pointerup" => {
                 ctx.request_capture = Some(false);
                 ctx.emit_node_action();
@@ -11598,6 +11886,7 @@ impl WidgetPaintProvider for FloatingWindowWidget {
                 }
                 false
             }
+            "pointerup" if button != PointerButton::Left => false,
             "pointerup" => {
                 ctx.request_capture = Some(false);
                 if ctx.state.shift_remove("pending_close").is_some() {

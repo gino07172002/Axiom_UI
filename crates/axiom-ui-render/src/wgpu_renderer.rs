@@ -7,8 +7,8 @@
 
 use crate::cpu_ref::{shape_coverage, CpuImage};
 use crate::tessellate::{
-    color_to_profile_rgba, tessellate_arc_stroke, tessellate_gradient_fill,
-    tessellate_polyline_stroke, tessellate_shape_fill, UiVertex,
+    color_to_profile_rgba, tessellate_arc_stroke_aa, tessellate_geometry, tessellate_line_aa,
+    tessellate_shape_fill, UiVertex,
 };
 use crate::text::FontSystem;
 use axiom_ui_core::{
@@ -2083,6 +2083,9 @@ impl AxiomWgpuRenderer {
                 DisplayCmd::Clip {
                     shape, children, ..
                 } => {
+                    if shape.is_empty() {
+                        continue;
+                    }
                     let bounds = world.transform_rect_bounds(shape.bounds());
                     let next_sc = intersect_scissor(scissor, bounds, size_px);
                     self.collect_fast_batch_cmds(
@@ -2094,70 +2097,20 @@ impl AxiomWgpuRenderer {
                     fill,
                     stroke,
                     shadow,
-                    ..
+                    antialias,
                 } => {
                     let idx_start = self.scratch_indices.len() as u32;
-                    if let Some(sh) = shadow {
-                        if sh.blur > 0.0 && sh.color.a > 0 {
-                            let rings = 3usize;
-                            for r in (1..=rings).rev() {
-                                let frac = r as f32 / rings as f32;
-                                let expand = sh.blur * 0.45 * frac;
-                                let alpha = ((sh.color.a as f32) * (0.28 / rings as f32))
-                                    .round()
-                                    .clamp(1.0, 255.0)
-                                    as u8;
-                                let sh_col = Color::rgba(sh.color.r, sh.color.g, sh.color.b, alpha);
-                                let sh_shape = expand_shape_for_shadow(shape, expand);
-                                let sh_xform =
-                                    world.compose(Affine2D::translate(sh.offset_x, sh.offset_y));
-                                tessellate_shape_fill(
-                                    &sh_shape,
-                                    sh_xform,
-                                    sh_col,
-                                    profile,
-                                    &mut self.scratch_verts,
-                                    &mut self.scratch_indices,
-                                );
-                            }
-                        }
-                    }
-                    if let Some(f) = fill {
-                        match f {
-                            PaintFill::Solid(c) => tessellate_shape_fill(
-                                shape,
-                                world,
-                                *c,
-                                profile,
-                                &mut self.scratch_verts,
-                                &mut self.scratch_indices,
-                            ),
-                            PaintFill::LinearGradient { rect, gradient } => {
-                                tessellate_gradient_fill(
-                                    shape,
-                                    *rect,
-                                    gradient,
-                                    world,
-                                    profile,
-                                    &mut self.scratch_verts,
-                                    &mut self.scratch_indices,
-                                );
-                            }
-                        }
-                    }
-                    if let Some(st) = stroke {
-                        let pts = shape.to_polygon_points(48);
-                        tessellate_polyline_stroke(
-                            &pts,
-                            true,
-                            st.width,
-                            world,
-                            st.color,
-                            profile,
-                            &mut self.scratch_verts,
-                            &mut self.scratch_indices,
-                        );
-                    }
+                    tessellate_geometry(
+                        shape,
+                        fill.as_ref(),
+                        stroke.as_ref(),
+                        shadow.as_ref(),
+                        *antialias,
+                        world,
+                        profile,
+                        &mut self.scratch_verts,
+                        &mut self.scratch_indices,
+                    );
                     let idx_end = self.scratch_indices.len() as u32;
                     record_range(
                         &mut self.cached_ops,
@@ -2175,7 +2128,7 @@ impl AxiomWgpuRenderer {
                     stroke,
                 } => {
                     let idx_start = self.scratch_indices.len() as u32;
-                    tessellate_arc_stroke(
+                    tessellate_arc_stroke_aa(
                         *cx,
                         *cy,
                         *r,
@@ -2204,9 +2157,9 @@ impl AxiomWgpuRenderer {
                     stroke,
                 } => {
                     let idx_start = self.scratch_indices.len() as u32;
-                    tessellate_polyline_stroke(
-                        &[[*x1, *y1], [*x2, *y2]],
-                        false,
+                    tessellate_line_aa(
+                        [*x1, *y1],
+                        [*x2, *y2],
                         stroke.width,
                         world,
                         stroke.color,
@@ -2720,6 +2673,7 @@ impl AxiomWgpuRenderer {
                         stats,
                     )?;
                 }
+                DisplayCmd::Clip { shape, .. } if shape.is_empty() => {}
                 DisplayCmd::Clip {
                     shape,
                     rule,
@@ -2826,7 +2780,7 @@ impl AxiomWgpuRenderer {
                     fill,
                     stroke,
                     shadow,
-                    ..
+                    antialias,
                 } => {
                     // Flush pending glyphs first to strictly preserve paint order!
                     if !glyph_indices.is_empty() {
@@ -2843,70 +2797,17 @@ impl AxiomWgpuRenderer {
                             self.glyph_atlas.page_bind_group(current_glyph_page),
                         );
                     }
-                    // Soft multi-ring shadow approximation on GPU (does not expand hit geometry)
-                    if let Some(sh) = shadow {
-                        if sh.blur > 0.0 && sh.color.a > 0 {
-                            let rings = 3usize;
-                            for r in (1..=rings).rev() {
-                                let frac = r as f32 / rings as f32;
-                                let expand = sh.blur * 0.45 * frac;
-                                let alpha = ((sh.color.a as f32) * (0.28 / rings as f32))
-                                    .round()
-                                    .clamp(1.0, 255.0)
-                                    as u8;
-                                let sh_col = Color::rgba(sh.color.r, sh.color.g, sh.color.b, alpha);
-                                let sh_shape = expand_shape_for_shadow(shape, expand);
-                                let sh_xform =
-                                    world.compose(Affine2D::translate(sh.offset_x, sh.offset_y));
-                                tessellate_shape_fill(
-                                    &sh_shape,
-                                    sh_xform,
-                                    sh_col,
-                                    profile,
-                                    &mut solid_verts,
-                                    &mut solid_indices,
-                                );
-                            }
-                        }
-                    }
-                    if let Some(f) = fill {
-                        match f {
-                            PaintFill::Solid(c) => {
-                                tessellate_shape_fill(
-                                    shape,
-                                    world,
-                                    *c,
-                                    profile,
-                                    &mut solid_verts,
-                                    &mut solid_indices,
-                                );
-                            }
-                            PaintFill::LinearGradient { rect, gradient } => {
-                                tessellate_gradient_fill(
-                                    shape,
-                                    *rect,
-                                    gradient,
-                                    world,
-                                    profile,
-                                    &mut solid_verts,
-                                    &mut solid_indices,
-                                );
-                            }
-                        }
-                    }
-                    if let Some(st) = stroke {
-                        let pts = shape.to_polygon_points(48);
-                        tessellate_polyline_stroke(
-                            &pts,
-                            true,
-                            st.width,
-                            world,
-                            st.color,
-                            profile,
-                            &mut solid_verts,
-                            &mut solid_indices,
-                        );
-                    }
+                    tessellate_geometry(
+                        shape,
+                        fill.as_ref(),
+                        stroke.as_ref(),
+                        shadow.as_ref(),
+                        *antialias,
+                        world,
+                        profile,
+                        &mut solid_verts,
+                        &mut solid_indices,
+                    );
                 }
                 DisplayCmd::DrawArc {
                     cx,
@@ -2930,7 +2831,7 @@ impl AxiomWgpuRenderer {
                             self.glyph_atlas.page_bind_group(current_glyph_page),
                         );
                     }
-                    tessellate_arc_stroke(
+                    tessellate_arc_stroke_aa(
                         *cx,
                         *cy,
                         *r,
@@ -2965,9 +2866,9 @@ impl AxiomWgpuRenderer {
                             self.glyph_atlas.page_bind_group(current_glyph_page),
                         );
                     }
-                    tessellate_polyline_stroke(
-                        &[[*x1, *y1], [*x2, *y2]],
-                        false,
+                    tessellate_line_aa(
+                        [*x1, *y1],
+                        [*x2, *y2],
                         stroke.width,
                         world,
                         stroke.color,
@@ -3182,6 +3083,7 @@ impl AxiomWgpuRenderer {
                         stats,
                     );
                 }
+                DisplayCmd::DrawMaterial { shape, .. } if shape.is_empty() => {}
                 DisplayCmd::DrawMaterial {
                     shape,
                     material_id,
@@ -4009,6 +3911,9 @@ fn can_use_fast_batch(cmds: &[DisplayCmd], world: Affine2D) -> bool {
             DisplayCmd::Clip {
                 shape, children, ..
             } => {
+                if shape.is_empty() {
+                    continue;
+                }
                 let axis_rect = matches!(shape, Shape::Rect { radius, .. } if *radius <= 0.01)
                     && world.0[1].abs() < 1e-5
                     && world.0[2].abs() < 1e-5;
@@ -4193,53 +4098,4 @@ fn intersect_scissor(cur: [u32; 4], r: Rect, size_px: [u32; 2]) -> [u32; 4] {
         .min(size_px[1] as i32)
         .max(y0 as i32) as u32;
     [x0, y0, x1 - x0, y1 - y0]
-}
-
-fn expand_shape_for_shadow(shape: &Shape, expand: f32) -> Shape {
-    match shape {
-        Shape::Rect { x, y, w, h, radius } => Shape::Rect {
-            x: x - expand,
-            y: y - expand,
-            w: w + expand * 2.0,
-            h: h + expand * 2.0,
-            radius: radius + expand * 0.5,
-        },
-        Shape::Circle { x, y, r } => Shape::Circle {
-            x: *x,
-            y: *y,
-            r: r + expand,
-        },
-        Shape::Polygon { points } => {
-            if points.is_empty() {
-                return shape.clone();
-            }
-            let cx = points.iter().map(|p| p[0]).sum::<f32>() / points.len() as f32;
-            let cy = points.iter().map(|p| p[1]).sum::<f32>() / points.len() as f32;
-            let expanded = points
-                .iter()
-                .map(|p| {
-                    let dx = p[0] - cx;
-                    let dy = p[1] - cy;
-                    let len = dx.hypot(dy).max(1e-4);
-                    [p[0] + dx / len * expand, p[1] + dy / len * expand]
-                })
-                .collect();
-            Shape::Polygon { points: expanded }
-        }
-        Shape::Sector {
-            cx,
-            cy,
-            outer_r,
-            inner_r,
-            start_deg,
-            end_deg,
-        } => Shape::Sector {
-            cx: *cx,
-            cy: *cy,
-            outer_r: outer_r + expand,
-            inner_r: (*inner_r - expand).max(0.0),
-            start_deg: *start_deg,
-            end_deg: *end_deg,
-        },
-    }
 }

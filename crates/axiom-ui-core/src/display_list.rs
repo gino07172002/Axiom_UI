@@ -351,10 +351,10 @@ fn validate_cmds(cmds: &[DisplayCmd], depth: usize) -> Result<(), UiError> {
                     ));
                 }
                 if let Some(b) = bounds {
-                    if !b.is_positive() {
+                    if !b.is_valid() {
                         return Err(UiError::code(
                             "invalid_bounds",
-                            "layer bounds must be positive",
+                            "layer bounds must not be negative",
                         ));
                     }
                 }
@@ -394,10 +394,10 @@ fn validate_cmds(cmds: &[DisplayCmd], depth: usize) -> Result<(), UiError> {
                     .validate()
                     .map_err(|e| UiError::code("invalid_shape", e))?;
                 if let Some(PaintFill::LinearGradient { rect, gradient }) = fill {
-                    if !rect.is_positive() {
+                    if !rect.is_valid() {
                         return Err(UiError::code(
                             "invalid_gradient",
-                            "gradient rect must be positive",
+                            "gradient rect must not be negative",
                         ));
                     }
                     gradient
@@ -433,7 +433,7 @@ fn validate_cmds(cmds: &[DisplayCmd], depth: usize) -> Result<(), UiError> {
                 if ![cx, cy, r, start_deg, end_deg, &stroke.width]
                     .iter()
                     .all(|v| v.is_finite())
-                    || *r <= 0.0
+                    || *r < 0.0
                     || stroke.width < 0.0
                 {
                     return Err(UiError::code("invalid_arc", "invalid arc parameters"));
@@ -482,10 +482,10 @@ fn validate_cmds(cmds: &[DisplayCmd], depth: usize) -> Result<(), UiError> {
                 if !texture.is_valid() {
                     return Err(UiError::code("invalid_resource", "invalid texture handle"));
                 }
-                if !src_rect.is_positive() || !dst_rect.is_positive() {
+                if !src_rect.is_valid() || !dst_rect.is_valid() {
                     return Err(UiError::code(
                         "invalid_rect",
-                        "image src/dst rects must be positive",
+                        "image src/dst rects must not be negative",
                     ));
                 }
             }
@@ -530,10 +530,10 @@ fn validate_cmds(cmds: &[DisplayCmd], depth: usize) -> Result<(), UiError> {
                         "invalid external surface handle",
                     ));
                 }
-                if !src_rect.is_positive() || !dst_rect.is_positive() {
+                if !src_rect.is_valid() || !dst_rect.is_valid() {
                     return Err(UiError::code(
                         "invalid_rect",
-                        "external surface src/dst rects must be positive",
+                        "external surface src/dst rects must not be negative",
                     ));
                 }
             }

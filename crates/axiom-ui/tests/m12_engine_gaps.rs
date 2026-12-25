@@ -1,0 +1,834 @@
+//! Regression suite for the first batch of gaps found while moving the Axiom editor onto Axiom UI
+//! (`G-89`, `G-91`..`G-96`, `G-120`..`G-122`).
+
+use axiom_ui::{
+    App, DisplayCmd, FontSystem, HeadlessApp, KeyModifiers, PointerButton, Rect, UiKeyEvent,
+};
+use axiom_ui_core::TextMeasurer;
+use axiom_ui_render::CpuReferenceRenderer;
+
+fn down(app: &mut HeadlessApp, button: PointerButton, x: f32, y: f32) {
+    app.session
+        .pointer_event(1, "pointerdown", button, x, y)
+        .expect("pointerdown");
+}
+
+fn up(app: &mut HeadlessApp, button: PointerButton, x: f32, y: f32) {
+    app.session
+        .pointer_event(1, "pointerup", button, x, y)
+        .expect("pointerup");
+}
+
+fn mv(app: &mut HeadlessApp, x: f32, y: f32) {
+    app.session
+        .pointer_event(1, "pointermove", PointerButton::None, x, y)
+        .expect("pointermove");
+}
+
+fn copied(app: &mut HeadlessApp) -> Option<String> {
+    app.shortcut("Ctrl+C").expect("copy").clipboard_write
+}
+
+fn caret_x(app: &HeadlessApp, text: &str, byte: usize) -> f32 {
+    let fonts: &FontSystem = app.session.fonts.as_ref();
+    fonts.cursor_x_for_byte(text, byte, "sans", 13.0, 400)
+}
+
+/// Vertical accent caret line drawn by a focused `Input` / `TextArea`, if it is inside its clip.
+fn caret_lines(cmds: &[DisplayCmd], clip: Option<Rect>, out: &mut Vec<(Rect, bool)>) {
+    for c in cmds {
+        match c {
+            DisplayCmd::Clip {
+                shape, children, ..
+            } => caret_lines(children, Some(shape.bounds()), out),
+            DisplayCmd::Group { children, .. } | DisplayCmd::Layer { children, .. } => {
+                caret_lines(children, clip, out)
+            }
+            DisplayCmd::DrawLine {
+                x1,
+                y1,
+                x2,
+                y2,
+                stroke,
+            } if x1 == x2 && (stroke.width - 1.5).abs() < 0.01 => {
+                let line = Rect::new(*x1, *y1, 0.0, y2 - y1);
+                let seen = clip.is_some_and(|c| {
+                    line.x >= c.x
+                        && line.x <= c.right()
+                        && line.y >= c.y
+                        && line.bottom() <= c.bottom()
+                });
+                out.push((line, seen));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn caret_seen(app: &mut HeadlessApp, w: f32, h: f32) -> bool {
+    let dl = app.frame(w, h).expect("frame");
+    let mut lines = Vec::new();
+    caret_lines(&dl.commands, None, &mut lines);
+    assert_eq!(lines.len(), 1, "exactly one caret expected: {lines:?}");
+    lines[0].1
+}
+
+// ---------------------------------------------------------------------------------------------
+// G-89: only the button that took the capture ends it
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn g89_another_button_does_not_end_a_drag() {
+    let aul = r#"
+use Studio
+Column #root pad=10:
+  Slider #s <-> v min=0 max=100 w=300 h=30
+"#;
+    let mut app = App::new()
+        .load_aul(aul)
+        .state("v", 0.0)
+        .into_headless()
+        .expect("headless");
+    app.frame(400.0, 200.0).expect("frame");
+    let r = app.layout_rect("s").expect("slider");
+    let y = r.y + r.h * 0.5;
+    down(&mut app, PointerButton::Left, r.x + 40.0, y);
+    mv(&mut app, r.x + 80.0, y);
+    let before = app.state_f64("v").expect("v");
+    down(&mut app, PointerButton::Right, r.x + 80.0, y);
+    up(&mut app, PointerButton::Right, r.x + 80.0, y);
+    // Outside the slider: only a capture that is still held routes this move to it.
+    mv(&mut app, r.x + 160.0, y + 90.0);
+    let during = app.state_f64("v").expect("v");
+    assert!(during > before + 5.0, "drag went on: {before} -> {during}");
+    up(&mut app, PointerButton::Left, r.x + 160.0, y + 90.0);
+    mv(&mut app, r.x + 220.0, y);
+    assert_eq!(app.state_f64("v"), Some(during), "the left release ends it");
+}
+
+#[test]
+fn g89_a_release_that_names_no_button_ends_everything() {
+    let aul = "use Studio\nColumn #root pad=10:\n  Slider #s <-> v min=0 max=100 w=300 h=30";
+    let mut app = App::new()
+        .load_aul(aul)
+        .state("v", 0.0)
+        .into_headless()
+        .expect("headless");
+    app.frame(400.0, 200.0).expect("frame");
+    let id = app.session.engine.instance_id_by_author("s").expect("id");
+    down(&mut app, PointerButton::Left, 60.0, 25.0);
+    assert!(app.session.engine.pressed.contains(&id));
+    up(&mut app, PointerButton::None, 60.0, 25.0);
+    assert!(app.session.engine.pressed.is_empty());
+    assert_eq!(app.session.engine.instances.capture_owner(1, 1), None);
+    let v = app.state_f64("v");
+    mv(&mut app, 160.0, 25.0);
+    assert_eq!(app.state_f64("v"), v);
+}
+
+#[test]
+fn g89_another_button_does_not_end_a_scroll_bar_drag_or_a_drop() {
+    let aul = r#"
+use Studio
+Row #root:
+  ScrollView #list w=200 h=100:
+    Column #tall w=150 h=900
+  Panel #card hit draggable=true drag_kind="card" drag_payload="c1" w=80 h=60
+  Panel #slot hit drop_target=true drop_accept="card" w=80 h=60
+"#;
+    let mut app = App::new().load_aul(aul).into_headless().expect("headless");
+    app.frame(500.0, 200.0).expect("frame");
+    let r = app.layout_rect("list").expect("list");
+    down(&mut app, PointerButton::Left, r.right() - 4.0, r.y + 10.0);
+    mv(&mut app, r.right() - 4.0, r.y + 20.0);
+    down(&mut app, PointerButton::Right, r.right() - 4.0, r.y + 20.0);
+    up(&mut app, PointerButton::Right, r.right() - 4.0, r.y + 20.0);
+    mv(&mut app, r.right() + 150.0, r.y + 60.0);
+    let (_, sy) = app.scroll_offset("list").expect("offset");
+    assert!(sy > 300.0, "the bar is still held: {sy}");
+    up(&mut app, PointerButton::Left, r.right() + 150.0, r.y + 60.0);
+
+    let c = app.layout_rect("card").expect("card");
+    let s = app.layout_rect("slot").expect("slot");
+    down(&mut app, PointerButton::Left, c.x + 10.0, c.y + 10.0);
+    mv(&mut app, c.x + 30.0, c.y + 10.0);
+    assert!(app.active_drag().is_some());
+    down(&mut app, PointerButton::Right, c.x + 30.0, c.y + 10.0);
+    up(&mut app, PointerButton::Right, c.x + 30.0, c.y + 10.0);
+    assert!(app.active_drag().is_some(), "still dragging the card");
+    mv(&mut app, s.x + 10.0, s.y + 10.0);
+    let out = app
+        .session
+        .pointer_event(1, "pointerup", PointerButton::Left, s.x + 10.0, s.y + 10.0)
+        .expect("drop");
+    assert!(out.drag_drop_events.iter().any(
+        |e| matches!(e, axiom_ui::DragDropEvent::Drop { target_id, .. } if target_id == "slot")
+    ));
+    assert!(app.active_drag().is_none());
+}
+
+// ---------------------------------------------------------------------------------------------
+// G-91: wrapped text is measured with the width its column gets
+// ---------------------------------------------------------------------------------------------
+
+const LONG: &str = "The base revision of this proposal is older than the live revision, so it has to be checked again before it can be applied.";
+
+#[test]
+fn g91_wrapped_text_in_side_by_side_columns_keeps_its_height() {
+    for (kind, open) in [("Row #r fill", "fill"), ("Grid #r cols=2 fill", "")] {
+        let aul = format!(
+            r#"
+use Studio
+Column #root:
+  {kind}:
+    Column #left {open}:
+      Text "left"
+    Column #right {open}:
+      Text #warn "{LONG}" wrap=true
+      Text #next "next"
+"#
+        );
+        let mut app = App::new().load_aul(aul).into_headless().expect("headless");
+        app.frame(900.0, 400.0).expect("frame");
+        let col = app.layout_rect("right").expect("right");
+        let warn = app.layout_rect("warn").expect("warn");
+        let next = app.layout_rect("next").expect("next");
+        let fonts: &FontSystem = app.session.fonts.as_ref();
+        let (_, one) = fonts.measure_text("x", "sans", 14.0, None);
+        assert!(col.w < 460.0, "{kind}: half the row: {col:?}");
+        assert!(
+            warn.h > one * 1.7,
+            "{kind}: two lines need two lines of height: {warn:?} (one line {one})"
+        );
+        assert!(
+            next.y >= warn.bottom() - 0.01,
+            "{kind}: {next:?} is under {warn:?}"
+        );
+    }
+}
+
+#[test]
+fn g91_a_row_grows_with_the_wrapped_text_inside_it() {
+    let aul = format!(
+        r#"
+use Studio
+Column #root:
+  Row #r:
+    Column #left fill:
+      Text "left"
+    Column #right fill:
+      Text #warn "{LONG}" wrap=true
+  Text #below "below"
+"#
+    );
+    let mut app = App::new().load_aul(aul).into_headless().expect("headless");
+    for w in [900.0, 600.0, 1600.0, 900.0] {
+        app.frame(w, 400.0).expect("frame");
+        let row = app.layout_rect("r").expect("row");
+        let warn = app.layout_rect("warn").expect("warn");
+        let below = app.layout_rect("below").expect("below");
+        assert!(
+            row.bottom() + 0.01 >= warn.bottom(),
+            "{w}: {row:?} {warn:?}"
+        );
+        assert!(below.y + 0.01 >= warn.bottom(), "{w}: {below:?} {warn:?}");
+        let fonts: &FontSystem = app.session.fonts.as_ref();
+        let (_, one) = fonts.measure_text("x", "sans", 14.0, None);
+        let lines = (warn.h / one).round();
+        let expected = match w as u32 {
+            600 => 3.0..=4.0,
+            900 => 2.0..=2.0,
+            _ => 1.0..=2.0,
+        };
+        assert!(expected.contains(&lines), "{w}: {lines} lines");
+    }
+}
+
+#[test]
+fn g91_text_cut_off_with_an_ellipsis_stays_one_line_high() {
+    let aul = format!(
+        "use Studio\nColumn #root:\n  Row #r fill:\n    Column #a fill:\n      Text #cut \"{LONG}\" truncate=true\n    Column #b fill:\n      Text \"b\""
+    );
+    let mut app = App::new().load_aul(aul).into_headless().expect("headless");
+    app.frame(300.0, 200.0).expect("frame");
+    let cut = app.layout_rect("cut").expect("cut");
+    let fonts: &FontSystem = app.session.fonts.as_ref();
+    let (_, one) = fonts.measure_text("x", "sans", 14.0, None);
+    assert!(cut.h < one * 1.5, "{cut:?}");
+    assert!(cut.w <= 150.5, "{cut:?}");
+}
+
+#[test]
+fn a_number_of_columns_makes_that_many_columns() {
+    let aul = "use Studio\nGrid #g cols=3 gap=10 w=320 h=100:\n  Box #a h=20\n  Box #b h=20\n  Box #c h=20\n  Box #d h=20";
+    let mut app = App::new().load_aul(aul).into_headless().expect("headless");
+    app.frame(320.0, 100.0).expect("frame");
+    let at = |id: &str| {
+        let r = app.layout_rect(id).expect("rect");
+        (r.x, r.y, r.w)
+    };
+    assert_eq!(at("a"), (0.0, 0.0, 100.0));
+    assert_eq!(at("b"), (110.0, 0.0, 100.0));
+    assert_eq!(at("c"), (220.0, 0.0, 100.0));
+    assert_eq!(at("d"), (0.0, 30.0, 100.0));
+}
+
+// ---------------------------------------------------------------------------------------------
+// G-92: a field that edits something else forgets its history
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn g92_a_reset_field_cannot_undo_into_the_previous_text() {
+    for kind in ["Input", "TextArea", "TextArea doc_id=\"one\""] {
+        let (kind, props) = kind.split_once(' ').unwrap_or((kind, ""));
+        let aul = format!("use Studio\nColumn #root:\n  {kind} #f <-> v w=200 h=60 {props}");
+        let mut app = App::new()
+            .load_aul(aul)
+            .state("v", "first")
+            .into_headless()
+            .expect("headless");
+        app.frame(300.0, 100.0).expect("frame");
+        app.click(150.0, 15.0).expect("focus");
+        app.type_text("!").expect("type");
+        app.press_key("Home").expect("home");
+        app.set_state("v", "second");
+        assert!(app.reset_edit_state("f").expect("reset"));
+        app.shortcut("Ctrl+Z").expect("undo");
+        assert_eq!(app.state_str("v"), Some("second"), "{kind} {props}");
+        // The caret is not where it was in the other text, and new edits can be undone.
+        app.type_text("?").expect("type");
+        assert_eq!(app.state_str("v"), Some("second?"), "{kind} {props}");
+        app.shortcut("Ctrl+Z").expect("undo");
+        assert_eq!(app.state_str("v"), Some("second"), "{kind} {props}");
+        assert!(!app.reset_edit_state("nothing").expect("no such widget"));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// G-93: a wheel turn that a leaf on top of a list does not use reaches the list
+// ---------------------------------------------------------------------------------------------
+
+fn wheel_aul(on_top: &str) -> String {
+    format!(
+        r#"
+use Studio
+Overlay #root w=300 h=200:
+  ScrollView #list w=300 h=200:
+    Column #tall w=250 h=900
+{on_top}
+"#
+    )
+}
+
+#[test]
+fn g93_the_wheel_goes_through_a_leaf_that_does_not_use_it() {
+    let mut app = App::new()
+        .load_aul(wheel_aul(
+            "  Input #edit w=120 h=30\n  Text #tag \"x\" bg=#203040 w=40 h=20",
+        ))
+        .into_headless()
+        .expect("headless");
+    app.frame(300.0, 200.0).expect("frame");
+    app.wheel(20.0, 10.0, 0.0, -50.0).expect("wheel");
+    assert_eq!(app.scroll_offset("list"), Some((0.0, 50.0)));
+}
+
+#[test]
+fn g93_containers_and_open_drop_downs_keep_the_wheel() {
+    for top in [
+        "  Panel #dialog hit w=120 h=100:\n    Input #edit w=100 h=30",
+        "  Box #scrim hit bg=#00000080 w=300 h=200",
+        "  ComboBox #edit options=\"a|b|c\" w=120 h=30",
+    ] {
+        let mut app = App::new()
+            .load_aul(wheel_aul(top))
+            .into_headless()
+            .expect("headless");
+        app.frame(300.0, 200.0).expect("frame");
+        let combo = top.contains("ComboBox");
+        let y = if combo {
+            app.click(20.0, 15.0).expect("open");
+            app.frame(300.0, 200.0).expect("frame");
+            45.0
+        } else {
+            10.0
+        };
+        app.wheel(20.0, y, 0.0, -50.0).expect("wheel");
+        assert_eq!(app.scroll_offset("list"), Some((0.0, 0.0)), "{top}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// G-94: no room is not an error
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn g94_a_part_without_room_leaves_the_rest_of_the_interface_alone() {
+    let aul = r#"
+use Studio
+Column #root:
+  Row #bar h=40:
+    Button #ok "OK"
+  ScrollView #list fill:
+    Text "row"
+  Overlay #over fill clip=true:
+    Input #edit w=100 h=30
+"#;
+    let mut app = App::new().load_aul(aul).into_headless().expect("headless");
+    for h in [40.0, 40.5, 41.0, 12.0, 300.0, 40.0] {
+        let dl = app
+            .frame(200.0, h)
+            .unwrap_or_else(|e| panic!("height {h}: {e}"));
+        assert!(!dl.commands.is_empty());
+    }
+    assert_eq!(app.layout_rect("list").map(|r| r.h), Some(0.0));
+    let dl = app.frame(200.0, 40.0).expect("frame");
+    CpuReferenceRenderer::new(app.session.fonts.as_ref())
+        .render(&dl)
+        .expect("cpu");
+}
+
+/// Every built-in kind paints without an error in any room, down to none at all.
+#[test]
+fn g94_every_kind_can_be_squeezed_to_nothing() {
+    let app = App::new()
+        .load_aul("use Studio\nColumn #root")
+        .into_headless()
+        .expect("headless");
+    let kinds: Vec<_> = app
+        .session
+        .engine
+        .catalog
+        .all_node_kinds()
+        .cloned()
+        .collect();
+    assert!(kinds.len() > 40);
+    let mut failed = Vec::new();
+    for kind in kinds {
+        let aul = format!(
+            "use Studio\nColumn #root:\n  Box #host w=@b.w h=@b.h:\n    {} #it w=@b.w h=@b.h",
+            kind.kind
+        );
+        let Ok(mut app) = App::new()
+            .load_aul(aul)
+            .state("b.w", 100.0)
+            .state("b.h", 100.0)
+            .into_headless()
+        else {
+            continue;
+        };
+        for (w, h) in [
+            (100.0, 100.0),
+            (0.0, 100.0),
+            (100.0, 0.0),
+            (0.0, 0.0),
+            (1.0, 1.0),
+            (3.0, 60.0),
+            (60.0, 3.0),
+            (9.0, 9.0),
+        ] {
+            app.set_state("b.w", w);
+            app.set_state("b.h", h);
+            if let Err(e) = app.frame(300.0, 300.0) {
+                failed.push(format!("{} at {w}x{h}: {e}", kind.kind));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// G-95 / G-96: selecting with the mouse in `Input`, and text longer than the field
+// ---------------------------------------------------------------------------------------------
+
+fn input_app(value: &str, w: u32) -> HeadlessApp {
+    let aul = format!("use Studio\nColumn #root pad=10:\n  Input #f <-> v w={w} h=30");
+    let mut app = App::new()
+        .load_aul(aul)
+        .state("v", value)
+        .into_headless()
+        .expect("headless");
+    app.frame(500.0, 200.0).expect("frame");
+    app
+}
+
+#[test]
+fn g95_dragging_selects_text_in_an_input() {
+    let text = "hello world";
+    let mut app = input_app(text, 220);
+    let r = app.layout_rect("f").expect("f");
+    let x = |b: usize, app: &HeadlessApp| r.x + 8.0 + caret_x(app, text, b);
+    let (w, end, early) = (x(6, &app), x(text.len(), &app), x(2, &app));
+    let y = r.y + 15.0;
+    // Hovering without a button selects nothing.
+    mv(&mut app, w, y);
+    mv(&mut app, end, y);
+    down(&mut app, PointerButton::Left, w, y);
+    mv(&mut app, w + 12.0, y);
+    app.frame(500.0, 200.0).expect("a frame between two moves");
+    // The pointer may leave the field before the release.
+    mv(&mut app, end + 60.0, y + 70.0);
+    up(&mut app, PointerButton::Left, end + 60.0, y + 70.0);
+    assert_eq!(copied(&mut app).as_deref(), Some("world"));
+    // Released: moving on changes nothing.
+    mv(&mut app, early, y);
+    assert_eq!(copied(&mut app).as_deref(), Some("world"));
+    // Backwards, over a wide character.
+    app.set_state("v", "a漢字b");
+    app.frame(500.0, 200.0).expect("frame");
+    let b = r.x + 8.0 + caret_x(&app, "a漢字b", 7);
+    let a = r.x + 8.0 + caret_x(&app, "a漢字b", 1);
+    down(&mut app, PointerButton::Left, b, y);
+    mv(&mut app, a, y);
+    up(&mut app, PointerButton::Left, a, y);
+    assert_eq!(copied(&mut app).as_deref(), Some("漢字"));
+    app.type_text("Z").expect("type");
+    assert_eq!(app.state_str("v"), Some("aZb"));
+}
+
+#[test]
+fn g95_selecting_inside_a_draggable_card_does_not_drag_the_card() {
+    let aul = r#"
+use Studio
+Column #root pad=10:
+  Panel #card hit draggable=true drag_kind="card" w=300 h=80:
+    Input #f <-> v w=220 h=30
+"#;
+    let mut app = App::new()
+        .load_aul(aul)
+        .state("v", "hello world")
+        .into_headless()
+        .expect("headless");
+    app.frame(500.0, 200.0).expect("frame");
+    let r = app.layout_rect("f").expect("f");
+    down(&mut app, PointerButton::Left, r.x + 9.0, r.y + 15.0);
+    mv(&mut app, r.x + 60.0, r.y + 15.0);
+    assert!(app.active_drag().is_none());
+    up(&mut app, PointerButton::Left, r.x + 60.0, r.y + 15.0);
+    assert!(copied(&mut app).is_some());
+    // The card itself still drags.
+    let c = app.layout_rect("card").expect("card");
+    down(
+        &mut app,
+        PointerButton::Left,
+        c.right() - 10.0,
+        c.bottom() - 10.0,
+    );
+    mv(&mut app, c.right() - 40.0, c.bottom() - 10.0);
+    assert!(app.active_drag().is_some());
+}
+
+#[test]
+fn g96_a_long_text_scrolls_with_the_caret() {
+    let text = "0123456789".repeat(8);
+    let mut app = input_app(&text, 120);
+    let r = app.layout_rect("f").expect("f");
+    let y = r.y + 15.0;
+    app.click(r.x + 10.0, y).expect("focus");
+    app.press_key("End").expect("end");
+    assert!(caret_seen(&mut app, 500.0, 200.0), "caret after End");
+    app.type_text("XYZ").expect("type");
+    assert!(caret_seen(&mut app, 500.0, 200.0), "caret after typing");
+    let area = app.ime_cursor_area().expect("ime area");
+    assert!(area.x >= r.x && area.x <= r.right());
+    // A click goes to the character under the pointer, not to one of the first.
+    app.click(r.right() - 9.0, y).expect("click the end");
+    app.press_key("Backspace").expect("delete");
+    assert_eq!(app.state_str("v"), Some(format!("{text}XY").as_str()));
+    app.press_key("Home").expect("home");
+    assert!(caret_seen(&mut app, 500.0, 200.0), "caret after Home");
+    app.type_text("A").expect("type");
+    assert_eq!(app.state_str("v"), Some(format!("A{text}XY").as_str()));
+    // A shorter text put there by the host is shown from its start.
+    app.press_key("End").expect("end");
+    app.set_state("v", "ab");
+    app.click(r.x + 8.0, y).expect("start");
+    app.type_text("-").expect("type");
+    assert_eq!(app.state_str("v"), Some("-ab"));
+}
+
+#[test]
+fn g96_dragging_past_the_edge_scrolls() {
+    let text = "0123456789".repeat(8);
+    let mut app = input_app(&text, 120);
+    let r = app.layout_rect("f").expect("f");
+    let y = r.y + 15.0;
+    down(&mut app, PointerButton::Left, r.x + 8.0, y);
+    for _ in 0..60 {
+        mv(&mut app, r.right() + 30.0, y);
+    }
+    assert!(caret_seen(&mut app, 500.0, 200.0));
+    up(&mut app, PointerButton::Left, r.right() + 30.0, y);
+    assert_eq!(copied(&mut app), Some(text));
+}
+
+// ---------------------------------------------------------------------------------------------
+// G-121: tooltips come back after a click, and follow the thing under the pointer
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn g121_a_tooltip_comes_back_after_a_click() {
+    let aul = r#"
+use Studio
+Column #root pad=10:
+  Panel #canvas tooltip="help" w=200 h=100
+"#;
+    let mut app = App::new().load_aul(aul).into_headless().expect("headless");
+    app.frame(400.0, 200.0).expect("frame");
+    mv(&mut app, 50.0, 50.0);
+    app.step_ms(500.0, 400.0, 200.0).expect("wait");
+    assert_eq!(app.session.engine.active_tooltip().as_deref(), Some("help"));
+    down(&mut app, PointerButton::Left, 50.0, 50.0);
+    app.step_ms(900.0, 400.0, 200.0).expect("held");
+    mv(&mut app, 60.0, 50.0);
+    app.step_ms(900.0, 400.0, 200.0).expect("held");
+    assert_eq!(app.session.engine.active_tooltip(), None, "not while held");
+    up(&mut app, PointerButton::Left, 60.0, 50.0);
+    app.step_ms(900.0, 400.0, 200.0).expect("still");
+    assert_eq!(
+        app.session.engine.active_tooltip(),
+        None,
+        "not without a move"
+    );
+    mv(&mut app, 70.0, 50.0);
+    assert_eq!(app.session.engine.active_tooltip(), None, "not at once");
+    app.step_ms(500.0, 400.0, 200.0).expect("wait");
+    assert_eq!(app.session.engine.active_tooltip().as_deref(), Some("help"));
+}
+
+#[test]
+fn g121_another_thing_in_the_same_widget_waits_for_its_own_tooltip() {
+    use axiom_ui::TypedValue;
+    let problem = |line: i64, message: &str| {
+        let mut rec = indexmap::IndexMap::new();
+        rec.insert("line".to_string(), TypedValue::Int(line));
+        rec.insert("col".to_string(), TypedValue::Int(0));
+        rec.insert("end_col".to_string(), TypedValue::Int(8));
+        rec.insert(
+            "message".to_string(),
+            TypedValue::String(message.to_string()),
+        );
+        TypedValue::Record(rec)
+    };
+    let mut app = App::new()
+        .load_aul(
+            "use Studio\nColumn #root:\n  TextArea #t diagnostics=@problems <-> v w=300 h=160",
+        )
+        .state("v", code(5))
+        .state(
+            "problems",
+            TypedValue::List(vec![problem(0, "first"), problem(2, "second")]),
+        )
+        .into_headless()
+        .expect("headless");
+    app.frame(500.0, 300.0).expect("frame");
+    let shown = |app: &HeadlessApp| app.session.engine.active_tooltip();
+    let row = |i: f32| 8.0 + LINE_H * (i + 0.5);
+    mv(&mut app, 60.0, row(0.0));
+    app.step_ms(900.0, 500.0, 300.0).expect("wait");
+    assert_eq!(shown(&app).as_deref(), Some("first"));
+    mv(&mut app, 60.0, row(2.0));
+    assert_eq!(shown(&app), None, "not at once");
+    app.step_ms(900.0, 500.0, 300.0).expect("wait");
+    assert_eq!(shown(&app).as_deref(), Some("second"));
+    mv(&mut app, 60.0, row(1.0));
+    app.step_ms(900.0, 500.0, 300.0).expect("wait");
+    assert_eq!(shown(&app), None, "nothing to say here");
+}
+
+// ---------------------------------------------------------------------------------------------
+// G-122: `TextArea` as a code editor
+// ---------------------------------------------------------------------------------------------
+
+fn code(lines: usize) -> String {
+    (0..lines)
+        .map(|i| format!("let line_{i} = {i};"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn area_app(text: &str, extra: &str) -> HeadlessApp {
+    let aul = format!("use Studio\nColumn #root pad=10:\n  TextArea #t <-> v w=300 h=160 {extra}");
+    let mut app = App::new()
+        .load_aul(aul)
+        .state("v", text)
+        .into_headless()
+        .expect("headless");
+    app.frame(500.0, 300.0).expect("frame");
+    app
+}
+
+fn scroll_y(app: &HeadlessApp) -> f64 {
+    app.session
+        .engine
+        .instance_id_by_author("t")
+        .and_then(|id| {
+            app.session
+                .engine
+                .instances
+                .state(&id)?
+                .get("scroll_y")?
+                .as_f64()
+        })
+        .unwrap_or(0.0)
+}
+
+const LINE_H: f32 = 21.0; // ceil(13 * 1.54)
+
+#[test]
+fn g122_the_caret_stays_in_view_on_the_way_down_and_right() {
+    for extra in ["", "word_wrap=true"] {
+        let mut app = area_app(&code(60), extra);
+        let r = app.layout_rect("t").expect("t");
+        app.click(r.x + 60.0, r.y + 12.0).expect("focus");
+        for i in 0..59 {
+            app.press_key("ArrowDown").expect("down");
+            assert!(caret_seen(&mut app, 500.0, 300.0), "{extra} line {i}");
+        }
+        for i in 0..59 {
+            app.press_key("ArrowUp").expect("up");
+            assert!(caret_seen(&mut app, 500.0, 300.0), "{extra} line {i}");
+        }
+        app.type_text(&"wide ".repeat(40)).expect("type");
+        assert!(caret_seen(&mut app, 500.0, 300.0), "{extra} wide");
+        app.press_key("Home").expect("home");
+        assert!(caret_seen(&mut app, 500.0, 300.0), "{extra} home");
+    }
+}
+
+#[test]
+fn g122_dragging_selects_lines() {
+    let mut app = area_app(&code(60), "");
+    let r = app.layout_rect("t").expect("t");
+    let left = r.x + 54.0;
+    down(
+        &mut app,
+        PointerButton::Left,
+        left,
+        r.y + 8.0 + LINE_H * 1.5,
+    );
+    mv(&mut app, left + 30.0, r.y + 8.0 + LINE_H * 2.5);
+    mv(&mut app, left, r.y + 8.0 + LINE_H * 4.5);
+    up(
+        &mut app,
+        PointerButton::Left,
+        left,
+        r.y + 8.0 + LINE_H * 4.5,
+    );
+    app.press_key("Delete").expect("delete");
+    let v = app.state_str("v").expect("v").to_string();
+    assert!(v.starts_with("let line_0 = 0;\nlet line_4 = 4;\n"), "{v}");
+    assert_eq!(v.lines().count(), 57);
+    // Past the lower edge the text follows.
+    down(&mut app, PointerButton::Left, left, r.y + 12.0);
+    for _ in 0..80 {
+        mv(&mut app, left + 900.0, r.bottom() + 25.0);
+    }
+    up(
+        &mut app,
+        PointerButton::Left,
+        left + 900.0,
+        r.bottom() + 25.0,
+    );
+    assert_eq!(copied(&mut app), Some(v));
+}
+
+#[test]
+fn g122_the_wheel_stops_at_the_last_line_and_the_bar_can_be_dragged() {
+    let mut app = area_app(&code(60), "");
+    let r = app.layout_rect("t").expect("t");
+    let max = (60.0 * LINE_H + 16.0 - r.h) as f64;
+    app.wheel(r.x + 100.0, r.y + 50.0, 0.0, -90_000.0)
+        .expect("wheel");
+    assert!(
+        (scroll_y(&app) - max).abs() < 0.6,
+        "{} {max}",
+        scroll_y(&app)
+    );
+    app.wheel(r.x + 100.0, r.y + 50.0, 0.0, 90_000.0)
+        .expect("wheel");
+    assert_eq!(scroll_y(&app), 0.0);
+    // Pressing the thumb does not move the text; dragging it to the end shows the last line.
+    let bar = r.right() - 5.0;
+    down(&mut app, PointerButton::Left, bar, r.y + 10.0);
+    assert_eq!(scroll_y(&app), 0.0);
+    mv(&mut app, bar + 50.0, r.y + 40.0);
+    assert!(scroll_y(&app) > 0.0 && scroll_y(&app) < max);
+    mv(&mut app, bar, r.bottom() + 200.0);
+    assert!((scroll_y(&app) - max).abs() < 0.6);
+    up(&mut app, PointerButton::Left, bar, r.bottom() + 200.0);
+    mv(&mut app, bar, r.y + 10.0);
+    assert!((scroll_y(&app) - max).abs() < 0.6, "released");
+    // Text the host makes shorter is not left scrolled out of view.
+    app.set_state("v", "one");
+    let dl = app.frame(500.0, 300.0).expect("frame");
+    let mut seen = false;
+    fn look(cmds: &[DisplayCmd], r: Rect, seen: &mut bool) {
+        for c in cmds {
+            match c {
+                DisplayCmd::DrawGlyphRun { text, y, .. } if text == "one" => {
+                    *seen = *y > r.y && *y < r.bottom()
+                }
+                DisplayCmd::Clip { children, .. } | DisplayCmd::Group { children, .. } => {
+                    look(children, r, seen)
+                }
+                _ => {}
+            }
+        }
+    }
+    look(&dl.commands, r, &mut seen);
+    assert!(seen);
+}
+
+#[test]
+fn g122_the_horizontal_bar_reaches_the_end_of_the_longest_line() {
+    let text = format!("a\n{}END\nb", "0123456789 ".repeat(20));
+    let mut app = area_app(&text, "");
+    let r = app.layout_rect("t").expect("t");
+    let bar = r.bottom() - 5.0;
+    down(&mut app, PointerButton::Left, r.x + 60.0, bar);
+    mv(&mut app, r.right() + 300.0, bar);
+    up(&mut app, PointerButton::Left, r.right() + 300.0, bar);
+    app.frame(500.0, 300.0).expect("frame");
+    // The end of the long line is under the right edge now.
+    app.click(r.right() - 14.0, r.y + 8.0 + LINE_H * 1.5)
+        .expect("click");
+    app.press_key("Backspace").expect("delete");
+    let v = app.state_str("v").expect("v");
+    assert!(v.contains(" EN\nb"), "{v}");
+    let far = scroll_x(&app);
+    app.wheel(r.x + 100.0, r.y + 50.0, -90_000.0, 0.0)
+        .expect("wheel");
+    assert!(scroll_x(&app) <= far + 20.0, "the wheel stops there too");
+}
+
+fn scroll_x(app: &HeadlessApp) -> f64 {
+    app.session
+        .engine
+        .instance_id_by_author("t")
+        .and_then(|id| {
+            app.session
+                .engine
+                .instances
+                .state(&id)?
+                .get("scroll_x")?
+                .as_f64()
+        })
+        .unwrap_or(0.0)
+}
+
+#[test]
+fn g122_shift_arrows_still_select_after_a_drag() {
+    let mut app = area_app("one two\nthree", "");
+    let r = app.layout_rect("t").expect("t");
+    app.click(r.x + 54.0, r.y + 12.0).expect("focus");
+    let shift = KeyModifiers {
+        shift: true,
+        ..KeyModifiers::default()
+    };
+    for _ in 0..3 {
+        app.key(UiKeyEvent::press("ArrowRight").with_modifiers(shift))
+            .expect("shift+right");
+    }
+    assert_eq!(copied(&mut app).as_deref(), Some("one"));
+}

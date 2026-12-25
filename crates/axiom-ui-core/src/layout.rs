@@ -379,6 +379,17 @@ pub fn compute_layout(
         measurer,
         &mut out.measured,
     )?;
+    fit_heights(
+        root,
+        viewport.w,
+        viewport.h,
+        registry,
+        measurer,
+        &mut out.measured,
+    );
+    // The root always fills the viewport.
+    out.measured
+        .insert(root.id.clone(), (viewport.w, viewport.h));
     arrange_node(root, viewport, registry, &out.measured, &mut out.rects)?;
 
     // Apply directed constraint dependencies in topological order (`P2.4`):
@@ -568,60 +579,7 @@ fn measure_node(
     let (content_w, content_h) = if let Some(custom) = registry.get(&s.algorithm) {
         custom.measure(node, child_constraints, &child_sizes)
     } else {
-        match s.algorithm.as_str() {
-            "flex_row" => {
-                let vis_cnt = node.children.iter().filter(|c| c.style.visible).count();
-                let gaps = if vis_cnt > 1 {
-                    s.gap * (vis_cnt - 1) as f32
-                } else {
-                    0.0
-                };
-                let sum_w: f32 = child_sizes.iter().map(|(w, _)| *w).sum::<f32>() + gaps;
-                let max_h: f32 = child_sizes.iter().map(|(_, h)| *h).fold(0.0, f32::max);
-                (sum_w, max_h)
-            }
-            "flex_wrap" => measure_flex_wrap(node, inner_max_w, &child_sizes),
-            "flex_column" | "scroll" | "dock" => {
-                let vis_cnt = node.children.iter().filter(|c| c.style.visible).count();
-                let gaps = if vis_cnt > 1 {
-                    s.gap * (vis_cnt - 1) as f32
-                } else {
-                    0.0
-                };
-                let max_w: f32 = child_sizes.iter().map(|(w, _)| *w).fold(0.0, f32::max);
-                let sum_h: f32 = child_sizes.iter().map(|(_, h)| *h).sum::<f32>() + gaps;
-                (max_w, sum_h)
-            }
-            "grid" => {
-                let cols = s.grid_cols.len().max(1);
-                let rows = node.children.len().div_ceil(cols);
-                let mut total_h = 0.0f32;
-                for r in 0..rows {
-                    let mut row_h = 0.0f32;
-                    for c in 0..cols {
-                        if let Some((_, ch)) = child_sizes.get(r * cols + c) {
-                            row_h = row_h.max(*ch);
-                        }
-                    }
-                    total_h += row_h;
-                }
-                if rows > 1 {
-                    total_h += s.gap * (rows - 1) as f32;
-                }
-                let w = if inner_max_w.is_finite() {
-                    inner_max_w
-                } else {
-                    child_sizes.iter().map(|(w, _)| *w).sum()
-                };
-                (w, total_h)
-            }
-            // stack / block / absolute / domain
-            _ => {
-                let max_w = child_sizes.iter().map(|(w, _)| *w).fold(0.0, f32::max);
-                let max_h = child_sizes.iter().map(|(_, h)| *h).fold(0.0, f32::max);
-                (max_w, max_h)
-            }
-        }
+        content_size(node, inner_max_w, &child_sizes)
     };
 
     let w = explicit_w
@@ -633,6 +591,174 @@ fn measure_node(
     let final_size = constraints.clamp(w, h);
     measured.insert(node.id.clone(), final_size);
     Ok(final_size)
+}
+
+/// Natural content size of a built-in container from the sizes of its children.
+fn content_size(node: &LayoutNode, inner_max_w: f32, child_sizes: &[(f32, f32)]) -> (f32, f32) {
+    let s = &node.style;
+    match s.algorithm.as_str() {
+        "flex_row" => {
+            let vis_cnt = node.children.iter().filter(|c| c.style.visible).count();
+            let gaps = if vis_cnt > 1 {
+                s.gap * (vis_cnt - 1) as f32
+            } else {
+                0.0
+            };
+            let sum_w: f32 = child_sizes.iter().map(|(w, _)| *w).sum::<f32>() + gaps;
+            let max_h: f32 = child_sizes.iter().map(|(_, h)| *h).fold(0.0, f32::max);
+            (sum_w, max_h)
+        }
+        "flex_wrap" => measure_flex_wrap(node, inner_max_w, child_sizes),
+        "flex_column" | "scroll" | "dock" => {
+            let vis_cnt = node.children.iter().filter(|c| c.style.visible).count();
+            let gaps = if vis_cnt > 1 {
+                s.gap * (vis_cnt - 1) as f32
+            } else {
+                0.0
+            };
+            let max_w: f32 = child_sizes.iter().map(|(w, _)| *w).fold(0.0, f32::max);
+            let sum_h: f32 = child_sizes.iter().map(|(_, h)| *h).sum::<f32>() + gaps;
+            (max_w, sum_h)
+        }
+        "grid" => {
+            let cols = s.grid_cols.len().max(1);
+            let rows = node.children.len().div_ceil(cols);
+            let mut total_h = 0.0f32;
+            for r in 0..rows {
+                let mut row_h = 0.0f32;
+                for c in 0..cols {
+                    if let Some((_, ch)) = child_sizes.get(r * cols + c) {
+                        row_h = row_h.max(*ch);
+                    }
+                }
+                total_h += row_h;
+            }
+            if rows > 1 {
+                total_h += s.gap * (rows - 1) as f32;
+            }
+            let w = if inner_max_w.is_finite() {
+                inner_max_w
+            } else {
+                child_sizes.iter().map(|(w, _)| *w).sum()
+            };
+            (w, total_h)
+        }
+        // stack / block / absolute / domain
+        _ => {
+            let max_w = child_sizes.iter().map(|(w, _)| *w).fold(0.0, f32::max);
+            let max_h = child_sizes.iter().map(|(_, h)| *h).fold(0.0, f32::max);
+            (max_w, max_h)
+        }
+    }
+}
+
+/// Second measuring step (`G-91`): `measure_node` offers every child the full width of its parent,
+/// but a `Row` or `Grid` then divides that width. Walks down with the width each node is arranged
+/// with and corrects the measured height of text that wraps onto more lines there, and of the
+/// containers around it. Returns the height of `node` when it is `width` wide.
+///
+/// Children of a custom layout keep their measured size: their width is not known before arranging.
+fn fit_heights(
+    node: &LayoutNode,
+    width: f32,
+    max_h: f32,
+    registry: &LayoutRegistry,
+    measurer: &dyn TextMeasurer,
+    measured: &mut IndexMap<String, (f32, f32)>,
+) -> f32 {
+    let Some(&(measured_w, measured_h)) = measured.get(&node.id) else {
+        return 0.0;
+    };
+    let s = &node.style;
+    if !s.visible {
+        return measured_h;
+    }
+    let explicit_h = resolve_dim(s.height, max_h, s.min_height, s.max_height);
+    let inner_w = (width - s.padding.horizontal()).max(0.0);
+    let pad_v = s.padding.vertical();
+    let content_h = if node.children.is_empty() {
+        // As wide as its longest line or wider: the lines break where they did.
+        if explicit_h.is_some() || node.intrinsic_size.is_some() || width + 0.01 >= measured_w {
+            return measured_h;
+        }
+        let Some((ref txt, ref fam, sz)) = node.text else {
+            return measured_h;
+        };
+        measurer
+            .measure_text_weighted(txt, fam, sz, node.text_weight, Some(inner_w))
+            .1
+    } else {
+        if registry.get(&s.algorithm).is_some() {
+            return measured_h;
+        }
+        let inner_max_h = if s.algorithm == "scroll" {
+            1_000_000.0
+        } else {
+            (explicit_h.unwrap_or(max_h) - pad_v).max(0.0)
+        };
+        let mut child_sizes: Vec<(f32, f32)> = node
+            .children
+            .iter()
+            .map(|c| measured.get(&c.id).copied().unwrap_or((0.0, 0.0)))
+            .collect();
+        let widths = child_widths(node, inner_w, &child_sizes);
+        let mut changed = false;
+        for ((c, w), size) in node.children.iter().zip(widths).zip(&mut child_sizes) {
+            let h = fit_heights(c, w, inner_max_h, registry, measurer, measured);
+            changed |= h != size.1;
+            size.1 = h;
+        }
+        // A wrapping row can also need more lines without any of its children changing.
+        if explicit_h.is_some() || !(changed || s.algorithm == "flex_wrap") {
+            return measured_h;
+        }
+        content_size(node, inner_w, &child_sizes).1
+    };
+    let h = (content_h + pad_v)
+        .clamp(s.min_height, s.max_height.max(s.min_height))
+        .min(max_h);
+    if let Some(size) = measured.get_mut(&node.id) {
+        size.1 = h;
+    }
+    h
+}
+
+/// Widths the children of a built-in container are arranged with when it is `inner_w` wide inside.
+fn child_widths(node: &LayoutNode, inner_w: f32, child_sizes: &[(f32, f32)]) -> Vec<f32> {
+    let s = &node.style;
+    let explicit =
+        |c: &LayoutNode| resolve_dim(c.style.width, inner_w, c.style.min_width, c.style.max_width);
+    match s.algorithm.as_str() {
+        "flex_row" => {
+            let mut widths = vec![0.0; node.children.len()];
+            let (order, sizes) = flex_main_sizes(node, inner_w, inner_w, true, child_sizes);
+            for (i, w) in order.into_iter().zip(sizes) {
+                widths[i] = w;
+            }
+            widths
+        }
+        "grid" => {
+            let cols = grid_col_widths(s, inner_w);
+            (0..node.children.len())
+                .map(|i| cols[i % cols.len()])
+                .collect()
+        }
+        algorithm => node
+            .children
+            .iter()
+            .zip(child_sizes)
+            .map(|(c, &(mw, _))| {
+                explicit(c).unwrap_or(match algorithm {
+                    "flex_column" | "dock" if s.align == AlignItems::Stretch => inner_w,
+                    "flex_column" | "dock" => mw.min(inner_w),
+                    "flex_wrap" => mw,
+                    "scroll" => mw.max(inner_w),
+                    _ if c.style.flex_grow > 0.0 => inner_w,
+                    _ => mw,
+                })
+            })
+            .collect(),
+    }
 }
 
 fn arrange_node(
@@ -911,16 +1037,14 @@ fn arrange_flex_wrap(
     Ok(())
 }
 
-fn arrange_flex(
+/// Visible children of a `Row` / `Column` and the size each one gets along it.
+fn flex_main_sizes(
     node: &LayoutNode,
-    inner: Rect,
+    inner_w: f32,
+    inner_h: f32,
     is_row: bool,
     child_sizes: &[(f32, f32)],
-    registry: &LayoutRegistry,
-    measured: &IndexMap<String, (f32, f32)>,
-    rects: &mut IndexMap<String, Rect>,
-) -> Result<(), UiError> {
-    let s = &node.style;
+) -> (Vec<usize>, Vec<f32>) {
     let vis_indices: Vec<usize> = node
         .children
         .iter()
@@ -928,12 +1052,8 @@ fn arrange_flex(
         .filter(|(_, c)| c.style.visible)
         .map(|(i, _)| i)
         .collect();
-    if vis_indices.is_empty() {
-        return Ok(());
-    }
-    let main_avail = if is_row { inner.w } else { inner.h };
-    let cross_avail = if is_row { inner.h } else { inner.w };
-    let total_gap = s.gap * (vis_indices.len().saturating_sub(1)) as f32;
+    let main_avail = if is_row { inner_w } else { inner_h };
+    let total_gap = node.style.gap * (vis_indices.len().saturating_sub(1)) as f32;
 
     let mut base_main = Vec::with_capacity(vis_indices.len());
     let mut total_fixed = 0.0f32;
@@ -941,7 +1061,7 @@ fn arrange_flex(
     for &i in &vis_indices {
         let c = &node.children[i];
         let m = if is_row {
-            resolve_dim(c.style.width, inner.w, c.style.min_width, c.style.max_width).unwrap_or(
+            resolve_dim(c.style.width, inner_w, c.style.min_width, c.style.max_width).unwrap_or(
                 if c.style.flex_grow > 0.0 {
                     0.0
                 } else {
@@ -951,7 +1071,7 @@ fn arrange_flex(
         } else {
             resolve_dim(
                 c.style.height,
-                inner.h,
+                inner_h,
                 c.style.min_height,
                 c.style.max_height,
             )
@@ -982,7 +1102,26 @@ fn arrange_flex(
         };
         main_sizes.push((base_main[k] + extra).clamp(min_m, max_m));
     }
+    (vis_indices, main_sizes)
+}
 
+fn arrange_flex(
+    node: &LayoutNode,
+    inner: Rect,
+    is_row: bool,
+    child_sizes: &[(f32, f32)],
+    registry: &LayoutRegistry,
+    measured: &IndexMap<String, (f32, f32)>,
+    rects: &mut IndexMap<String, Rect>,
+) -> Result<(), UiError> {
+    let s = &node.style;
+    let main_avail = if is_row { inner.w } else { inner.h };
+    let cross_avail = if is_row { inner.h } else { inner.w };
+    let (vis_indices, main_sizes) = flex_main_sizes(node, inner.w, inner.h, is_row, child_sizes);
+    if vis_indices.is_empty() {
+        return Ok(());
+    }
+    let total_gap = s.gap * (vis_indices.len().saturating_sub(1)) as f32;
     let used_main: f32 = main_sizes.iter().sum::<f32>() + total_gap;
     let leftover = (main_avail - used_main).max(0.0);
     let (mut cursor, step_gap) = match s.justify {
@@ -1043,15 +1182,8 @@ fn arrange_flex(
     Ok(())
 }
 
-fn arrange_grid(
-    node: &LayoutNode,
-    inner: Rect,
-    child_sizes: &[(f32, f32)],
-    registry: &LayoutRegistry,
-    measured: &IndexMap<String, (f32, f32)>,
-    rects: &mut IndexMap<String, Rect>,
-) -> Result<(), UiError> {
-    let s = &node.style;
+/// Width of every `Grid` column when the grid is `inner_w` wide inside (never empty).
+fn grid_col_widths(s: &LayoutStyle, inner_w: f32) -> Vec<f32> {
     let tracks = if s.grid_cols.is_empty() {
         vec![Length::Fr(1.0)]
     } else {
@@ -1064,18 +1196,18 @@ fn arrange_grid(
     for t in &tracks {
         match *t {
             Length::Px(px) => fixed_w += px,
-            Length::Percent(p) => fixed_w += inner.w * p / 100.0,
+            Length::Percent(p) => fixed_w += inner_w * p / 100.0,
             Length::Rem(r) => fixed_w += r * 16.0,
             Length::Fr(fr) => total_fr += fr.max(0.0),
             Length::Auto => total_fr += 1.0,
         }
     }
-    let rem_w = (inner.w - fixed_w - total_gap_x).max(0.0);
-    let col_widths: Vec<f32> = tracks
+    let rem_w = (inner_w - fixed_w - total_gap_x).max(0.0);
+    tracks
         .iter()
         .map(|t| match *t {
             Length::Px(px) => px,
-            Length::Percent(p) => inner.w * p / 100.0,
+            Length::Percent(p) => inner_w * p / 100.0,
             Length::Rem(r) => r * 16.0,
             Length::Fr(fr) => {
                 if total_fr > 0.0 {
@@ -1092,8 +1224,20 @@ fn arrange_grid(
                 }
             }
         })
-        .collect();
+        .collect()
+}
 
+fn arrange_grid(
+    node: &LayoutNode,
+    inner: Rect,
+    child_sizes: &[(f32, f32)],
+    registry: &LayoutRegistry,
+    measured: &IndexMap<String, (f32, f32)>,
+    rects: &mut IndexMap<String, Rect>,
+) -> Result<(), UiError> {
+    let s = &node.style;
+    let col_widths = grid_col_widths(s, inner.w);
+    let cols = col_widths.len();
     let rows = node.children.len().div_ceil(cols);
     let mut y = inner.y;
     for r in 0..rows {

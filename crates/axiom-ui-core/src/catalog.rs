@@ -2373,6 +2373,10 @@ impl Catalog {
         self.properties.values()
     }
 
+    pub fn all_node_kinds(&self) -> impl Iterator<Item = &NodeKindSpec> {
+        self.node_kinds.values()
+    }
+
     pub fn node_kind(&self, kind: &str) -> Option<&NodeKindSpec> {
         self.node_kinds.get(kind)
     }
