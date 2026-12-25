@@ -134,6 +134,10 @@ pub fn tessellate_shape_fill(
     indices: &mut Vec<u32>,
 ) {
     let rgba = color_to_profile_rgba(color, profile);
+    if let Some(ring) = closed_ring(shape, transform) {
+        fill_ring(&ring, false, rgba, profile, verts, indices);
+        return;
+    }
     let pts = shape.to_polygon_points(48);
     if pts.len() < 3 {
         return;
@@ -194,7 +198,7 @@ fn paint_gradient(
         .chain(grad.stops.iter().map(|s| s.offset))
         .collect();
     cuts.sort_by(f32::total_cmp);
-    cuts.dedup_by(|b, a| *b - *a < 1e-3);
+    cuts.dedup_by(|b, a| *b - *a < 1e-5);
     cuts.push(f32::INFINITY);
 
     // Corners of a piece: position in device pixels, coverage, position along the gradient.
@@ -234,9 +238,10 @@ fn paint_gradient(
             }
             if before.len() >= 3 {
                 let base = verts.len() as u32;
+                // Inside of the piece, for the right side of two stops at one offset.
+                let inside = ((cut - start) * 0.02).min(1e-4);
                 verts.extend(before.iter().map(|&(pos, coverage, t)| {
-                    // Inside of the piece, for the right side of two stops at one offset.
-                    let color = grad.sample(t.clamp(start + 1e-4, cut - 1e-4));
+                    let color = grad.sample(t.clamp(start + inside, cut - inside));
                     UiVertex {
                         pos,
                         uv: [0.0, 0.0],
@@ -581,6 +586,92 @@ fn device_points(shape: &Shape, transform: Affine2D) -> Vec<[f32; 2]> {
     pts
 }
 
+/// Degrees from which on an arc is a closed circle.
+const WHOLE_TURN: f32 = 359.99;
+
+/// Outer and inner circle of a ring without ends, point by point, and its centre, in device pixels.
+struct ClosedRing {
+    outer: Vec<[f32; 2]>,
+    inner: Vec<[f32; 2]>,
+    centre: [f32; 2],
+}
+
+fn closed_ring(shape: &Shape, transform: Affine2D) -> Option<ClosedRing> {
+    let Shape::Sector {
+        cx,
+        cy,
+        outer_r,
+        inner_r,
+        start_deg,
+        end_deg,
+    } = *shape
+    else {
+        return None;
+    };
+    let circle = |r| device_points(&Shape::circle(cx, cy, r), transform);
+    ((end_deg - start_deg).abs() >= WHOLE_TURN && inner_r > 0.01).then(|| ClosedRing {
+        outer: circle(outer_r),
+        inner: circle(inner_r),
+        centre: transform.transform_point([cx, cy]),
+    })
+}
+
+/// Fill the space between the two circles of a ring, with fading edges if `antialias`.
+fn fill_ring(
+    ring: &ClosedRing,
+    antialias: bool,
+    rgba: [f32; 4],
+    profile: ColorProfile,
+    verts: &mut Vec<UiVertex>,
+    indices: &mut Vec<u32>,
+) {
+    let n = ring.outer.len();
+    // Away from the centre, one pixel from the edge that goes through point `i`.
+    let outwards = |pts: &[[f32; 2]], i: usize| {
+        let p = pts[i];
+        let m = miter(normal(pts[(i + n - 1) % n], p), normal(p, pts[(i + 1) % n]));
+        let away = m[0] * (p[0] - ring.centre[0]) + m[1] * (p[1] - ring.centre[1]);
+        if away < 0.0 {
+            [-m[0], -m[1]]
+        } else {
+            m
+        }
+    };
+    let base = verts.len() as u32;
+    let mut push = |p: [f32; 2], d: [f32; 2], by: f32, alpha: f32| {
+        verts.push(UiVertex {
+            pos: [p[0] + d[0] * by, p[1] + d[1] * by],
+            uv: [0.0, 0.0],
+            color: faded(rgba, alpha, profile),
+        });
+    };
+    for i in 0..n {
+        let (o, q) = (ring.outer[i], ring.inner[i]);
+        if !antialias {
+            push(o, [0.0; 2], 0.0, 1.0);
+            push(q, [0.0; 2], 0.0, 1.0);
+            continue;
+        }
+        let (from_o, from_q) = (outwards(&ring.outer, i), outwards(&ring.inner, i));
+        // Thinner than a pixel: no solid inside, as in `fill_outline_aa`.
+        let thick = (o[0] - q[0]) * from_o[0] + (o[1] - q[1]) * from_o[1];
+        let inset = (thick * 0.5).clamp(0.0, HALF_BAND);
+        let strength = 4.0 * inset / (2.0 * inset + 1.0);
+        let hole = (q[0] - ring.centre[0]).hypot(q[1] - ring.centre[1]);
+        push(o, from_o, HALF_BAND, 0.0);
+        push(o, from_o, -inset, strength);
+        push(q, from_q, inset, strength);
+        push(q, from_q, -HALF_BAND.min(hole), 0.0);
+    }
+    let across = if antialias { 4 } else { 2 };
+    for i in 0..n as u32 {
+        let (a, b) = (base + across * i, base + across * ((i + 1) % n as u32));
+        for k in 0..across - 1 {
+            indices.extend_from_slice(&[a + k, a + k + 1, b + k + 1, a + k, b + k + 1, b + k]);
+        }
+    }
+}
+
 /// Antialiased [`tessellate_gradient_fill`].
 pub fn tessellate_gradient_fill_aa(
     shape: &Shape,
@@ -613,23 +704,20 @@ pub fn tessellate_shape_fill_aa(
         Shape::Rect { radius, .. } if radius <= 0.01 && is_axis_aligned(transform) => {
             tessellate_shape_fill(shape, transform, color, profile, verts, indices);
         }
-        // A whole turn has no straight ends: a disc, or a ring drawn as one thick circle.
+        // A whole turn has no straight ends.
         Shape::Sector {
             cx,
             cy,
             outer_r,
-            inner_r,
             start_deg,
             end_deg,
-        } if (end_deg - start_deg).abs() >= 359.99 => {
-            if inner_r <= 0.01 {
+            ..
+        } if (end_deg - start_deg).abs() >= WHOLE_TURN => {
+            if let Some(ring) = closed_ring(shape, transform) {
+                fill_ring(&ring, true, rgba, profile, verts, indices);
+            } else {
                 let pts = device_points(&Shape::circle(cx, cy, outer_r), transform);
                 fill_outline_aa(pts, rgba, profile, verts, indices);
-            } else {
-                let middle = Shape::circle(cx, cy, (outer_r + inner_r) * 0.5);
-                let half = device_stroke_width(outer_r - inner_r, transform) * 0.5;
-                let pts = device_points(&middle, transform);
-                stroke_path_aa(pts, true, half, rgba, profile, verts, indices);
             }
         }
         _ => {
@@ -716,7 +804,7 @@ pub fn tessellate_arc_stroke_aa(
     if width <= 0.0 || r <= 0.0 {
         return;
     }
-    let whole_turn = (end_deg - start_deg).abs() >= 359.99;
+    let whole_turn = (end_deg - start_deg).abs() >= WHOLE_TURN;
     let steps = 40usize;
     let pts = (0..=steps)
         .map(|i| {

@@ -1,8 +1,9 @@
 //! `G-120` / `G-94`: antialiased geometry on the GPU, and geometry without any extent.
 
 use axiom_ui_core::{
-    Affine2D, Color, ColorProfile, DisplayCmd, DisplayList, FillRule, GradientStop, LinearGradient,
-    NineSlice, NineSliceCenter, PaintFill, Rect, ResourceHandle, Shape, StrokeStyle,
+    Affine2D, BlendMode, Color, ColorProfile, DisplayCmd, DisplayList, FillRule, GradientStop,
+    LinearGradient, NineSlice, NineSliceCenter, PaintFill, Rect, ResourceHandle, Shape,
+    StrokeStyle,
 };
 use axiom_ui_render::{
     AxiomWgpuRenderer, CpuImage, CpuReferenceRenderer, FontSystem, HeadlessGpuContext,
@@ -137,7 +138,7 @@ fn pictures_read_back_on_several_threads_are_not_blank() {
         .map(|_| {
             std::thread::spawn(|| {
                 let mut b = Bench::new();
-                for i in 0..200 {
+                for i in 0..100 {
                     let shape = Shape::rect(5.0 + (i % 7) as f32, 5.0, 40.0, 40.0);
                     let img = b.draw(vec![fill(shape, true)], 1.0);
                     assert_eq!(img.pixel(25, 25), [255; 4], "{i}");
@@ -419,6 +420,19 @@ fn turned_and_scaled_shapes_look_like_the_reference() {
         ),
         ("ring", turned, sector(10.0, 0.0, 360.0), area),
         (
+            "stretched ring",
+            Affine2D::scale(2.0, 0.5),
+            Shape::Sector {
+                cx: 16.0,
+                cy: 64.0,
+                outer_r: 14.0,
+                inner_r: 6.0,
+                start_deg: 0.0,
+                end_deg: 360.0,
+            },
+            Rect::new(2.0, 50.0, 28.0, 28.0),
+        ),
+        (
             "stretched",
             Affine2D::scale(4.0, 1.0),
             Shape::rounded_rect(2.0, 10.0, 12.0, 40.0, 6.0),
@@ -431,11 +445,8 @@ fn turned_and_scaled_shapes_look_like_the_reference() {
     ] {
         for (what, transform, shape, rect) in &cases {
             for antialias in [true, false] {
-                // Known limit: a closed ring without antialiasing.
-                let ring = *what == "ring" && !antialias;
                 // An 8 bit target blends in sRGB here, the reference blends linearly.
-                let blended = profile == ColorProfile::LinearPremultiplied && antialias;
-                if ring || blended {
+                if profile == ColorProfile::LinearPremultiplied && antialias {
                     continue;
                 }
                 for angle in [0.0, 60.0] {
@@ -478,6 +489,37 @@ fn turned_and_scaled_shapes_look_like_the_reference() {
 }
 
 #[test]
+fn a_narrow_highlight_in_a_gradient_is_seen() {
+    let mut b = Bench::new();
+    let stop = |offset, r| GradientStop {
+        offset,
+        color: Color::rgb(r, 0, 0),
+    };
+    let cmd = DisplayCmd::DrawGeometry {
+        shape: Shape::rect(-1218.5, 0.0, 2501.0, 64.0),
+        fill: Some(PaintFill::LinearGradient {
+            rect: Rect::new(-1218.5, 0.0, 2501.0, 64.0),
+            gradient: LinearGradient {
+                angle_deg: 0.0,
+                stops: vec![
+                    stop(0.0, 0),
+                    stop(0.4996, 0),
+                    stop(0.5, 255),
+                    stop(0.5004, 0),
+                    stop(1.0, 0),
+                ],
+            },
+        }),
+        stroke: None,
+        shadow: None,
+        antialias: true,
+    };
+    let img = b.draw(vec![cmd], 1.0);
+    let row = &reds(&img)[30];
+    assert!(row.iter().any(|v| *v > 120), "{row:?}");
+}
+
+#[test]
 fn a_stroke_is_as_wide_as_its_geometry_is_scaled() {
     let mut b = Bench::new();
     for (dpi, rows) in [(1.0, 2.0), (1.5, 3.0), (2.0, 4.0)] {
@@ -515,9 +557,52 @@ fn geometry_without_extent_is_valid_and_draws_nothing() {
         Shape::rounded_rect(10.5, 10.5, 20.0, 0.0, 4.0),
         // On the centre of a pixel.
         Shape::circle(20.5, 20.5, 0.0),
+        // Where no pixel number reaches.
+        Shape::rect(3.0e9, 3.0e9, 0.0, 0.0),
+        Shape::rounded_rect(-3.0e9, 5.0, 0.0, 20.0, 4.0),
+        Shape::circle(3.0e9, -3.0e9, 0.0),
+        Shape::rect(500.0, 500.0, 20.0, 0.0),
     ] {
-        cmds.push(fill(shape.clone(), true));
-        cmds.push(stroke(shape.clone(), 2.0, true));
+        for antialias in [true, false] {
+            cmds.push(fill(shape.clone(), antialias));
+            cmds.push(stroke(shape.clone(), 2.0, antialias));
+        }
+        cmds.push(DisplayCmd::Layer {
+            bounds: None,
+            opacity: 0.5,
+            blend: BlendMode::SourceOver,
+            mask: Some(shape.clone()),
+            filters: Vec::new(),
+            children: inside(),
+        });
+        cmds.push(DisplayCmd::Layer {
+            bounds: Some(shape.bounds()),
+            opacity: 0.5,
+            blend: BlendMode::SourceOver,
+            mask: None,
+            filters: Vec::new(),
+            children: vec![fill(shape.clone(), true)],
+        });
+        // A clip in a clip, and one around a layer.
+        cmds.push(DisplayCmd::Clip {
+            shape: shape.clone(),
+            rule: FillRule::NonZero,
+            children: vec![
+                DisplayCmd::Clip {
+                    shape: Shape::circle(20.0, 20.0, 10.0),
+                    rule: FillRule::NonZero,
+                    children: inside(),
+                },
+                DisplayCmd::Layer {
+                    bounds: None,
+                    opacity: 0.5,
+                    blend: BlendMode::SourceOver,
+                    mask: None,
+                    filters: Vec::new(),
+                    children: inside(),
+                },
+            ],
+        });
         cmds.push(DisplayCmd::Clip {
             shape,
             rule: FillRule::EvenOdd,

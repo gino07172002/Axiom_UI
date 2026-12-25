@@ -986,19 +986,23 @@ impl<A: StandaloneUiApp> ApplicationHandler<accesskit_winit::Event> for WinitRun
                     let [x, y] = win.cursor_logical;
                     let sid = win.surface_id;
                     let btn = match button {
-                        MouseButton::Left => PointerButton::Left,
-                        MouseButton::Right => PointerButton::Right,
-                        MouseButton::Middle => PointerButton::Middle,
-                        _ => PointerButton::None,
+                        MouseButton::Left => Some(PointerButton::Left),
+                        MouseButton::Right => Some(PointerButton::Right),
+                        MouseButton::Middle => Some(PointerButton::Middle),
+                        // `PointerButton` has no names for side buttons. A release without a name
+                        // would end what the other buttons hold.
+                        _ => None,
                     };
-                    self.app.on_window_pointer_button(
-                        sid,
-                        btn,
-                        state == ElementState::Pressed,
-                        x,
-                        y,
-                    );
-                    request_redraw = true;
+                    if let Some(btn) = btn {
+                        self.app.on_window_pointer_button(
+                            sid,
+                            btn,
+                            state == ElementState::Pressed,
+                            x,
+                            y,
+                        );
+                        request_redraw = true;
+                    }
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {

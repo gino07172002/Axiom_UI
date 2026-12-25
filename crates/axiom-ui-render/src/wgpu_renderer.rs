@@ -3476,10 +3476,14 @@ impl AxiomWgpuRenderer {
                 let mut mask_rgba = vec![0u8; (w * h * 4) as usize];
                 if let Some(inv) = world.inverse() {
                     let sb = world.transform_rect_bounds(mask_shape.bounds());
-                    let x0 = (sb.x.floor() as i32 - 1).clamp(0, w as i32) as u32;
-                    let y0 = (sb.y.floor() as i32 - 1).clamp(0, h as i32) as u32;
-                    let x1 = (sb.right().ceil() as i32 + 1).clamp(0, w as i32) as u32;
-                    let y1 = (sb.bottom().ceil() as i32 + 1).clamp(0, h as i32) as u32;
+                    let x0 = (sb.x.floor() as i32).saturating_sub(1).clamp(0, w as i32) as u32;
+                    let y0 = (sb.y.floor() as i32).saturating_sub(1).clamp(0, h as i32) as u32;
+                    let x1 = (sb.right().ceil() as i32)
+                        .saturating_add(1)
+                        .clamp(0, w as i32) as u32;
+                    let y1 = (sb.bottom().ceil() as i32)
+                        .saturating_add(1)
+                        .clamp(0, h as i32) as u32;
                     for py in y0..y1 {
                         for px in x0..x1 {
                             let cov = shape_coverage(

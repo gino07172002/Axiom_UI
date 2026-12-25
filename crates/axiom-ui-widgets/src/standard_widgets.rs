@@ -1774,10 +1774,32 @@ impl InputWidget {
 
     fn byte_at(ctx: &WidgetEventCtx<'_>, text: &str, x: f32) -> usize {
         let (fam, size) = Self::font(ctx.props);
-        let scroll = Self::scroll_x(ctx.rect, ctx.props, ctx.state, text, ctx.text_measurer);
+        let caret = ctx.state.get("caret").and_then(TypedValue::as_f64);
+        let caret = clamp_boundary(text, caret.map_or(text.len(), |c| c as usize));
+        let preedit = ctx.ime_preedit;
+        let (scroll, _) = Self::composing_caret(
+            ctx.rect,
+            ctx.props,
+            ctx.state,
+            (text, caret),
+            preedit,
+            ctx.text_measurer,
+        );
         let rel_x = (x - (ctx.rect.x + Self::PAD) + scroll).max(0.0);
-        ctx.text_measurer
-            .byte_offset_for_x(text, rel_x, fam, size, 400)
+        let at = |shown: &str| {
+            ctx.text_measurer
+                .byte_offset_for_x(shown, rel_x, fam, size, 400)
+        };
+        if preedit.is_empty() {
+            return at(text);
+        }
+        // The composed text is painted at the caret but is not part of the text yet.
+        let byte = at(&format!("{}{preedit}{}", &text[..caret], &text[caret..]));
+        if byte <= caret {
+            byte
+        } else {
+            byte.saturating_sub(preedit.len()).max(caret)
+        }
     }
 
     fn sync_from_props(ctx: &mut WidgetEventCtx<'_>) -> (String, usize, usize) {
@@ -2144,6 +2166,10 @@ impl WidgetPaintProvider for InputWidget {
                 let (text, _, _) = Self::sync_from_props(ctx);
                 let caret = Self::byte_at(ctx, &text, x);
                 Self::place_caret(ctx, &text, caret, false);
+                if !ctx.ime_preedit.is_empty() {
+                    // The composition may have scrolled further than the text alone.
+                    Self::follow_caret(ctx, &text, caret);
+                }
                 ctx.state
                     .insert("__selecting".into(), TypedValue::Bool(true));
                 ctx.request_capture = Some(true);
@@ -2488,6 +2514,9 @@ impl<'a> TextAreaView<'a> {
 
     /// The scroll bar along `axis`, if that much text does not fit.
     fn bar(&self, axis: usize) -> Option<TextAreaBar> {
+        if axis == 0 && self.wrap {
+            return None;
+        }
         let max_scroll = self.max_scroll(axis);
         let (track, shown) = if axis == 1 {
             (
@@ -3770,6 +3799,8 @@ impl WidgetPaintProvider for TextAreaWidget {
         for key in [
             "caret",
             "sel_anchor",
+            "cursor_line",
+            "cursor_col",
             "scroll_y",
             "scroll_x",
             "__selecting",

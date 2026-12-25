@@ -213,6 +213,8 @@ pub struct WidgetEventCtx<'a> {
     pub bind_path: Option<&'a str>,
     pub action: Option<&'a ActionRef>,
     pub clipboard_text: &'a str,
+    /// Text the IME is composing in this widget (empty otherwise): it is painted at the caret.
+    pub ime_preedit: &'a str,
     pub text_measurer: &'a dyn TextMeasurer,
     /// Currently active framework drag, if any (`C5`).
     pub active_drag: Option<&'a ActiveDrag>,
@@ -2998,6 +3000,10 @@ impl UnifiedUiEngine {
         {
             self.capture_buttons.shift_remove(&pointer);
         }
+        // A press can move the focus: what is painted while it arrives belongs to the widget before.
+        let composing = (!self.ime_preedit.is_empty())
+            .then(|| self.instances.focus.clone())
+            .flatten();
         // A release that names no button ends everything this pointer holds.
         let names_no_button = kind == "pointerup" && button == PointerButton::None;
         let button = if names_no_button {
@@ -3079,6 +3085,11 @@ impl UnifiedUiEngine {
             if let Some(cand) = self.drag_candidate.clone() {
                 if cand.surface_id == surface_id
                     && cand.pointer_id == pointer_id
+                    // One drag at a time: another pointer's goes on until it ends.
+                    && self
+                        .active_drag
+                        .as_ref()
+                        .is_none_or(|d| (d.surface_id, d.pointer_id) == pointer)
                     && (x - cand.start_pos[0]).hypot(y - cand.start_pos[1]) >= 5.0
                 {
                     self.drag_candidate = None;
@@ -3535,6 +3546,11 @@ impl UnifiedUiEngine {
                     let pressed = self.pressed.contains(&inst_id);
                     let focused = self.instances.focus.as_ref() == Some(&inst_id);
                     let clip_copy = self.clipboard_text.clone();
+                    let preedit = if composing.as_ref() == Some(&inst_id) {
+                        self.ime_preedit.clone()
+                    } else {
+                        String::new()
+                    };
                     let measurer = Arc::clone(&self.text_measurer);
                     let mut state_buf = self.instances.state(&inst_id).cloned().unwrap_or_default();
                     let active_drag_clone = self.active_drag.clone();
@@ -3556,6 +3572,7 @@ impl UnifiedUiEngine {
                         bind_path: ir_node.bind.as_deref(),
                         action: ir_node.action.as_ref(),
                         clipboard_text: &clip_copy,
+                        ime_preedit: &preedit,
                         text_measurer: measurer.as_ref(),
                         active_drag: active_drag_clone.as_ref(),
                         emitted_actions: Vec::new(),
@@ -3569,6 +3586,10 @@ impl UnifiedUiEngine {
                         dirty_paint: false,
                     };
                     let handled = provider.on_pointer_event(&mut wctx, kind, button, x, y);
+                    if kind == "pointerup" && !ends_capture {
+                        // Not the button that took the capture.
+                        wctx.request_capture = wctx.request_capture.filter(|take| *take);
+                    }
                     let req_drag = wctx.start_drag.take();
                     let req_ctx_menu = wctx.open_context_menu.take();
                     self.apply_widget_event_side_effects(
@@ -3774,6 +3795,7 @@ impl UnifiedUiEngine {
                                 let swapped_lists =
                                     self.swap_in_borrowed_lists(&target, &mut props);
                                 let clip_copy = self.clipboard_text.clone();
+                                let preedit = self.preedit_in(&target);
                                 let measurer = Arc::clone(&self.text_measurer);
                                 let mut state_buf =
                                     self.instances.state(&target).cloned().unwrap_or_default();
@@ -3795,6 +3817,7 @@ impl UnifiedUiEngine {
                                     bind_path: ir_node.bind.as_deref(),
                                     action: ir_node.action.as_ref(),
                                     clipboard_text: &clip_copy,
+                                    ime_preedit: &preedit,
                                     text_measurer: measurer.as_ref(),
                                     active_drag: None,
                                     emitted_actions: Vec::new(),
@@ -3942,6 +3965,7 @@ impl UnifiedUiEngine {
                     .unwrap_or_default();
                 let swapped_lists = self.swap_in_borrowed_lists(&inst_id, &mut props);
                 let clip_copy = self.clipboard_text.clone();
+                let preedit = self.preedit_in(&inst_id);
                 let measurer = Arc::clone(&self.text_measurer);
                 let mut state_buf = self.instances.state(&inst_id).cloned().unwrap_or_default();
                 let mut wctx = WidgetEventCtx {
@@ -3961,6 +3985,7 @@ impl UnifiedUiEngine {
                     bind_path: ir_node.bind.as_deref(),
                     action: ir_node.action.as_ref(),
                     clipboard_text: &clip_copy,
+                    ime_preedit: &preedit,
                     text_measurer: measurer.as_ref(),
                     active_drag: None,
                     emitted_actions: Vec::new(),
@@ -4125,6 +4150,7 @@ impl UnifiedUiEngine {
                         .unwrap_or_default();
                     let swapped_lists = self.swap_in_borrowed_lists(&inst_id, &mut props);
                     let clip_copy = self.clipboard_text.clone();
+                    let preedit = self.preedit_in(&inst_id);
                     let measurer = Arc::clone(&self.text_measurer);
                     let mut state_buf = self.instances.state(&inst_id).cloned().unwrap_or_default();
                     let mut wctx = WidgetEventCtx {
@@ -4144,6 +4170,7 @@ impl UnifiedUiEngine {
                         bind_path: ir_node.bind.as_deref(),
                         action: ir_node.action.as_ref(),
                         clipboard_text: &clip_copy,
+                        ime_preedit: &preedit,
                         text_measurer: measurer.as_ref(),
                         active_drag: None,
                         emitted_actions: Vec::new(),
@@ -4268,6 +4295,7 @@ impl UnifiedUiEngine {
                 .unwrap_or_default();
             let swapped_lists = self.swap_in_borrowed_lists(&focused_id, &mut props);
             let clip_copy = self.clipboard_text.clone();
+            let preedit = self.preedit_in(&focused_id);
             let measurer = Arc::clone(&self.text_measurer);
             let mut state_buf = self
                 .instances
@@ -4291,6 +4319,7 @@ impl UnifiedUiEngine {
                 bind_path: ir_node.bind.as_deref(),
                 action: ir_node.action.as_ref(),
                 clipboard_text: &clip_copy,
+                ime_preedit: &preedit,
                 text_measurer: measurer.as_ref(),
                 active_drag: None,
                 emitted_actions: Vec::new(),
@@ -4331,6 +4360,15 @@ impl UnifiedUiEngine {
         }
         outcome.write_proposals = self.commit_and_sync_writes();
         Ok(outcome)
+    }
+
+    /// The text being composed, if it is composed in `id`.
+    fn preedit_in(&self, id: &InstanceId) -> String {
+        if !self.ime_preedit.is_empty() && self.instances.focus.as_ref() == Some(id) {
+            self.ime_preedit.clone()
+        } else {
+            String::new()
+        }
     }
 
     /// Update live IME preedit composition state (`DESK-02`, `M8.1`).
@@ -4815,7 +4853,7 @@ impl UnifiedUiEngine {
         let spec = self.catalog.node_kind(&node.kind);
         let is_leaf = node.children.is_empty()
             && spec.is_none_or(|s| {
-                !s.is_container || matches!(s.default_role.as_deref(), Some("button" | "combo_box"))
+                !s.is_container || matches!(s.kind.as_str(), "Button" | "ComboBox")
             });
         let Some(parent) = chain.front().cloned() else {
             return;

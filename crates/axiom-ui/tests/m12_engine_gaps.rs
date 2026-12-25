@@ -25,6 +25,12 @@ fn mv(app: &mut HeadlessApp, x: f32, y: f32) {
         .expect("pointermove");
 }
 
+fn widget_state(app: &HeadlessApp, id: &str, key: &str) -> Option<f64> {
+    let engine = &app.session.engine;
+    let id = engine.instance_id_by_author(id)?;
+    engine.instances.state(&id)?.get(key)?.as_f64()
+}
+
 fn copied(app: &mut HeadlessApp) -> Option<String> {
     app.shortcut("Ctrl+C").expect("copy").clipboard_write
 }
@@ -235,6 +241,99 @@ Row #root:
     mv(&mut app, 340.0, 15.0);
     let v = app.state_f64("v").expect("v");
     assert!(v > 60.0, "{v}");
+}
+
+#[test]
+fn g89_a_second_drag_waits_and_another_button_cannot_give_the_capture_away() {
+    let aul = r#"
+use Studio
+Row #root:
+  LetsGo #w w=100 h=100
+  Panel #card hit draggable=true drag_kind="card" w=80 h=60
+  Panel #other hit draggable=true drag_kind="card" w=80 h=60
+  Panel #slot hit drop_target=true drop_accept="card" w=80 h=60
+"#;
+    let mut app = App::new()
+        .register_widget("LetsGo", std::sync::Arc::new(LetsGo))
+        .load_aul(aul)
+        .into_headless()
+        .expect("headless");
+    app.frame(500.0, 200.0).expect("frame");
+    let send = |app: &mut HeadlessApp, pointer, kind, button, x, y| {
+        app.session
+            .engine
+            .pointer_event_ex(1, pointer, kind, button, x, y, 0)
+            .expect(kind)
+    };
+    let dropped = |out: axiom_ui::FrameInputOutcome| {
+        out.drag_drop_events.into_iter().find_map(|e| match e {
+            axiom_ui::DragDropEvent::Drop { source_id, .. } => Some(source_id),
+            _ => None,
+        })
+    };
+    send(&mut app, 1, "pointerdown", PointerButton::Left, 120.0, 30.0);
+    send(&mut app, 1, "pointermove", PointerButton::None, 140.0, 30.0);
+    send(&mut app, 2, "pointerdown", PointerButton::Left, 200.0, 30.0);
+    send(&mut app, 2, "pointermove", PointerButton::None, 220.0, 30.0);
+    send(&mut app, 1, "pointermove", PointerButton::None, 300.0, 30.0);
+    let out = send(&mut app, 1, "pointerup", PointerButton::Left, 300.0, 30.0);
+    assert_eq!(dropped(out).as_deref(), Some("card"));
+    send(&mut app, 2, "pointermove", PointerButton::None, 300.0, 30.0);
+    let out = send(&mut app, 2, "pointerup", PointerButton::Left, 300.0, 30.0);
+    assert_eq!(dropped(out).as_deref(), Some("other"));
+
+    down(&mut app, PointerButton::Left, 30.0, 30.0);
+    down(&mut app, PointerButton::Right, 30.0, 30.0);
+    up(&mut app, PointerButton::Right, 30.0, 30.0);
+    mv(&mut app, 400.0, 150.0);
+    let moves = |app: &HeadlessApp| widget_state(app, "w", "moves");
+    assert_eq!(moves(&app), Some(1.0));
+    up(&mut app, PointerButton::Left, 400.0, 150.0);
+    mv(&mut app, 410.0, 150.0);
+    assert_eq!(moves(&app), Some(1.0));
+}
+
+/// Takes the pointer on the left button and lets it go on any release.
+struct LetsGo;
+
+impl axiom_ui::WidgetPaintProvider for LetsGo {
+    fn accessible_role(&self) -> Option<&'static str> {
+        Some("button")
+    }
+
+    fn emit_display_cmds(
+        &self,
+        _rect: Rect,
+        _props: &indexmap::IndexMap<String, axiom_ui::TypedValue>,
+        _state: &indexmap::IndexMap<String, axiom_ui::TypedValue>,
+        _out: &mut Vec<DisplayCmd>,
+    ) {
+    }
+
+    fn on_pointer_event(
+        &self,
+        ctx: &mut axiom_ui::WidgetEventCtx<'_>,
+        kind: &str,
+        button: PointerButton,
+        _x: f32,
+        _y: f32,
+    ) -> bool {
+        match kind {
+            "pointerdown" if button == PointerButton::Left => ctx.request_capture = Some(true),
+            "pointerup" => ctx.request_capture = Some(false),
+            "pointermove" => {
+                let n = ctx
+                    .state
+                    .get("moves")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                ctx.state
+                    .insert("moves".into(), axiom_ui::TypedValue::Int(n as i64 + 1));
+            }
+            _ => {}
+        }
+        true
+    }
 }
 
 /// Starts its drag with the right button.
@@ -449,6 +548,14 @@ fn g91_text_with_a_largest_width_breaks_at_that_width() {
     let aul = aul
         .replace("cols=2", "cols=[240px,120px]")
         .replace("w=240", "w=360");
+    let mut app = App::new()
+        .load_aul(aul.as_str())
+        .into_headless()
+        .expect("headless");
+    app.frame(400.0, 200.0).expect("frame");
+    let t = app.layout_rect("t").expect("t");
+    assert!(t.w > 200.0 && t.h < one * 1.7, "{t:?}");
+    let aul = aul.replace("max_w=120", "w=120");
     let mut app = App::new().load_aul(aul).into_headless().expect("headless");
     app.frame(400.0, 200.0).expect("frame");
     let t = app.layout_rect("t").expect("t");
@@ -614,8 +721,10 @@ fn g93_containers_and_open_drop_downs_keep_the_wheel() {
         "  Box #scrim hit bg=#00000080 w=300 h=200",
         "  ComboBox #edit options=\"a|b|c\" w=120 h=30",
         "  ComboBox #edit options=@choices w=120 h=30",
+        "  Tile #empty w=120 h=100",
     ] {
         let mut app = App::new()
+            .register_container_widget("Tile", None, std::sync::Arc::new(LetsGo))
             .load_aul(wheel_aul(top))
             .state(
                 "choices",
@@ -876,6 +985,37 @@ fn g96_the_caret_stays_in_view_when_the_field_gets_narrower() {
 }
 
 #[test]
+fn g96_a_click_while_composing_goes_by_what_is_painted() {
+    let text = "0123456789012345";
+    // In the narrow field the composition scrolls the text.
+    for (width, preedit) in [(150, "a long composition"), (400, "ab")] {
+        for (digits_from_composition, expected) in [(-2.0, 8.0), (3.0, 13.0)] {
+            let mut app = input_app(text, width);
+            let r = app.layout_rect("f").expect("f");
+            let y = r.y + 15.0;
+            app.click(r.x + 8.0 + caret_x(&app, text, 10), y)
+                .expect("click");
+            app.session.ime_preedit(1, preedit, None);
+            let end = app.ime_cursor_area().expect("area").x;
+            let digit = caret_x(&app, text, 1);
+            let at = if digits_from_composition < 0.0 {
+                end - caret_x(&app, preedit, preedit.len()) + digits_from_composition * digit
+            } else {
+                end + digits_from_composition * digit
+            };
+            if at > r.right() {
+                continue;
+            }
+            assert!(at > r.x, "{at}");
+            app.click(at, y).expect("click");
+            app.session.ime_preedit(1, "", None);
+            assert_eq!(widget_state(&app, "f", "caret"), Some(expected), "{width}");
+            assert!(caret_seen(&mut app, 500.0, 200.0));
+        }
+    }
+}
+
+#[test]
 fn g96_dragging_past_the_edge_scrolls() {
     let text = "0123456789".repeat(8);
     let mut app = input_app(&text, 120);
@@ -987,18 +1127,7 @@ fn area_app(text: &str, extra: &str) -> HeadlessApp {
 }
 
 fn scroll_y(app: &HeadlessApp) -> f64 {
-    app.session
-        .engine
-        .instance_id_by_author("t")
-        .and_then(|id| {
-            app.session
-                .engine
-                .instances
-                .state(&id)?
-                .get("scroll_y")?
-                .as_f64()
-        })
-        .unwrap_or(0.0)
+    widget_state(app, "t", "scroll_y").unwrap_or(0.0)
 }
 
 const LINE_H: f32 = 21.0; // ceil(13 * 1.54)
@@ -1151,18 +1280,18 @@ fn g122_the_horizontal_bar_reaches_the_end_of_the_longest_line() {
 }
 
 fn scroll_x(app: &HeadlessApp) -> f64 {
-    app.session
-        .engine
-        .instance_id_by_author("t")
-        .and_then(|id| {
-            app.session
-                .engine
-                .instances
-                .state(&id)?
-                .get("scroll_x")?
-                .as_f64()
-        })
-        .unwrap_or(0.0)
+    widget_state(app, "t", "scroll_x").unwrap_or(0.0)
+}
+
+#[test]
+fn g92_a_reset_text_area_reports_no_old_caret() {
+    let mut app = area_app(&code(20), "");
+    app.click(100.0, 40.0).expect("focus");
+    assert!(widget_state(&app, "t", "cursor_line").is_some());
+    app.reset_edit_state("t").expect("reset");
+    for key in ["cursor_line", "cursor_col"] {
+        assert_eq!(widget_state(&app, "t", key), None);
+    }
 }
 
 #[test]
