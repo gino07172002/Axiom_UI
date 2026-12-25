@@ -369,6 +369,19 @@ pub trait WidgetPaintProvider: Send + Sync {
         self.ime_cursor_area(rect, props, state)
     }
 
+    /// [`Self::ime_cursor_area_measured`] while `preedit` is composed at the caret, for widgets
+    /// that scroll to keep the composition in view.
+    fn ime_cursor_area_composing(
+        &self,
+        rect: Rect,
+        props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+        measurer: &dyn TextMeasurer,
+        _preedit: &str,
+    ) -> Option<Rect> {
+        self.ime_cursor_area_measured(rect, props, state, measurer)
+    }
+
     /// Interactive pointer hook (`"pointerdown"`, `"pointermove"`, `"pointerup"`, `"pointercancel"`).
     /// Return `true` if handled.
     fn on_pointer_event(
@@ -804,15 +817,21 @@ impl UnifiedUiEngine {
             .any(|(sid, pid, _)| (*sid, *pid) == (surface_id, pointer_id))
     }
 
-    /// Take `id` out of `pressed` unless another button still holds it.
-    fn release_pressed(&mut self, id: &InstanceId) {
-        let held = self
-            .active_press_chains
-            .values()
-            .any(|chain| chain.first() == Some(id));
-        if !held && self.pressed.shift_remove(id) {
-            self.dirty_paint = true;
-        }
+    /// The button this pointer's capture goes by, or else the one it holds (the left one first).
+    fn held_button(&self, pointer: (u64, u32)) -> Option<PointerButton> {
+        let holds = |button: &PointerButton| {
+            self.active_press_chains
+                .contains_key(&(pointer.0, pointer.1, *button))
+        };
+        self.capture_buttons.get(&pointer).copied().or_else(|| {
+            [
+                PointerButton::Left,
+                PointerButton::Right,
+                PointerButton::Middle,
+            ]
+            .into_iter()
+            .find(holds)
+        })
     }
 
     /// Update tracked keyboard modifiers (`Ctrl`/`Shift`/`Alt`/`Meta`) for pointer multi-select
@@ -2969,7 +2988,19 @@ impl UnifiedUiEngine {
         {
             self.capture_buttons.shift_remove(&pointer);
         }
-        let ends_drag = button == self.drag_button || button == PointerButton::None;
+        // A release that names no button ends everything this pointer holds.
+        let names_no_button = kind == "pointerup" && button == PointerButton::None;
+        let button = if names_no_button {
+            self.held_button(pointer).unwrap_or(button)
+        } else {
+            button
+        };
+        let ends_drag = names_no_button || button == self.drag_button;
+        let ends_capture = names_no_button
+            || self
+                .capture_buttons
+                .get(&pointer)
+                .is_none_or(|b| *b == button);
 
         // 1. Determine target via surface capture or coordinate-only hit_test!
         let hit_at_point = self.hit_instance_at(x, y);
@@ -2984,11 +3015,10 @@ impl UnifiedUiEngine {
         };
 
         // Always consume press origin on pointerup/pointercancel even when releasing off-target (`M8.5`).
-        let pressed_chain = if kind == "pointerup" && button != PointerButton::None {
+        let pressed_chain = if kind == "pointerup" && !names_no_button {
             self.active_press_chains
                 .shift_remove(&(surface_id, pointer_id, button))
         } else if kind == "pointerup" || kind == "pointercancel" {
-            // A release that names no button ends them all.
             self.active_press_chains
                 .retain(|(sid, pid, _), _| !(*sid == surface_id && *pid == pointer_id));
             None
@@ -3188,8 +3218,17 @@ impl UnifiedUiEngine {
                 }
             }
         } else if kind == "pointercancel" {
-            self.drag_candidate = None;
-            if let Some(drag) = self.active_drag.take() {
+            if self
+                .drag_candidate
+                .as_ref()
+                .is_some_and(|c| (c.surface_id, c.pointer_id) == pointer)
+            {
+                self.drag_candidate = None;
+            }
+            if let Some(drag) = self
+                .active_drag
+                .take_if(|d| (d.surface_id, d.pointer_id) == pointer)
+            {
                 outcome.drag_drop_events.push(DragDropEvent::DragCancel {
                     source_id: drag.source_author_id,
                     payload: drag.payload,
@@ -3222,8 +3261,11 @@ impl UnifiedUiEngine {
                     self.dirty_paint = true;
                 }
             } else if kind == "pointerup" || kind == "pointercancel" {
-                for id in self.pressed.clone() {
-                    self.release_pressed(&id);
+                if !self.pressed.is_empty() {
+                    let instances = &self.instances;
+                    self.pressed
+                        .retain(|id| instances.is_captured_by_other(pointer, id));
+                    self.dirty_paint = true;
                 }
                 self.instances
                     .release_capture_on_surface(surface_id, pointer_id);
@@ -3308,9 +3350,15 @@ impl UnifiedUiEngine {
                 }
             }
             "pointerup" => {
-                self.release_pressed(&target);
-                if let Some(orig) = pressed_chain.as_ref().and_then(|c| c.first()) {
-                    self.release_pressed(orig);
+                let orig = pressed_chain.as_ref().and_then(|c| c.first());
+                for id in [Some(&target), orig].into_iter().flatten() {
+                    // Another button does not end the press of a widget that has the capture.
+                    let held = self.instances.is_captured_by_other(pointer, id)
+                        || !ends_capture
+                            && self.instances.capture_owner(surface_id, pointer_id) == Some(id);
+                    if !held && self.pressed.shift_remove(id) {
+                        self.dirty_paint = true;
+                    }
                 }
                 if button == PointerButton::Left {
                     outcome.gestures.extend(self.gestures.pointer_up(
@@ -3466,7 +3514,8 @@ impl UnifiedUiEngine {
                 && hit_chain.contains(&inst_id);
 
             // 3a. Registered widget interactive provider hook
-            if !disabled {
+            // While one pointer has a widget captured, the others do not disturb it.
+            if !disabled && !self.instances.is_captured_by_other(pointer, &inst_id) {
                 if let Some(provider) = self.widget_registry.get(&ir_node.kind).cloned() {
                     let was_ctx_menu_open = matches!(ir_node.kind.as_str(), "ContextMenu" | "Menu")
                         && self.is_context_menu_open(&inst_id);
@@ -3543,7 +3592,13 @@ impl UnifiedUiEngine {
                         self.restore_focus_for_closed_overlay(&inst_id);
                     }
                     if let Some(payload) = req_drag {
-                        self.drag_button = button;
+                        self.drag_button = match button {
+                            // Asked for while moving.
+                            PointerButton::None => {
+                                self.held_button(pointer).unwrap_or(PointerButton::Left)
+                            }
+                            pressed => pressed,
+                        };
                         self.drag_candidate = Some(DragCandidate {
                             surface_id,
                             pointer_id,
@@ -3791,7 +3846,10 @@ impl UnifiedUiEngine {
             }
         }
 
-        if self
+        if kind == "pointerup" && ends_capture {
+            self.instances
+                .release_capture_on_surface(surface_id, pointer_id);
+        } else if self
             .instances
             .capture_owner(surface_id, pointer_id)
             .is_some()
@@ -3800,23 +3858,11 @@ impl UnifiedUiEngine {
             let taken_by = if kind == "pointerdown" {
                 Some(button)
             } else {
-                self.active_press_chains
-                    .keys()
-                    .find(|(sid, pid, _)| (*sid, *pid) == pointer)
-                    .map(|(_, _, held)| *held)
+                self.held_button(pointer)
             };
             if let Some(taken_by) = taken_by {
                 self.capture_buttons.insert(pointer, taken_by);
             }
-        }
-        if kind == "pointerup"
-            && self
-                .capture_buttons
-                .get(&pointer)
-                .is_none_or(|b| *b == button || button == PointerButton::None)
-        {
-            self.instances
-                .release_capture_on_surface(surface_id, pointer_id);
         }
 
         outcome.write_proposals = self.commit_and_sync_writes();
@@ -4303,11 +4349,12 @@ impl UnifiedUiEngine {
                     let empty = IndexMap::new();
                     let props = self.resolved_props.get(focused).unwrap_or(&empty);
                     let state = self.instances.state(focused).unwrap_or(&empty);
-                    if let Some(area) = provider.ime_cursor_area_measured(
+                    if let Some(area) = provider.ime_cursor_area_composing(
                         rect,
                         props,
                         state,
                         self.text_measurer.as_ref(),
+                        &self.ime_preedit,
                     ) {
                         return Some(area);
                     }
@@ -4755,7 +4802,7 @@ impl UnifiedUiEngine {
     /// sibling beneath it (`G-93`). Containers (panels, dialogs, scrims) and open drop-downs do not
     /// let it through. `chain` holds the ancestors of `leaf`; `passed` the leaves gone through.
     fn pass_wheel_beneath(
-        &self,
+        &mut self,
         leaf: InstanceId,
         node: &IrNode,
         point: [f32; 2],
@@ -4764,7 +4811,9 @@ impl UnifiedUiEngine {
     ) {
         let spec = self.catalog.node_kind(&node.kind);
         let is_leaf = node.children.is_empty()
-            && spec.is_none_or(|s| !s.is_container || s.default_role.as_deref() == Some("button"));
+            && spec.is_none_or(|s| {
+                !s.is_container || matches!(s.default_role.as_deref(), Some("button" | "combo_box"))
+            });
         let Some(parent) = chain.front().cloned() else {
             return;
         };
@@ -4777,17 +4826,24 @@ impl UnifiedUiEngine {
         if !is_leaf || !stacked {
             return;
         }
-        let none = IndexMap::new();
-        let open = self.widget_registry.get(&node.kind).is_some_and(|p| {
-            p.overlay_hit_shape(
-                self.screen_rect_for_instance(&leaf).unwrap_or_default(),
-                self.resolved_props.get(&leaf).unwrap_or(&none),
-                self.instances.state(&leaf).unwrap_or(&none),
-            )
-            .is_some()
-        });
-        if open {
-            return;
+        if let Some(provider) = self.widget_registry.get(&node.kind).cloned() {
+            let rect = self.screen_rect_for_instance(&leaf).unwrap_or_default();
+            let mut props = self
+                .resolved_props
+                .get_mut(&leaf)
+                .map(std::mem::take)
+                .unwrap_or_default();
+            let swapped_lists = self.swap_in_borrowed_lists(&leaf, &mut props);
+            let none = IndexMap::new();
+            let state = self.instances.state(&leaf).unwrap_or(&none);
+            let open = provider.overlay_hit_shape(rect, &props, state).is_some();
+            self.swap_out_borrowed_lists(swapped_lists, &mut props);
+            if let Some(slot) = self.resolved_props.get_mut(&leaf) {
+                *slot = props;
+            }
+            if open {
+                return;
+            }
         }
         passed.push(leaf);
         let beneath = hit_test_slice_filtered(&self.hit_tree, point, &|id| {

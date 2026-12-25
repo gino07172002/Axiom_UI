@@ -528,6 +528,9 @@ impl<'a> CpuReferenceRenderer<'a> {
                     );
                 }
                 DisplayCmd::DrawImage {
+                    src_rect, dst_rect, ..
+                } if !src_rect.is_positive() || !dst_rect.is_positive() => {}
+                DisplayCmd::DrawImage {
                     texture,
                     src_rect,
                     dst_rect,

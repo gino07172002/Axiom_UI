@@ -127,6 +127,149 @@ fn g89_a_release_that_names_no_button_ends_everything() {
 }
 
 #[test]
+fn g89_the_left_release_ends_a_drag_while_another_button_is_still_held() {
+    let aul = "use Studio\nColumn #root pad=10:\n  Slider #s <-> v min=0 max=100 w=300 h=30";
+    let mut app = App::new()
+        .load_aul(aul)
+        .state("v", 0.0)
+        .into_headless()
+        .expect("headless");
+    app.frame(400.0, 200.0).expect("frame");
+    down(&mut app, PointerButton::Left, 60.0, 25.0);
+    down(&mut app, PointerButton::Right, 60.0, 25.0);
+    up(&mut app, PointerButton::Left, 60.0, 25.0);
+    let v = app.state_f64("v");
+    mv(&mut app, 160.0, 25.0);
+    assert_eq!(app.state_f64("v"), v);
+}
+
+#[test]
+fn g89_a_release_without_a_button_lets_go_of_the_scroll_bar() {
+    let aul =
+        "use Studio\nColumn #root:\n  ScrollView #list w=200 h=100:\n    Column #tall w=150 h=900";
+    let mut app = App::new().load_aul(aul).into_headless().expect("headless");
+    app.frame(300.0, 200.0).expect("frame");
+    down(&mut app, PointerButton::Left, 196.0, 10.0);
+    mv(&mut app, 196.0, 20.0);
+    up(&mut app, PointerButton::None, 196.0, 20.0);
+    let at = app.scroll_offset("list");
+    assert!(at.is_some_and(|(_, y)| y > 0.0));
+    mv(&mut app, 196.0, 60.0);
+    assert_eq!(app.scroll_offset("list"), at);
+}
+
+#[test]
+fn g89_a_drag_a_widget_starts_while_moving_is_dropped_by_the_button_it_holds() {
+    let aul = r#"
+use Studio
+Row #root:
+  TileGrid #tiles items=@items draggable=true drag_kind="asset" w=200 h=200
+  Panel #slot hit drop_target=true drop_accept="asset" w=80 h=60
+"#;
+    let mut app = App::new()
+        .load_aul(aul)
+        .state("items", list(&["a", "b"]))
+        .into_headless()
+        .expect("headless");
+    app.frame(500.0, 300.0).expect("frame");
+    down(&mut app, PointerButton::Left, 30.0, 30.0);
+    for x in [35.0, 45.0, 60.0, 80.0] {
+        mv(&mut app, x, 30.0);
+    }
+    assert!(app.active_drag().is_some());
+    up(&mut app, PointerButton::Right, 80.0, 30.0);
+    assert!(app.active_drag().is_some());
+    let s = app.layout_rect("slot").expect("slot");
+    mv(&mut app, s.x + 10.0, s.y + 10.0);
+    up(&mut app, PointerButton::Left, s.x + 10.0, s.y + 10.0);
+    assert!(app.active_drag().is_none());
+}
+
+/// Asks for its drag while the pointer moves, as a widget with its own threshold does.
+struct DragsOnMove;
+
+impl axiom_ui::WidgetPaintProvider for DragsOnMove {
+    fn emit_display_cmds(
+        &self,
+        _rect: Rect,
+        _props: &indexmap::IndexMap<String, axiom_ui::TypedValue>,
+        _state: &indexmap::IndexMap<String, axiom_ui::TypedValue>,
+        _out: &mut Vec<DisplayCmd>,
+    ) {
+    }
+
+    fn on_pointer_event(
+        &self,
+        ctx: &mut axiom_ui::WidgetEventCtx<'_>,
+        kind: &str,
+        _button: PointerButton,
+        _x: f32,
+        _y: f32,
+    ) -> bool {
+        if kind == "pointermove" && ctx.pressed && ctx.active_drag.is_none() {
+            ctx.start_drag = Some(axiom_ui::DragPayload {
+                kind: "asset".into(),
+                data: "a".into(),
+                label: "a".into(),
+            });
+        }
+        true
+    }
+}
+
+#[test]
+fn g89_a_drag_asked_for_while_moving_ends_with_the_left_button() {
+    let mut app = App::new()
+        .register_widget("DragsOnMove", std::sync::Arc::new(DragsOnMove))
+        .load_aul("use Studio\nColumn #root:\n  DragsOnMove #d w=200 h=100")
+        .into_headless()
+        .expect("headless");
+    app.frame(300.0, 200.0).expect("frame");
+    down(&mut app, PointerButton::Left, 30.0, 30.0);
+    mv(&mut app, 32.0, 30.0);
+    // Asked for again on every move until the threshold is passed at once.
+    mv(&mut app, 80.0, 30.0);
+    assert!(app.active_drag().is_some());
+    up(&mut app, PointerButton::Left, 80.0, 30.0);
+    assert!(app.active_drag().is_none());
+}
+
+fn list(items: &[&str]) -> axiom_ui::TypedValue {
+    axiom_ui::TypedValue::List(
+        items
+            .iter()
+            .map(|s| {
+                let mut rec = indexmap::IndexMap::new();
+                for key in ["id", "label", "value", "text"] {
+                    rec.insert(key.to_string(), axiom_ui::TypedValue::String(s.to_string()));
+                }
+                axiom_ui::TypedValue::Record(rec)
+            })
+            .collect(),
+    )
+}
+
+#[test]
+fn g89_another_pointer_does_not_disturb_a_captured_field() {
+    let mut app = input_app("hello world", 220);
+    let r = app.layout_rect("f").expect("f");
+    let y = r.y + 15.0;
+    let engine = &mut app.session.engine;
+    let mut send = |pointer, kind, button, x| {
+        engine
+            .pointer_event_ex(1, pointer, kind, button, x, y, 0)
+            .expect(kind);
+    };
+    send(1, "pointerdown", PointerButton::Left, r.x + 8.0);
+    send(2, "pointermove", PointerButton::None, r.x + 60.0);
+    send(2, "pointerdown", PointerButton::Left, r.x + 60.0);
+    send(2, "pointerup", PointerButton::Left, r.x + 60.0);
+    send(1, "pointermove", PointerButton::None, r.right() + 50.0);
+    send(1, "pointerup", PointerButton::Left, r.right() + 50.0);
+    assert_eq!(copied(&mut app).as_deref(), Some("hello world"));
+}
+
+#[test]
 fn g89_another_button_does_not_end_a_scroll_bar_drag_or_a_drop() {
     let aul = r#"
 use Studio
@@ -205,6 +348,19 @@ Column #root:
             "{kind}: {next:?} is under {warn:?}"
         );
     }
+}
+
+#[test]
+fn g91_text_with_a_largest_width_breaks_at_that_width() {
+    let aul = "use Studio\nColumn #root:\n  Grid #g w=240 cols=2:\n    Text #t \"some words that need two lines\" max_w=120\n    Text \"b\"\n  Text #below \"below\"";
+    let mut app = App::new().load_aul(aul).into_headless().expect("headless");
+    app.frame(400.0, 200.0).expect("frame");
+    let fonts: &FontSystem = app.session.fonts.as_ref();
+    let (_, one) = fonts.measure_text("x", "sans", 14.0, None);
+    let t = app.layout_rect("t").expect("t");
+    let below = app.layout_rect("below").expect("below");
+    assert!(t.h > one * 1.7, "{t:?}");
+    assert!(below.y + 0.01 >= t.bottom(), "{below:?} {t:?}");
 }
 
 #[test]
@@ -322,15 +478,19 @@ Overlay #root w=300 h=200:
 
 #[test]
 fn g93_the_wheel_goes_through_a_leaf_that_does_not_use_it() {
-    let mut app = App::new()
-        .load_aul(wheel_aul(
-            "  Input #edit w=120 h=30\n  Text #tag \"x\" bg=#203040 w=40 h=20",
-        ))
-        .into_headless()
-        .expect("headless");
-    app.frame(300.0, 200.0).expect("frame");
-    app.wheel(20.0, 10.0, 0.0, -50.0).expect("wheel");
-    assert_eq!(app.scroll_offset("list"), Some((0.0, 50.0)));
+    for top in [
+        "  Input #edit w=120 h=30\n  Text #tag \"x\" bg=#203040 w=40 h=20",
+        "  Button #edit \"ok\" w=120 h=30",
+        "  ComboBox #edit options=\"a|b|c\" w=120 h=30",
+    ] {
+        let mut app = App::new()
+            .load_aul(wheel_aul(top))
+            .into_headless()
+            .expect("headless");
+        app.frame(300.0, 200.0).expect("frame");
+        app.wheel(20.0, 10.0, 0.0, -50.0).expect("wheel");
+        assert_eq!(app.scroll_offset("list"), Some((0.0, 50.0)), "{top}");
+    }
 }
 
 #[test]
@@ -339,9 +499,18 @@ fn g93_containers_and_open_drop_downs_keep_the_wheel() {
         "  Panel #dialog hit w=120 h=100:\n    Input #edit w=100 h=30",
         "  Box #scrim hit bg=#00000080 w=300 h=200",
         "  ComboBox #edit options=\"a|b|c\" w=120 h=30",
+        "  ComboBox #edit options=@choices w=120 h=30",
     ] {
         let mut app = App::new()
             .load_aul(wheel_aul(top))
+            .state(
+                "choices",
+                axiom_ui::TypedValue::List(
+                    ["a", "b", "c"]
+                        .map(|s| axiom_ui::TypedValue::String(s.into()))
+                        .to_vec(),
+                ),
+            )
             .into_headless()
             .expect("headless");
         app.frame(300.0, 200.0).expect("frame");
@@ -545,6 +714,18 @@ fn g96_a_long_text_scrolls_with_the_caret() {
     app.click(r.x + 8.0, y).expect("start");
     app.type_text("-").expect("type");
     assert_eq!(app.state_str("v"), Some("-ab"));
+}
+
+#[test]
+fn g96_the_ime_rect_follows_a_long_composition() {
+    let mut app = input_app("", 80);
+    let r = app.layout_rect("f").expect("f");
+    app.click(r.x + 10.0, r.y + 15.0).expect("focus");
+    let before = app.ime_cursor_area().expect("area");
+    app.session.ime_preedit(1, "a long composition here", None);
+    let after = app.ime_cursor_area().expect("area");
+    assert!(before.x > r.x + 7.0);
+    assert!(after.x < before.x && after.x >= r.x, "{before:?} {after:?}");
 }
 
 #[test]
@@ -778,6 +959,26 @@ fn g122_the_wheel_stops_at_the_last_line_and_the_bar_can_be_dragged() {
     }
     look(&dl.commands, r, &mut seen);
     assert!(seen);
+}
+
+#[test]
+fn g122_the_bar_of_a_low_field_can_still_be_dragged() {
+    let aul = "use Studio\nColumn #root pad=10:\n  TextArea #t <-> v w=300 h=30";
+    let mut app = App::new()
+        .load_aul(aul)
+        .state("v", code(60))
+        .into_headless()
+        .expect("headless");
+    app.frame(500.0, 300.0).expect("frame");
+    let r = app.layout_rect("t").expect("t");
+    down(&mut app, PointerButton::Left, r.right() - 5.0, r.y + 6.0);
+    mv(&mut app, r.right() - 5.0, r.bottom() + 40.0);
+    let max = 60.0 * LINE_H as f64 + 16.0 - 30.0;
+    assert!((scroll_y(&app) - max).abs() < 0.6, "{}", scroll_y(&app));
+    // A reset while the bar is held lets go of it.
+    assert!(app.reset_edit_state("t").expect("reset"));
+    mv(&mut app, r.right() - 5.0, r.bottom() + 30.0);
+    assert_eq!(scroll_y(&app), 0.0);
 }
 
 #[test]

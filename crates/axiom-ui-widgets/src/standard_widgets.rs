@@ -1707,6 +1707,25 @@ impl InputWidget {
         stored.min((width - (rect.w - 2.0 * Self::PAD).max(1.0)).max(0.0))
     }
 
+    /// [`Self::scroll_x`] while `preedit` is composed at `caret`: its end stays in view.
+    fn composing_scroll_x(
+        rect: Rect,
+        props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+        (text, caret): (&str, usize),
+        preedit: &str,
+        measurer: &dyn TextMeasurer,
+    ) -> f32 {
+        let scroll = Self::scroll_x(rect, props, state, text, measurer);
+        if preedit.is_empty() {
+            return scroll;
+        }
+        let (fam, size) = Self::font(props);
+        let shown = format!("{}{preedit}{}", &text[..caret], &text[caret..]);
+        let end_x = measurer.cursor_x_for_byte(&shown, caret + preedit.len(), fam, size, 400);
+        scroll_to_caret(scroll, end_x, rect.w - 2.0 * Self::PAD)
+    }
+
     fn follow_caret(ctx: &mut WidgetEventCtx<'_>, text: &str, caret: usize) {
         let (fam, size) = Self::font(ctx.props);
         let caret_x = ctx
@@ -1884,6 +1903,17 @@ impl WidgetPaintProvider for InputWidget {
         state: &IndexMap<String, TypedValue>,
         measurer: &dyn TextMeasurer,
     ) -> Option<Rect> {
+        self.ime_cursor_area_composing(rect, props, state, measurer, "")
+    }
+
+    fn ime_cursor_area_composing(
+        &self,
+        rect: Rect,
+        props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+        measurer: &dyn TextMeasurer,
+        preedit: &str,
+    ) -> Option<Rect> {
         let text = Self::current_text(props, state);
         let caret = clamp_boundary(
             &text,
@@ -1894,7 +1924,8 @@ impl WidgetPaintProvider for InputWidget {
                 .unwrap_or(text.len()),
         );
         let (fam, size) = Self::font(props);
-        let scroll = Self::scroll_x(rect, props, state, &text, measurer);
+        let scroll =
+            Self::composing_scroll_x(rect, props, state, (&text, caret), preedit, measurer);
         let cx =
             rect.x + Self::PAD + measurer.cursor_x_for_byte(&text, caret, fam, size, 400) - scroll;
         Some(Rect::new(
@@ -1981,14 +2012,14 @@ impl WidgetPaintProvider for InputWidget {
         } else {
             text.clone()
         };
-        let mut scroll = Self::scroll_x(ctx.rect, ctx.props, ctx.state, &text, ctx.text_measurer);
-        if ctx.focused && !ctx.ime_preedit.is_empty() {
-            let end = caret + ctx.ime_preedit.len();
-            let end_x = ctx
-                .text_measurer
-                .cursor_x_for_byte(&display_str, end, fam, size, 400);
-            scroll = scroll_to_caret(scroll, end_x, ctx.rect.w - 2.0 * Self::PAD);
-        }
+        let scroll = Self::composing_scroll_x(
+            ctx.rect,
+            ctx.props,
+            ctx.state,
+            (&text, caret),
+            if ctx.focused { ctx.ime_preedit } else { "" },
+            ctx.text_measurer,
+        );
         let tx = ctx.rect.x + Self::PAD - scroll;
 
         if ctx.focused && caret != anchor {
@@ -2272,7 +2303,8 @@ struct TextAreaBar {
 
 impl TextAreaBar {
     fn new(track: [f32; 2], shown: f32, scroll: f32, max_scroll: f32) -> Self {
-        let len = (track[1] * shown).clamp(24.0_f32.min(track[1]), track[1]);
+        // Never all of the track: something is left to drag along.
+        let len = (track[1] * shown).clamp(24.0_f32.min(track[1] * 0.5), track[1]);
         let at = track[0] + (scroll / max_scroll).clamp(0.0, 1.0) * (track[1] - len);
         Self {
             track,
@@ -3641,7 +3673,7 @@ impl WidgetPaintProvider for TextAreaWidget {
         if kind == "pointermove" && ctx.pressed {
             let number = |key: &str| ctx.state.get(key).and_then(TypedValue::as_f64);
             if let (Some(axis), Some(grab)) = (number("__drag_bar"), number("__drag_bar_at")) {
-                let axis = axis as usize;
+                let axis = usize::from(axis >= 1.0);
                 let text = Self::current_text(ctx.props, ctx.state);
                 let bar = Self::view(ctx, &text).bar(axis);
                 if let Some(bar) = bar {
@@ -3724,7 +3756,15 @@ impl WidgetPaintProvider for TextAreaWidget {
         ] {
             state.shift_remove(&key);
         }
-        for key in ["caret", "sel_anchor", "scroll_y", "scroll_x", "__selecting"] {
+        for key in [
+            "caret",
+            "sel_anchor",
+            "scroll_y",
+            "scroll_x",
+            "__selecting",
+            "__drag_bar",
+            "__drag_bar_at",
+        ] {
             state.shift_remove(key);
         }
     }

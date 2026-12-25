@@ -539,11 +539,9 @@ fn measure_node(
         let (intr_w, intr_h) = if let Some((iw, ih)) = node.intrinsic_size {
             (iw, ih)
         } else if let Some((ref txt, ref fam, sz)) = node.text {
-            let wrap_w = if inner_max_w.is_finite() {
-                Some(inner_max_w)
-            } else {
-                None
-            };
+            // The lines break at the width the text ends up with, so `max_w` counts too.
+            let widest = inner_max_w.min((s.max_width - pad_h).max(0.0));
+            let wrap_w = widest.is_finite().then_some(widest);
             measurer.measure_text_weighted(txt, fam, sz, node.text_weight, wrap_w)
         } else {
             (0.0, 0.0)

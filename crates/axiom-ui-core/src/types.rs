@@ -888,7 +888,7 @@ impl Shape {
     }
 
     pub fn contains_point_with_rule(&self, px: f32, py: f32, rule: FillRule) -> bool {
-        if !px.is_finite() || !py.is_finite() {
+        if !px.is_finite() || !py.is_finite() || self.is_empty() {
             return false;
         }
         match self {

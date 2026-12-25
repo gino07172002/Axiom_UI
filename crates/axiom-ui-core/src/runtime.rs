@@ -419,6 +419,14 @@ impl InstanceTree {
         self.surface_capture.get(&(surface_id, pointer_id))
     }
 
+    /// Whether another pointer of the same surface than `pointer` (surface, pointer) has `id`
+    /// captured.
+    pub fn is_captured_by_other(&self, pointer: (u64, u32), id: &InstanceId) -> bool {
+        self.surface_capture
+            .iter()
+            .any(|((sid, pid), owner)| *sid == pointer.0 && *pid != pointer.1 && owner == id)
+    }
+
     pub fn is_node_effectively_hidden(&self, id: &InstanceId) -> bool {
         is_effectively_hidden(&self.nodes, id)
     }

@@ -2,7 +2,7 @@
 
 use axiom_ui_core::{
     Affine2D, Color, ColorProfile, DisplayCmd, DisplayList, FillRule, GradientStop, LinearGradient,
-    PaintFill, Rect, Shape, StrokeStyle,
+    NineSlice, NineSliceCenter, PaintFill, Rect, ResourceHandle, Shape, StrokeStyle,
 };
 use axiom_ui_render::{
     AxiomWgpuRenderer, CpuImage, CpuReferenceRenderer, FontSystem, HeadlessGpuContext,
@@ -393,7 +393,8 @@ fn geometry_without_extent_is_valid_and_draws_nothing() {
     for shape in [
         Shape::rect(10.5, 10.5, 0.0, 20.0),
         Shape::rounded_rect(10.5, 10.5, 20.0, 0.0, 4.0),
-        Shape::circle(20.0, 20.0, 0.0),
+        // On the centre of a pixel.
+        Shape::circle(20.5, 20.5, 0.0),
     ] {
         cmds.push(fill(shape.clone(), true));
         cmds.push(stroke(shape.clone(), 2.0, true));
@@ -419,6 +420,27 @@ fn geometry_without_extent_is_valid_and_draws_nothing() {
             .render(&dl)
             .expect("cpu");
         assert!(cpu.rgba.iter().all(|v| *v == 0), "cpu {cmd:?}");
+    }
+    // The margins of a nine-slice do not make up for a source without any width.
+    let texture = ResourceHandle::new(7, 1);
+    let mut cpu = CpuReferenceRenderer::new(&b.fonts);
+    let mut white = CpuImage::new(32, 32);
+    white.rgba.fill(255);
+    cpu.register_image(texture, white);
+    let image = |w| DisplayCmd::DrawImage {
+        texture,
+        src_rect: Rect::new(16.0, 0.0, w, 32.0),
+        dst_rect: Rect::new(4.0, 4.0, 40.0, 40.0),
+        tint: Color::WHITE,
+        nine_slice: Some(NineSlice {
+            margins: [8, 8, 8, 8],
+            center: NineSliceCenter::Stretch,
+        }),
+    };
+    for (w, drawn) in [(16.0, true), (0.0, false)] {
+        let dl = Bench::list(vec![image(w)], ColorProfile::SrgbCompatibility);
+        let img = cpu.render(&dl).expect("cpu");
+        assert_eq!(img.rgba.iter().any(|v| *v != 0), drawn, "{w}");
     }
     for bad in [-1.0, f32::NAN] {
         let dl = Bench::list(
