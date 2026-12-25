@@ -786,10 +786,16 @@ impl UnifiedUiEngine {
         }
         self.active_press_chains
             .retain(|(sid, _, _), _| *sid != surface_id);
-        if !self.pressed.is_empty() {
-            self.pressed.clear();
-            self.dirty_paint = true;
-        }
+        let (chains, instances) = (&self.active_press_chains, &self.instances);
+        let held = self.pressed.len();
+        self.pressed.retain(|id| {
+            chains.values().any(|chain| chain.first() == Some(id))
+                || instances
+                    .surface_capture
+                    .iter()
+                    .any(|((sid, _), owner)| *sid != surface_id && owner == id)
+        });
+        self.dirty_paint |= self.pressed.len() != held;
         let stale_ptrs: Vec<u32> = self
             .instances
             .surface_capture
@@ -815,8 +821,9 @@ impl UnifiedUiEngine {
         if self.instances.capture_owner(pointer.0, pointer.1).is_none() {
             return FrameInputOutcome::default();
         }
-        // The presses of the other buttons go on.
+        // What the other buttons do goes on.
         let presses = self.active_press_chains.clone();
+        let candidate = self.drag_candidate.clone();
         let ([x, y], now_ms) = (self.last_pointer_pos, self.last_time_ms);
         let outcome = self.pointer_event_ex(
             pointer.0,
@@ -828,6 +835,7 @@ impl UnifiedUiEngine {
             now_ms,
         );
         self.active_press_chains = presses;
+        self.drag_candidate = candidate;
         self.instances
             .release_capture_on_surface(pointer.0, pointer.1);
         outcome.unwrap_or_default()
@@ -871,6 +879,8 @@ impl UnifiedUiEngine {
         };
         let mut alone = node.clone();
         alone.children.clear();
+        // Also while it is hidden.
+        alone.condition = None;
         let Ok(bindings) = self.reactive.evaluate_all() else {
             return last;
         };
@@ -911,6 +921,16 @@ impl UnifiedUiEngine {
                 .map(|(_, _, button)| *button)
         };
         self.capture_buttons.get(&pointer).copied().or_else(held)
+    }
+
+    /// The first button of this pointer that went down on `id` and is still held, or else
+    /// [`Self::held_button`].
+    fn held_button_on(&self, pointer: (u64, u32), id: &InstanceId) -> Option<PointerButton> {
+        self.active_press_chains
+            .iter()
+            .find(|((sid, pid, _), chain)| (*sid, *pid) == pointer && chain.contains(id))
+            .map(|((_, _, button), _)| *button)
+            .or_else(|| self.held_button(pointer))
     }
 
     /// Update tracked keyboard modifiers (`Ctrl`/`Shift`/`Alt`/`Meta`) for pointer multi-select
@@ -1757,16 +1777,11 @@ impl UnifiedUiEngine {
     /// and gesture tracker without emitting a duplicate drop event.
     pub fn take_active_drag(&mut self) -> Option<ActiveDrag> {
         let drag = self.active_drag.take()?;
-        if self
-            .drag_candidate
-            .as_ref()
-            .is_some_and(|c| c.surface_id == drag.surface_id && c.pointer_id == drag.pointer_id)
-        {
-            self.drag_candidate = None;
-        }
         // What another button of this pointer holds is not part of the drag.
         let pointer = (drag.surface_id, drag.pointer_id);
         let dragged_by = self.drag_button;
+        self.drag_candidate
+            .take_if(|c| (c.surface_id, c.pointer_id) == pointer && c.button == dragged_by);
         let captured_by_it = self
             .capture_buttons
             .get(&pointer)
@@ -3731,15 +3746,9 @@ impl UnifiedUiEngine {
                     }
                     if let Some(payload) = req_drag {
                         let button = match button {
-                            // Asked for while moving: by the first button that went down on it.
+                            // Asked for while moving.
                             PointerButton::None => self
-                                .active_press_chains
-                                .iter()
-                                .find(|((sid, pid, _), chain)| {
-                                    (*sid, *pid) == pointer && chain.contains(&inst_id)
-                                })
-                                .map(|((_, _, held), _)| *held)
-                                .or_else(|| self.held_button(pointer))
+                                .held_button_on(pointer, &inst_id)
                                 .unwrap_or(PointerButton::Left),
                             pressed => pressed,
                         };
@@ -3862,11 +3871,14 @@ impl UnifiedUiEngine {
                 }
                 if let Some(req_cap) = beh_out.capture_requested {
                     if req_cap {
-                        let _ = self.instances.set_capture_on_surface(
-                            surface_id,
-                            pointer_id,
-                            inst_id.clone(),
-                        );
+                        // One pointer at a time, as for the widget itself.
+                        if !self.instances.is_captured_by_other(pointer, &inst_id) {
+                            let _ = self.instances.set_capture_on_surface(
+                                surface_id,
+                                pointer_id,
+                                inst_id.clone(),
+                            );
+                        }
                     } else if kind != "pointerup" || ends_capture {
                         self.instances
                             .release_capture_on_surface(surface_id, pointer_id);
@@ -3996,16 +4008,15 @@ impl UnifiedUiEngine {
         if kind == "pointerup" && ends_capture {
             self.instances
                 .release_capture_on_surface(surface_id, pointer_id);
-        } else if self
+        } else if let Some(owner) = self
             .instances
             .capture_owner(surface_id, pointer_id)
-            .is_some()
-            && !self.capture_buttons.contains_key(&pointer)
+            .filter(|_| !self.capture_buttons.contains_key(&pointer))
         {
             let taken_by = if kind == "pointerdown" {
                 Some(button)
             } else {
-                self.held_button(pointer)
+                self.held_button_on(pointer, owner)
             };
             if let Some(taken_by) = taken_by {
                 self.capture_buttons.insert(pointer, taken_by);

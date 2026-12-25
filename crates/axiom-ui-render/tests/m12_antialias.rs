@@ -296,6 +296,13 @@ fn an_arc_of_more_than_one_turn_is_a_ring_and_a_bow_tie_is_seen() {
         let drawn = area(&b.draw(vec![arc(from, to, 3.0)], 1.0));
         assert!((whole - drawn).abs() < 4.0, "{whole} {drawn}");
     }
+    // The reference draws two turns with as many corners as one.
+    let reference = |end| {
+        let dl = Bench::list(vec![arc(0.0, end, 3.0)], ColorProfile::SrgbCompatibility);
+        let cpu = CpuReferenceRenderer::new(&b.fonts).render(&dl);
+        reds(&cpu.expect("cpu"))
+    };
+    assert!(reference(360.0) == reference(720.0));
     let bow_tie = vec![[10.0, 10.0], [50.0, 50.0], [10.0, 50.0], [50.0, 10.0]];
     let drawn = area(&b.draw(vec![fill(Shape::polygon(bow_tie), true)], 1.0));
     assert!(drawn > 700.0, "{drawn}");

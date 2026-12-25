@@ -688,8 +688,10 @@ fn fit_heights(
     let content_h = if node.children.is_empty() {
         // As wide as its longest line or wider: the lines break where they did, unless `w` or `max_w`
         // broke them and the container does not go by it.
-        let widest = resolve_dim(s.width, width, s.min_width, s.max_width).unwrap_or(s.max_width);
-        let fits = width + 0.01 >= measured_w && width <= widest + 0.01;
+        let explicit_w = resolve_dim(s.width, width, s.min_width, s.max_width);
+        let widest = explicit_w.unwrap_or(s.max_width);
+        let needed = explicit_w.map_or(measured_w, |w| w.max(measured_w));
+        let fits = width + 0.01 >= needed && width <= widest + 0.01;
         let one_line = node.intrinsic_size.is_some() || s.algorithm == CUT_OFF_LINE;
         if explicit_h.is_some() || one_line || fits {
             return measured_h;

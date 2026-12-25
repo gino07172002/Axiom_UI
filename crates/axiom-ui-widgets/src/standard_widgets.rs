@@ -1710,12 +1710,15 @@ impl InputWidget {
         let number = |key: &str| state.get(key).and_then(TypedValue::as_f64);
         let stored = number("scroll_x").unwrap_or(0.0) as f32;
         let view_w = (rect.w - 2.0 * Self::PAD).max(1.0);
-        // The offset was chosen for another width of the field: go to the caret again.
-        let resized = number("__scroll_view_w").is_some_and(|w| (w as f32 - view_w).abs() > 0.01);
+        let (fam, size) = Self::font(props);
+        // The offset was chosen for another width or font of the field: go to the caret again.
+        let differs = |key, now: f32| number(key).is_some_and(|v| (v as f32 - now).abs() > 0.01);
+        let resized = differs("__scroll_view_w", view_w)
+            || differs("__scroll_font", size)
+            || matches!(state.get("__scroll_family"), Some(TypedValue::String(f)) if f != fam);
         if stored <= 0.0 && !resized {
             return 0.0;
         }
-        let (fam, size) = Self::font(props);
         let x_of = |byte| measurer.cursor_x_for_byte(text, byte, fam, size, 400);
         let scroll = stored.clamp(0.0, (x_of(text.len()) - view_w).max(0.0));
         match number("caret") {
@@ -1728,10 +1731,17 @@ impl InputWidget {
 
     fn store_scroll(ctx: &mut WidgetEventCtx<'_>, scroll: f32) {
         let view_w = (ctx.rect.w - 2.0 * Self::PAD).max(1.0);
-        for (key, value) in [("scroll_x", scroll), ("__scroll_view_w", view_w)] {
+        let (fam, size) = Self::font(ctx.props);
+        for (key, value) in [
+            ("scroll_x", scroll),
+            ("__scroll_view_w", view_w),
+            ("__scroll_font", size),
+        ] {
             ctx.state
                 .insert(key.into(), TypedValue::Float(value as f64));
         }
+        ctx.state
+            .insert("__scroll_family".into(), TypedValue::String(fam.into()));
     }
 
     /// Scroll offset ([`Self::scroll_x`]) and caret (from the start of the text) while `preedit` is
@@ -2231,6 +2241,8 @@ impl WidgetPaintProvider for InputWidget {
             "sel_anchor",
             "scroll_x",
             "__scroll_view_w",
+            "__scroll_font",
+            "__scroll_family",
             "__selecting",
         ] {
             state.shift_remove(key);

@@ -406,6 +406,150 @@ Row #root:
     assert!(v > 60.0, "{v}");
 }
 
+/// Takes the pointer at the first move while it is pressed.
+struct TakesLate;
+
+impl axiom_ui::WidgetPaintProvider for TakesLate {
+    fn emit_display_cmds(
+        &self,
+        _rect: Rect,
+        _props: &indexmap::IndexMap<String, axiom_ui::TypedValue>,
+        _state: &indexmap::IndexMap<String, axiom_ui::TypedValue>,
+        _out: &mut Vec<DisplayCmd>,
+    ) {
+    }
+
+    fn on_pointer_event(
+        &self,
+        ctx: &mut axiom_ui::WidgetEventCtx<'_>,
+        kind: &str,
+        _button: PointerButton,
+        _x: f32,
+        _y: f32,
+    ) -> bool {
+        if kind == "pointermove" && ctx.pressed {
+            ctx.request_capture = Some(true);
+        }
+        true
+    }
+}
+
+#[test]
+fn g89_a_late_capture_belongs_to_the_button_that_pressed_its_widget() {
+    let aul = "use Studio\nRow #root:\n  Button #a \"a\" w=100 h=60\n  TakesLate #b w=100 h=60";
+    let mut app = App::new()
+        .register_widget("TakesLate", std::sync::Arc::new(TakesLate))
+        .load_aul(aul)
+        .into_headless()
+        .expect("headless");
+    app.frame(300.0, 200.0).expect("frame");
+    let b = app.layout_rect("b").expect("b");
+    down(&mut app, PointerButton::Right, 30.0, 30.0);
+    down(&mut app, PointerButton::Left, b.x + 30.0, 30.0);
+    mv(&mut app, b.x + 40.0, 30.0);
+    let owned = |app: &HeadlessApp| !app.session.engine.instances.surface_capture.is_empty();
+    assert!(owned(&app));
+    up(&mut app, PointerButton::Left, b.x + 40.0, 30.0);
+    assert!(!owned(&app));
+}
+
+#[test]
+fn g89_a_field_that_captures_by_itself_and_by_its_handler_goes_on_with_a_second_pointer() {
+    let aul = r#"
+use Studio
+Column #root:
+  Input #f <-> v w=200 h=30:
+    on press:
+      request_capture
+"#;
+    let mut app = App::new()
+        .allow_capture_control(true)
+        .load_aul(aul)
+        .state("v", "some words to select")
+        .into_headless()
+        .expect("headless");
+    app.frame(300.0, 200.0).expect("frame");
+    let mut send = |pointer, kind, button, x| {
+        let engine = &mut app.session.engine;
+        engine
+            .pointer_event_ex(1, pointer, kind, button, x, 15.0, 0)
+            .expect(kind);
+        let id = engine.instance_id_by_author("f").expect("f");
+        let state = engine.instances.state(&id).expect("state");
+        state.get("caret").and_then(|c| c.as_f64())
+    };
+    let first = send(1, "pointerdown", PointerButton::Left, 20.0);
+    send(2, "pointerdown", PointerButton::Left, 60.0);
+    let dragged = send(1, "pointermove", PointerButton::None, 120.0);
+    assert!(dragged > first, "{dragged:?} {first:?}");
+}
+
+#[test]
+fn g89_a_drop_leaves_the_drag_another_button_asked_for() {
+    let aul = r#"
+use Studio
+Row #root:
+  Both #d w=100 h=60
+  Panel #slot hit drop_target=true drop_accept="asset" w=100 h=60
+"#;
+    for handed_over in [false, true] {
+        let mut app = App::new()
+            .register_widget("Both", std::sync::Arc::new(TakesAndDrags))
+            .load_aul(aul)
+            .into_headless()
+            .expect("headless");
+        app.frame(400.0, 100.0).expect("frame");
+        let slot = app.layout_rect("slot").expect("slot");
+        down(&mut app, PointerButton::Left, 20.0, 15.0);
+        mv(&mut app, 60.0, 15.0);
+        assert!(app.active_drag().is_some());
+        down(&mut app, PointerButton::Right, 60.0, 15.0);
+        if handed_over {
+            assert!(app.session.take_active_drag(1).is_some());
+        } else {
+            up(&mut app, PointerButton::Left, slot.x + 20.0, 20.0);
+        }
+        assert!(app.active_drag().is_none());
+        mv(&mut app, slot.x + 40.0, 25.0);
+        assert!(app.active_drag().is_some(), "{handed_over}");
+        up(&mut app, PointerButton::Right, slot.x + 40.0, 25.0);
+        assert!(app.active_drag().is_none(), "{handed_over}");
+    }
+}
+
+/// Takes the pointer and asks for a drag on every button.
+struct TakesAndDrags;
+
+impl axiom_ui::WidgetPaintProvider for TakesAndDrags {
+    fn emit_display_cmds(
+        &self,
+        _rect: Rect,
+        _props: &indexmap::IndexMap<String, axiom_ui::TypedValue>,
+        _state: &indexmap::IndexMap<String, axiom_ui::TypedValue>,
+        _out: &mut Vec<DisplayCmd>,
+    ) {
+    }
+
+    fn on_pointer_event(
+        &self,
+        ctx: &mut axiom_ui::WidgetEventCtx<'_>,
+        kind: &str,
+        button: PointerButton,
+        _x: f32,
+        _y: f32,
+    ) -> bool {
+        if kind == "pointerdown" {
+            ctx.request_capture = Some(true);
+            ctx.start_drag = Some(axiom_ui::DragPayload {
+                kind: "asset".into(),
+                data: format!("{button:?}"),
+                label: String::new(),
+            });
+        }
+        true
+    }
+}
+
 /// Asks for a drag while moving once the right button went down on it; the left one takes the pointer.
 struct DragsLateOnRight;
 
@@ -512,6 +656,23 @@ fn g89_cancelling_one_surface_leaves_the_drag_of_another() {
     assert!(app.active_drag().is_some());
     app.session.engine.cancel_surface_interactions(1);
     assert!(app.active_drag().is_none());
+}
+
+#[test]
+fn g89_cancelling_one_surface_leaves_a_slider_of_another() {
+    let mut app = App::new()
+        .load_aul("use Studio\nColumn #root:\n  Slider #s <-> v min=0 max=100 w=300 h=30")
+        .state("v", 0.0)
+        .into_headless()
+        .expect("headless");
+    app.frame(400.0, 100.0).expect("frame");
+    down(&mut app, PointerButton::Left, 30.0, 15.0);
+    app.session.engine.cancel_surface_interactions(2);
+    mv(&mut app, 200.0, 15.0);
+    assert!(app.state_f64("v").expect("v") > 40.0);
+    app.session.engine.cancel_surface_interactions(1);
+    mv(&mut app, 30.0, 15.0);
+    assert!(app.state_f64("v").expect("v") > 40.0);
 }
 
 #[test]
@@ -920,6 +1081,20 @@ fn g91_text_with_a_largest_width_breaks_at_that_width() {
 }
 
 #[test]
+fn g91_a_text_wider_than_its_track_reserves_the_lines_it_is_painted_with() {
+    let aul = "use Studio\nColumn #root:\n  Grid #g w=100 cols=[100px]:\n    Text #t \"one two three four five six\" w=300 pad=0\n  Button #below \"below\"";
+    let mut app = App::new().load_aul(aul).into_headless().expect("headless");
+    app.frame(400.0, 200.0).expect("frame");
+    let fonts: &FontSystem = app.session.fonts.as_ref();
+    let text = "one two three four five six";
+    let (_, painted) = fonts.measure_text(text, "sans", 14.0, Some(100.0));
+    let t = app.layout_rect("t").expect("t");
+    let below = app.layout_rect("below").expect("below");
+    assert!(t.w < 101.0 && t.h + 0.01 >= painted, "{t:?} {painted}");
+    assert!(below.y + 0.01 >= t.bottom(), "{below:?} {t:?}");
+}
+
+#[test]
 fn g91_the_layout_follows_a_bound_truncate_and_weight() {
     let aul = "use Studio\nColumn #root:\n  Text #t \"some words that need more lines\" w=100 truncate=@short weight=@weight\n  Row:\n    Text #r \"some words\" weight=@weight";
     let mut app = App::new()
@@ -1159,6 +1334,34 @@ fn reset_before_the_frame_that_shows_it(doc_id: &str) {
     app.frame(300.0, 100.0).expect("frame");
     app.shortcut("Ctrl+Z").expect("undo");
     assert_eq!(app.state_str("v"), Some("a"));
+}
+
+#[test]
+fn g92_a_field_hidden_by_its_condition_is_reset_too() {
+    let aul = "use Studio\nColumn #root:\n  TextArea #f <-> v doc_id=\"a\" w=200 h=60";
+    let mut app = App::new()
+        .load_aul(aul)
+        .state("v", "")
+        .state("show", true)
+        .into_headless()
+        .expect("headless");
+    // A host can set it on the field itself; `if` in a document wraps the field.
+    let mut next = app.session.engine.template.clone();
+    next.revision += 1;
+    next.root.children[0].condition = Some("@show".into());
+    app.session.engine.update_template(next).expect("template");
+    app.frame(300.0, 100.0).expect("frame");
+    app.click(150.0, 15.0).expect("focus");
+    app.type_text("!").expect("type");
+    app.set_state("show", false);
+    app.frame(300.0, 100.0).expect("frame");
+    assert!(app.layout_rect("f").is_none_or(|r| r.h <= 0.0));
+    assert!(app.reset_edit_state("f").expect("reset"));
+    app.set_state("show", true);
+    app.frame(300.0, 100.0).expect("frame");
+    app.click(150.0, 15.0).expect("focus");
+    app.shortcut("Ctrl+Z").expect("undo");
+    assert_eq!(app.state_str("v"), Some("!"));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1526,6 +1729,28 @@ fn g96_the_caret_stays_in_view_when_the_field_gets_narrower() {
             let again = app.ime_cursor_area().expect("area").x;
             assert!((at - again).abs() < 0.6, "{at} {again} {by_key}");
         }
+    }
+}
+
+#[test]
+fn g96_the_caret_stays_in_view_when_the_font_changes() {
+    let aul = "use Studio\nRow #root:\n  Input #f <-> v font=@size font_family=@family w=200 h=30";
+    let mut app = App::new()
+        .load_aul(aul)
+        .state("v", "0123456789".repeat(12).as_str())
+        .state("size", 20.0)
+        .state("family", "monospace")
+        .into_headless()
+        .expect("headless");
+    app.frame(300.0, 100.0).expect("frame");
+    app.click(100.0, 15.0).expect("focus");
+    for _ in 0..60 {
+        app.shortcut("ArrowRight").expect("right");
+    }
+    for (size, family) in [(20.0, "monospace"), (9.0, "monospace"), (24.0, "sans")] {
+        app.set_state("size", size);
+        app.set_state("family", family);
+        assert!(caret_seen(&mut app, 300.0, 100.0), "{size} {family}");
     }
 }
 

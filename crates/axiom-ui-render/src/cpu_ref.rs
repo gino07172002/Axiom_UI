@@ -773,6 +773,8 @@ impl<'a> CpuReferenceRenderer<'a> {
         world: Affine2D,
         clips: &[ClipEntry],
     ) {
+        // More than one turn is the same ring.
+        let end_deg = end_deg.clamp(start_deg - 360.0, start_deg + 360.0);
         let steps = 40usize;
         let pts: Vec<[f32; 2]> = (0..=steps)
             .map(|i| {
