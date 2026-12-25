@@ -775,24 +775,14 @@ impl UnifiedUiEngine {
     /// Cancel all active presses, pointer captures, gestures, and IME preedit for a surface
     /// (called on OS focus loss or window blur, `M8.5`).
     pub fn cancel_surface_interactions(&mut self, surface_id: u64) {
-        // While they still have their captures: the widgets must hear that their drags are over.
         let captured: Vec<u32> = self
             .instances
             .surface_capture
             .keys()
             .filter_map(|(sid, pid)| (*sid == surface_id).then_some(*pid))
             .collect();
-        let ([x, y], now_ms) = (self.last_pointer_pos, self.last_time_ms);
         for pid in captured {
-            let _ = self.pointer_event_ex(
-                surface_id,
-                pid,
-                "pointercancel",
-                PointerButton::None,
-                x,
-                y,
-                now_ms,
-            );
+            self.cancel_capture((surface_id, pid));
         }
         self.active_press_chains
             .retain(|(sid, _, _), _| *sid != surface_id);
@@ -815,9 +805,32 @@ impl UnifiedUiEngine {
             self.ime_preedit_cursor = None;
             self.dirty_paint = true;
         }
-        if self.drag_candidate.take().is_some() || self.active_drag.take().is_some() {
-            self.dirty_paint = true;
+        let candidate = self.drag_candidate.take_if(|c| c.surface_id == surface_id);
+        let drag = self.active_drag.take_if(|d| d.surface_id == surface_id);
+        self.dirty_paint |= candidate.is_some() || drag.is_some();
+    }
+
+    /// Take the capture of `pointer` away. The widget that has it hears that its drag is over.
+    fn cancel_capture(&mut self, pointer: (u64, u32)) -> FrameInputOutcome {
+        if self.instances.capture_owner(pointer.0, pointer.1).is_none() {
+            return FrameInputOutcome::default();
         }
+        // The presses of the other buttons go on.
+        let presses = self.active_press_chains.clone();
+        let ([x, y], now_ms) = (self.last_pointer_pos, self.last_time_ms);
+        let outcome = self.pointer_event_ex(
+            pointer.0,
+            pointer.1,
+            "pointercancel",
+            PointerButton::None,
+            x,
+            y,
+            now_ms,
+        );
+        self.active_press_chains = presses;
+        self.instances
+            .release_capture_on_surface(pointer.0, pointer.1);
+        outcome.unwrap_or_default()
     }
 
     /// Let a text field start afresh because it now edits something else: its undo history, selection
@@ -847,28 +860,31 @@ impl UnifiedUiEngine {
     }
 
     /// Properties of `id` by the bindings as they are now: the last frame may have seen older ones.
-    fn current_props(&self, id: &InstanceId) -> IndexMap<String, TypedValue> {
-        let mut props = self.resolved_props.get(id).cloned().unwrap_or_default();
-        let node = self
-            .id_to_node_index
-            .get(id)
+    fn current_props(&mut self, id: &InstanceId) -> IndexMap<String, TypedValue> {
+        let last = self.resolved_props.get(id).cloned().unwrap_or_default();
+        let path = self.id_to_node_index.get(id).cloned();
+        let node = path
+            .as_ref()
             .and_then(|p| node_at_path(&self.active_root, p));
-        let (Some(node), true) = (node, self.reactive.revision() != self.last_reactive_rev) else {
-            return props;
+        let (Some(node), Some(mut path)) = (node, path) else {
+            return last;
         };
+        let mut alone = node.clone();
+        alone.children.clear();
         let Ok(bindings) = self.reactive.evaluate_all() else {
-            return props;
+            return last;
         };
-        let state = self.instances.state(id);
-        let state = state.map(typed_state_to_expr).unwrap_or_default();
-        let mut budget = ExecutionBudget::default();
-        for (key, value) in &node.props {
-            let theme = &self.template.theme;
-            if let Ok(Some(value)) = eval_prop_value(value, theme, &bindings, &state, &mut budget) {
-                props.insert(key.clone(), value);
-            }
-        }
-        props
+        // Without earlier values nothing starts a transition; the frame's own values come back after.
+        let resolved = self.resolve_node_recursive(
+            &alone,
+            &mut path,
+            &bindings,
+            &IndexMap::new(),
+            false,
+            &mut ExecutionBudget::default(),
+        );
+        let now = self.resolved_props.insert(id.clone(), last.clone());
+        now.filter(|_| resolved.is_ok()).unwrap_or(last)
     }
 
     /// Whether any button of this pointer is held on this session.
@@ -1784,8 +1800,7 @@ impl UnifiedUiEngine {
             }
         }
         if captured_by_it {
-            self.instances
-                .release_capture_on_surface(drag.surface_id, drag.pointer_id);
+            self.cancel_capture(pointer);
         }
         self.gestures.cancel_pointer(drag.pointer_id);
         self.dirty_paint = true;
@@ -3307,10 +3322,14 @@ impl UnifiedUiEngine {
                             // By another button than the one that dragged.
                             self.pressed.insert(owner);
                         } else {
-                            self.instances
-                                .release_capture_on_surface(surface_id, pointer_id);
+                            // No `pointerup` reaches the widget that had it.
+                            let told = self.cancel_capture(pointer);
+                            outcome.emitted_actions.extend(told.emitted_actions);
+                            outcome.rejected_writes.extend(told.rejected_writes);
+                            outcome.write_proposals = told.write_proposals;
                         }
-                        outcome.write_proposals = self.commit_and_sync_writes();
+                        let written = self.commit_and_sync_writes();
+                        outcome.write_proposals.extend(written);
                         return Ok(outcome);
                     }
                 } else {
@@ -3712,10 +3731,16 @@ impl UnifiedUiEngine {
                     }
                     if let Some(payload) = req_drag {
                         let button = match button {
-                            // Asked for while moving.
-                            PointerButton::None => {
-                                self.held_button(pointer).unwrap_or(PointerButton::Left)
-                            }
+                            // Asked for while moving: by the first button that went down on it.
+                            PointerButton::None => self
+                                .active_press_chains
+                                .iter()
+                                .find(|((sid, pid, _), chain)| {
+                                    (*sid, *pid) == pointer && chain.contains(&inst_id)
+                                })
+                                .map(|((_, _, held), _)| *held)
+                                .or_else(|| self.held_button(pointer))
+                                .unwrap_or(PointerButton::Left),
                             pressed => pressed,
                         };
                         self.drag_candidate = Some(DragCandidate {

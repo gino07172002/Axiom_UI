@@ -406,6 +406,114 @@ Row #root:
     assert!(v > 60.0, "{v}");
 }
 
+/// Asks for a drag while moving once the right button went down on it; the left one takes the pointer.
+struct DragsLateOnRight;
+
+impl axiom_ui::WidgetPaintProvider for DragsLateOnRight {
+    fn emit_display_cmds(
+        &self,
+        _rect: Rect,
+        _props: &indexmap::IndexMap<String, axiom_ui::TypedValue>,
+        _state: &indexmap::IndexMap<String, axiom_ui::TypedValue>,
+        _out: &mut Vec<DisplayCmd>,
+    ) {
+    }
+
+    fn on_pointer_event(
+        &self,
+        ctx: &mut axiom_ui::WidgetEventCtx<'_>,
+        kind: &str,
+        button: PointerButton,
+        _x: f32,
+        _y: f32,
+    ) -> bool {
+        if kind == "pointerdown" && button == PointerButton::Left {
+            ctx.request_capture = Some(true);
+        }
+        if kind == "pointermove" && ctx.pressed && ctx.active_drag.is_none() {
+            ctx.start_drag = Some(axiom_ui::DragPayload {
+                kind: "asset".into(),
+                data: "a".into(),
+                label: "a".into(),
+            });
+        }
+        true
+    }
+}
+
+#[test]
+fn g89_a_late_drag_does_not_go_by_a_button_that_captured_meanwhile() {
+    let mut app = App::new()
+        .register_widget("DragsLate", std::sync::Arc::new(DragsLateOnRight))
+        .load_aul("use Studio\nColumn #root:\n  DragsLate #d w=200 h=100")
+        .into_headless()
+        .expect("headless");
+    app.frame(300.0, 200.0).expect("frame");
+    down(&mut app, PointerButton::Right, 30.0, 30.0);
+    down(&mut app, PointerButton::Left, 30.0, 30.0);
+    mv(&mut app, 32.0, 30.0);
+    mv(&mut app, 80.0, 30.0);
+    assert!(app.active_drag().is_some());
+    up(&mut app, PointerButton::Right, 80.0, 30.0);
+    assert!(app.active_drag().is_none());
+}
+
+#[test]
+fn g89_a_draggable_field_does_not_select_after_it_was_dropped() {
+    let aul = r#"
+use Studio
+Row #root:
+  Input #f <-> v draggable=true drag_kind="asset" w=200 h=30
+  Panel #slot hit drop_target=true drop_accept="asset" w=100 h=60
+"#;
+    for handed_over in [false, true] {
+        let mut app = App::new()
+            .load_aul(aul)
+            .state("v", "some words to select")
+            .into_headless()
+            .expect("headless");
+        app.frame(400.0, 100.0).expect("frame");
+        let slot = app.layout_rect("slot").expect("slot");
+        down(&mut app, PointerButton::Left, 20.0, 15.0);
+        mv(&mut app, 60.0, 15.0);
+        mv(&mut app, slot.x + 20.0, 20.0);
+        assert!(app.active_drag().is_some());
+        if handed_over {
+            assert!(app.session.take_active_drag(1).is_some());
+        } else {
+            up(&mut app, PointerButton::Left, slot.x + 20.0, 20.0);
+        }
+        let caret = |app: &HeadlessApp| {
+            let id = app.session.engine.instance_id_by_author("f").expect("f");
+            app.session
+                .engine
+                .instances
+                .state(&id)?
+                .get("caret")
+                .cloned()
+        };
+        let before = caret(&app);
+        down(&mut app, PointerButton::Right, 30.0, 15.0);
+        mv(&mut app, 100.0, 15.0);
+        assert_eq!(caret(&app), before, "{handed_over}");
+    }
+}
+
+#[test]
+fn g89_cancelling_one_surface_leaves_the_drag_of_another() {
+    let mut app = App::new()
+        .load_aul("use Studio\nColumn #root:\n  Box #b hit draggable=true w=200 h=100")
+        .into_headless()
+        .expect("headless");
+    app.frame(300.0, 200.0).expect("frame");
+    down(&mut app, PointerButton::Left, 30.0, 30.0);
+    mv(&mut app, 80.0, 30.0);
+    app.session.engine.cancel_surface_interactions(2);
+    assert!(app.active_drag().is_some());
+    app.session.engine.cancel_surface_interactions(1);
+    assert!(app.active_drag().is_none());
+}
+
 #[test]
 fn g89_only_the_left_button_drags_a_slider_or_a_splitter() {
     let aul = r#"
@@ -1003,8 +1111,15 @@ fn g92_a_reset_field_cannot_undo_into_the_previous_text() {
 
 #[test]
 fn g92_a_reset_goes_by_the_document_shown_now() {
+    for doc_id in ["doc_id=@doc", ""] {
+        reset_before_the_frame_that_shows_it(doc_id);
+    }
+}
+
+/// Without `doc_id` in the document the host sets it on the widget.
+fn reset_before_the_frame_that_shows_it(doc_id: &str) {
     use axiom_ui::TypedValue;
-    let aul = "use Studio\nColumn #root:\n  TextArea #f <-> v doc_id=@doc w=200 h=60";
+    let aul = format!("use Studio\nColumn #root:\n  TextArea #f <-> v {doc_id} w=200 h=60");
     let mut app = App::new()
         .load_aul(aul)
         .state("v", "")
@@ -1016,6 +1131,12 @@ fn g92_a_reset_goes_by_the_document_shown_now() {
         let tab = deps[0].as_str().unwrap_or_default();
         Ok(TypedValue::String(format!("doc-{tab}")))
     });
+    if doc_id.is_empty() {
+        let value = axiom_ui_core::PropValue::Binding("doc".into());
+        let of_field = indexmap::IndexMap::from([("doc_id".to_string(), value)]);
+        let overrides = &mut app.session.engine.instance_overrides;
+        overrides.insert("f".into(), of_field);
+    }
     app.frame(300.0, 100.0).expect("frame");
     app.click(150.0, 15.0).expect("focus");
     let open = |app: &mut HeadlessApp, tab: &str, text: &str| {

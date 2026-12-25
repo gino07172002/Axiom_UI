@@ -286,6 +286,26 @@ fn straight_edges_stay_on_whole_pixels() {
 
 /// The straight sides are where the hard-edged ones are.
 #[test]
+fn an_arc_of_more_than_one_turn_is_a_ring_and_a_bow_tie_is_seen() {
+    let mut b = Bench::new();
+    for (from, to) in [(0.0, 450.0), (90.0, -400.0)] {
+        let ring = reds(&b.draw(vec![arc(from, to, 3.0)], 1.0));
+        let inside = ring[22..42].iter().flat_map(|row| &row[22..42]);
+        assert_eq!(inside.max(), Some(&0), "{from}..{to}");
+        let whole = area(&b.draw(vec![arc(0.0, 360.0, 3.0)], 1.0));
+        let drawn = area(&b.draw(vec![arc(from, to, 3.0)], 1.0));
+        assert!((whole - drawn).abs() < 4.0, "{whole} {drawn}");
+    }
+    let bow_tie = vec![[10.0, 10.0], [50.0, 50.0], [10.0, 50.0], [50.0, 10.0]];
+    let drawn = area(&b.draw(vec![fill(Shape::polygon(bow_tie), true)], 1.0));
+    assert!(drawn > 700.0, "{drawn}");
+    // As good as nothing stays nothing.
+    let flat = vec![[10.0, 10.0], [50.0, 50.0], [30.0, 30.0]];
+    let drawn = area(&b.draw(vec![fill(Shape::polygon(flat), true)], 1.0));
+    assert_eq!(drawn, 0.0);
+}
+
+#[test]
 fn a_round_rect_keeps_its_place() {
     let mut b = Bench::new();
     for at in [10.0, 10.3, 10.5, 10.7] {

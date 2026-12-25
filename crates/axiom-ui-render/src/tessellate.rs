@@ -464,6 +464,18 @@ fn fill_outline_aa(
     let outwards = if area >= 0.0 { 1.0 } else { -1.0 };
     let area = area.abs() * 0.5;
     if area < 1e-4 {
+        // Lobes of an outline that crosses itself can cancel out: those have no outside to fade to.
+        let double_area = |t: &[usize; 3]| cross2(pts[t[0]], pts[t[1]], pts[t[2]]).abs();
+        let triangles = ear_clip_polygon(&pts);
+        if triangles.iter().map(double_area).sum::<f32>() > 1e-2 {
+            let base = verts.len() as u32;
+            verts.extend(pts.iter().map(|&pos| UiVertex {
+                pos,
+                uv: [0.0, 0.0],
+                color: rgba,
+            }));
+            indices.extend(triangles.iter().flatten().map(|&i| base + i as u32));
+        }
         return;
     }
     // Something thinner than a pixel has no solid inside: fade it by the part it covers.
@@ -871,6 +883,8 @@ pub fn tessellate_arc_stroke_aa(
         return;
     }
     let whole_turn = (end_deg - start_deg).abs() >= WHOLE_TURN;
+    // More than one turn is the same ring.
+    let end_deg = end_deg.clamp(start_deg - 360.0, start_deg + 360.0);
     let steps = 40usize;
     let pts = (0..=steps)
         .map(|i| {
