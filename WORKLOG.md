@@ -444,3 +444,27 @@ Toolchain: `rustc 1.99.1` / `cargo 1.99.1` (Windows GNU / MinGW64, caches pinned
 - **Verification Results:**
   - `.\scripts\check-deps.ps1` (0 forbidden), `cargo fmt --all` clean, `cargo clippy --workspace --all-targets --offline -- -D warnings` and `cargo clippy -p axiom-ui --no-default-features --offline -- -D warnings` (0 warnings), `D:\Axiom_UI_Samples` clippy (0 warnings) and tests (5/5).
   - `cargo test --workspace --offline`: **235/235** (new: `m12_engine_gaps` 93, `m12_antialias` 16), live `standalone_app --smoke 3` (PASS). Offscreen GPU pictures at 1.0 and 1.5 scale looked at.
+
+---
+
+## M13 — Number Fields & Focus Loss from the Engine Migration (`G-126`, `G-129`, `G-130`, `G-132`–`G-136`, 2026-12-26)
+
+- **Scope:** Second batch of gaps the Axiom editor recorded while moving off egui. The number field came first: every property panel of the editor needs it.
+- **Highlights:**
+  - **`NumberInput` (`standard_widgets.rs`):**
+    - `G-135`: the field shows what it is bound to. Before, it kept its own copy after its first use, so a value set, refused or undone by the host never showed again. A field without a binding still keeps its value itself.
+    - A drag goes on with moves that name no button (all moves of a real window), moves by the keys held at that moment (`Shift` ×0.1, `Ctrl` ×10; pressing one no longer makes the value jump) and writes what the field shows: without a `step` it is rounded to `precision`.
+    - The text is edited as in `Input`: caret, selection, copy, paste, undo, IME rect; all of it is selected at the start, and only what can be part of a number is taken. Typing on a focused field starts editing. `Enter` writes, `Escape` gives up. A text left as it was writes nothing, so looking at `1.23456` with two digits no longer makes it `1.23`.
+  - **Losing the keyboard (`pipeline.rs`):**
+    - `G-136`: `WidgetPaintProvider::on_focus_lost` (default: nothing). `NumberInput` writes there what was typed: a click elsewhere or `Tab` no longer loses it. It is called before the widget under the pointer gets its press. When the widget is disabled, or it lost the focus outside of an event (hidden, or unmounted), `ctx.disabled` is set and nothing it writes is used.
+    - What it writes and emits comes with the outcome of the event; after `UiSession::set_focus` and `open_context_menu` it is applied at once. Hosts of the engine itself find it in `commit_pending_writes` after `set_focus_by_author` and in `take_cancel_outcome`.
+  - `G-129`: after a frame that failed, `screen_rect` and the pointer go by the last good one, which is what the screen still shows.
+  - `G-130`: a widget hidden while it is dragged gets `pointercancel` with the next pointer event and no more moves.
+  - `G-126`: `TextArea` reports the IME rect at its caret, behind the text being composed.
+  - `G-132`: containers take a colour string in `border=`, as widgets do.
+  - `G-133`: a `Button` whose bound icon comes later is laid out again.
+  - `G-134`: `UiSession::open_overlays(surface)` names the popups, menus, dropdowns and menu bars that are open.
+- **Known limits:** `TextArea` with wrapped rows moves up and down by lines of the text (`G-127`); a selection dragged past the edge scrolls only while the pointer moves (`G-128`).
+- **Verification Results:**
+  - `.\scripts\check-deps.ps1` (0 forbidden), `cargo fmt --all` clean, `cargo clippy --workspace --all-targets --offline -- -D warnings` and `cargo clippy -p axiom-ui --no-default-features --offline -- -D warnings` (0 warnings), `D:\Axiom_UI_Samples` clippy (0 warnings) and tests (5/5).
+  - `cargo test --workspace --offline`: **247/247** (new: `m13_engine_gaps_2` 12; against the sources before this batch the first 11 were run and all fail), live `standalone_app --smoke 3` (PASS). GPU pictures of number fields at rest and while edited looked at.

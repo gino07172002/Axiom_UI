@@ -1905,6 +1905,137 @@ impl InputWidget {
         let next_caret = lo + clean.len();
         Self::commit_text(ctx, &prev, text, next_caret, next_caret, true);
     }
+
+    /// The text, the selection and the caret, without the frame around them.
+    fn paint_text(ctx: &WidgetPaintCtx<'_>, out: &mut Vec<DisplayCmd>) {
+        let pal = WidgetPalette::for_theme(ctx.theme);
+        let text = Self::current_text(ctx.props, ctx.state);
+        let placeholder = prop_str(ctx.props, "placeholder").unwrap_or("");
+        let (fam, size) = Self::font(ctx.props);
+        let caret = clamp_boundary(
+            &text,
+            ctx.state
+                .get("caret")
+                .and_then(TypedValue::as_f64)
+                .map(|n| n as usize)
+                .unwrap_or(text.len()),
+        );
+        let anchor = clamp_boundary(
+            &text,
+            ctx.state
+                .get("sel_anchor")
+                .and_then(TypedValue::as_f64)
+                .map(|n| n as usize)
+                .unwrap_or(caret),
+        );
+
+        let mut inner = Vec::new();
+        let baseline_y = ctx.rect.y + ctx.rect.h * 0.5;
+        let display_str = if !ctx.ime_preedit.is_empty() && ctx.focused {
+            format!("{}{}{}", &text[..caret], ctx.ime_preedit, &text[caret..])
+        } else {
+            text.clone()
+        };
+        let (scroll, caret_x) = Self::composing_caret(
+            ctx.rect,
+            ctx.props,
+            ctx.state,
+            (&text, caret),
+            if ctx.focused { ctx.ime_preedit } else { "" },
+            ctx.text_measurer,
+        );
+        let tx = ctx.rect.x + Self::PAD - scroll;
+
+        if ctx.focused && caret != anchor {
+            let (lo, hi) = (caret.min(anchor), caret.max(anchor));
+            let x0 = tx
+                + ctx
+                    .text_measurer
+                    .cursor_x_for_byte(&text, lo, fam, size, 400);
+            let x1 = tx
+                + ctx
+                    .text_measurer
+                    .cursor_x_for_byte(&text, hi, fam, size, 400);
+            push_rect(
+                &mut inner,
+                Rect::new(x0, ctx.rect.y + 4.0, (x1 - x0).max(2.0), ctx.rect.h - 8.0),
+                2.0,
+                Some(PaintFill::Solid(with_alpha(pal.accent, 105))),
+                None,
+                None,
+            );
+        }
+
+        if display_str.is_empty() {
+            push_text(
+                &mut inner,
+                placeholder,
+                tx,
+                baseline_y,
+                size,
+                400,
+                pal.text_muted,
+                TextAlign::Left,
+                None,
+                fam,
+            );
+        } else {
+            push_text(
+                &mut inner,
+                display_str.clone(),
+                tx,
+                baseline_y,
+                size,
+                400,
+                prop_color(ctx.props, "color").unwrap_or(pal.text),
+                TextAlign::Left,
+                None,
+                fam,
+            );
+        }
+
+        if ctx.focused {
+            let caret_x = tx + caret_x;
+            if !ctx.ime_preedit.is_empty() {
+                let px0 = tx
+                    + ctx
+                        .text_measurer
+                        .cursor_x_for_byte(&display_str, caret, fam, size, 400);
+                let ul_y = baseline_y + size * 0.48;
+                inner.push(DisplayCmd::DrawLine {
+                    x1: px0,
+                    y1: ul_y,
+                    x2: caret_x,
+                    y2: ul_y,
+                    stroke: StrokeStyle {
+                        color: pal.accent_hover,
+                        width: 1.5,
+                    },
+                });
+            }
+            inner.push(DisplayCmd::DrawLine {
+                x1: caret_x,
+                y1: ctx.rect.y + 5.0,
+                x2: caret_x,
+                y2: ctx.rect.bottom() - 5.0,
+                stroke: StrokeStyle {
+                    color: pal.accent_hover,
+                    width: 1.5,
+                },
+            });
+        }
+
+        out.push(DisplayCmd::Clip {
+            shape: Shape::rect(
+                ctx.rect.x + 2.0,
+                ctx.rect.y + 1.0,
+                (ctx.rect.w - 4.0).max(1.0),
+                (ctx.rect.h - 2.0).max(1.0),
+            ),
+            rule: FillRule::EvenOdd,
+            children: inner,
+        });
+    }
 }
 
 impl WidgetPaintProvider for InputWidget {
@@ -2043,132 +2174,7 @@ impl WidgetPaintProvider for InputWidget {
             None,
         );
 
-        let text = Self::current_text(ctx.props, ctx.state);
-        let placeholder = prop_str(ctx.props, "placeholder").unwrap_or("");
-        let (fam, size) = Self::font(ctx.props);
-        let caret = clamp_boundary(
-            &text,
-            ctx.state
-                .get("caret")
-                .and_then(TypedValue::as_f64)
-                .map(|n| n as usize)
-                .unwrap_or(text.len()),
-        );
-        let anchor = clamp_boundary(
-            &text,
-            ctx.state
-                .get("sel_anchor")
-                .and_then(TypedValue::as_f64)
-                .map(|n| n as usize)
-                .unwrap_or(caret),
-        );
-
-        let mut inner = Vec::new();
-        let baseline_y = ctx.rect.y + ctx.rect.h * 0.5;
-        let display_str = if !ctx.ime_preedit.is_empty() && ctx.focused {
-            format!("{}{}{}", &text[..caret], ctx.ime_preedit, &text[caret..])
-        } else {
-            text.clone()
-        };
-        let (scroll, caret_x) = Self::composing_caret(
-            ctx.rect,
-            ctx.props,
-            ctx.state,
-            (&text, caret),
-            if ctx.focused { ctx.ime_preedit } else { "" },
-            ctx.text_measurer,
-        );
-        let tx = ctx.rect.x + Self::PAD - scroll;
-
-        if ctx.focused && caret != anchor {
-            let (lo, hi) = (caret.min(anchor), caret.max(anchor));
-            let x0 = tx
-                + ctx
-                    .text_measurer
-                    .cursor_x_for_byte(&text, lo, fam, size, 400);
-            let x1 = tx
-                + ctx
-                    .text_measurer
-                    .cursor_x_for_byte(&text, hi, fam, size, 400);
-            push_rect(
-                &mut inner,
-                Rect::new(x0, ctx.rect.y + 4.0, (x1 - x0).max(2.0), ctx.rect.h - 8.0),
-                2.0,
-                Some(PaintFill::Solid(with_alpha(pal.accent, 105))),
-                None,
-                None,
-            );
-        }
-
-        if display_str.is_empty() {
-            push_text(
-                &mut inner,
-                placeholder,
-                tx,
-                baseline_y,
-                size,
-                400,
-                pal.text_muted,
-                TextAlign::Left,
-                None,
-                fam,
-            );
-        } else {
-            push_text(
-                &mut inner,
-                display_str.clone(),
-                tx,
-                baseline_y,
-                size,
-                400,
-                prop_color(ctx.props, "color").unwrap_or(pal.text),
-                TextAlign::Left,
-                None,
-                fam,
-            );
-        }
-
-        if ctx.focused {
-            let caret_x = tx + caret_x;
-            if !ctx.ime_preedit.is_empty() {
-                let px0 = tx
-                    + ctx
-                        .text_measurer
-                        .cursor_x_for_byte(&display_str, caret, fam, size, 400);
-                let ul_y = baseline_y + size * 0.48;
-                inner.push(DisplayCmd::DrawLine {
-                    x1: px0,
-                    y1: ul_y,
-                    x2: caret_x,
-                    y2: ul_y,
-                    stroke: StrokeStyle {
-                        color: pal.accent_hover,
-                        width: 1.5,
-                    },
-                });
-            }
-            inner.push(DisplayCmd::DrawLine {
-                x1: caret_x,
-                y1: ctx.rect.y + 5.0,
-                x2: caret_x,
-                y2: ctx.rect.bottom() - 5.0,
-                stroke: StrokeStyle {
-                    color: pal.accent_hover,
-                    width: 1.5,
-                },
-            });
-        }
-
-        out.push(DisplayCmd::Clip {
-            shape: Shape::rect(
-                ctx.rect.x + 2.0,
-                ctx.rect.y + 1.0,
-                (ctx.rect.w - 4.0).max(1.0),
-                (ctx.rect.h - 2.0).max(1.0),
-            ),
-            rule: FillRule::EvenOdd,
-            children: inner,
-        });
+        Self::paint_text(ctx, out);
     }
 
     fn on_pointer_event(
@@ -3379,6 +3385,39 @@ impl WidgetPaintProvider for TextAreaWidget {
         _state: &IndexMap<String, TypedValue>,
     ) -> Option<&'static str> {
         Some("text")
+    }
+
+    fn ime_cursor_area_composing(
+        &self,
+        rect: Rect,
+        props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+        measurer: &dyn TextMeasurer,
+        preedit: &str,
+    ) -> Option<Rect> {
+        let text = Self::current_text(props, state);
+        let caret = state
+            .get(&Self::caret_key(props))
+            .and_then(TypedValue::as_f64);
+        let caret = clamp_boundary(&text, caret.map_or(text.len(), |c| c as usize));
+        let mut view = TextAreaView::new(rect, props, state, &text, measurer);
+        view.compose(caret, preedit);
+        let row = view.row_of_byte(caret);
+        let x = match &view.composing {
+            Some(line) => view.x_in_line(&line.shown, line.caret + line.composed_len),
+            None => {
+                let (_, s, e, _) = view.lines[row];
+                view.x_in_line(&text[s..e], caret - s)
+            }
+        };
+        // A caret that is scrolled out of view has its window at the edge.
+        let inside = |at: f32, from: f32, len: f32| at.min(from + len).max(from);
+        Some(Rect::new(
+            inside(view.text_x() + x, rect.x, rect.w - 2.0),
+            inside(view.row_y(row), rect.y, rect.h - view.line_h),
+            2.0,
+            view.line_h,
+        ))
     }
 
     fn emit_display_cmds(
@@ -13728,50 +13767,78 @@ impl WidgetPaintProvider for DonutWidget {
 
 struct NumberInputWidget;
 
+/// What a `NumberInput` remembers while it is dragged.
+const NUMBER_DRAG: [&str; 5] = [
+    "__dragging",
+    "__drag_moved",
+    "__drag_x",
+    "__drag_raw",
+    "drag_value",
+];
+
 impl NumberInputWidget {
+    /// The bound value, except while it is dragged (as in `Slider`, `G-75`): the host may change it,
+    /// or refuse a change, at any time (`G-135`).
     fn value_of(props: &IndexMap<String, TypedValue>, state: &IndexMap<String, TypedValue>) -> f64 {
-        state
-            .get("value")
+        let dragged = state.get("drag_value");
+        (dragged.or_else(|| state.get("value")))
             .and_then(TypedValue::as_f64)
             .or_else(|| props.get("value").and_then(TypedValue::as_f64))
             .unwrap_or(0.0)
     }
 
-    fn clamp_and_snap(props: &IndexMap<String, TypedValue>, raw: f64) -> f64 {
-        let mut v = raw;
-        if let Some(step) = props.get("step").and_then(TypedValue::as_f64) {
-            if step > 0.0 {
-                v = (v / step).round() * step;
-            }
+    fn number(props: &IndexMap<String, TypedValue>, key: &str) -> Option<f64> {
+        props.get(key).and_then(TypedValue::as_f64)
+    }
+
+    fn limit(props: &IndexMap<String, TypedValue>, mut v: f64) -> f64 {
+        if let Some(min) = Self::number(props, "min").filter(|min| v < *min) {
+            v = min;
         }
-        if let Some(min) = props.get("min").and_then(TypedValue::as_f64) {
-            if v < min {
-                v = min;
-            }
+        if let Some(max) = Self::number(props, "max").filter(|max| v > *max) {
+            v = max;
         }
-        if let Some(max) = props.get("max").and_then(TypedValue::as_f64) {
-            if v > max {
-                v = max;
-            }
+        v
+    }
+
+    fn step(props: &IndexMap<String, TypedValue>) -> Option<f64> {
+        Self::number(props, "step").filter(|step| *step > 0.0)
+    }
+
+    fn clamp_and_snap(props: &IndexMap<String, TypedValue>, mut v: f64) -> f64 {
+        if let Some(step) = Self::step(props) {
+            v = (v / step).round() * step;
         }
-        if !v.is_finite() {
-            0.0
-        } else {
+        v = Self::limit(props, v);
+        if v.is_finite() {
             v
+        } else {
+            0.0
         }
     }
 
+    /// A value that was not typed: without a `step` it is what the field shows of it.
+    fn nudged(props: &IndexMap<String, TypedValue>, v: f64) -> f64 {
+        let shown = match Self::step(props) {
+            Some(_) => v,
+            None => Self::format_value(props, v).parse().unwrap_or(v),
+        };
+        Self::clamp_and_snap(props, shown)
+    }
+
     fn format_value(props: &IndexMap<String, TypedValue>, val: f64) -> String {
-        let prec = props
-            .get("precision")
-            .and_then(TypedValue::as_f64)
+        let prec = Self::number(props, "precision")
             .map(|p| (p.max(0.0) as usize).min(6))
             .unwrap_or(2);
         format!("{val:.prec$}")
     }
 
+    fn is_set(state: &IndexMap<String, TypedValue>, key: &str) -> bool {
+        state.get(key) == Some(&TypedValue::Bool(true))
+    }
+
     fn is_editing(state: &IndexMap<String, TypedValue>) -> bool {
-        matches!(state.get("editing"), Some(TypedValue::Bool(true)))
+        Self::is_set(state, "editing")
     }
 
     fn emit_commit(ctx: &mut WidgetEventCtx<'_>, final_val: f64) {
@@ -13794,6 +13861,182 @@ impl NumberInputWidget {
                 name: "number_commit".into(),
                 args: vec![ctx.author_id.to_string(), format!("{final_val}")],
             });
+        }
+    }
+
+    /// Write `v`. Only a field without a binding keeps it itself.
+    fn write(ctx: &mut WidgetEventCtx<'_>, v: f64) {
+        if ctx.bind_path.is_none() {
+            ctx.state.insert("value".into(), TypedValue::Float(v));
+        } else {
+            ctx.state.shift_remove("value");
+        }
+        ctx.propose_bind_write(TypedValue::Float(v));
+        ctx.dirty_paint = true;
+    }
+
+    fn prefix_width(props: &IndexMap<String, TypedValue>) -> Option<f32> {
+        let prefix = prop_str(props, "prefix").filter(|p| !p.is_empty())?;
+        Some((prefix.chars().count() as f32 * 8.0 + 10.0).clamp(18.0, 36.0))
+    }
+
+    fn font_size(props: &IndexMap<String, TypedValue>) -> f32 {
+        prop_f32(props, "font").unwrap_or(12.5)
+    }
+
+    /// The text field in `rect`, behind the prefix, and its properties: editing is that of `Input`.
+    fn editor(
+        rect: Rect,
+        props: &IndexMap<String, TypedValue>,
+    ) -> (Rect, IndexMap<String, TypedValue>) {
+        let prefix = Self::prefix_width(props).map_or(0.0, |w| w - 1.0);
+        let rect = Rect::new(rect.x + prefix, rect.y, (rect.w - prefix).max(1.0), rect.h);
+        let mut own = IndexMap::new();
+        own.insert(
+            "font_family".to_string(),
+            TypedValue::String("monospace".into()),
+        );
+        let size = TypedValue::Float(Self::font_size(props) as f64);
+        own.insert("font".to_string(), size);
+        if let Some(color) = props.get("color") {
+            own.insert("color".to_string(), color.clone());
+        }
+        (rect, own)
+    }
+
+    fn numeric(text: &str) -> String {
+        let fits = |c: &char| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E');
+        text.chars().filter(fits).collect()
+    }
+
+    /// Let `run` edit the text of the field.
+    fn edit(
+        ctx: &mut WidgetEventCtx<'_>,
+        run: impl FnOnce(&mut WidgetEventCtx<'_>) -> bool,
+    ) -> bool {
+        let (rect, props) = Self::editor(ctx.rect, ctx.props);
+        let clipboard = Self::numeric(ctx.clipboard_text);
+        let mut inner = WidgetEventCtx {
+            author_id: ctx.author_id,
+            kind: ctx.kind,
+            rect,
+            parent_rect: ctx.parent_rect,
+            props: &props,
+            state: &mut *ctx.state,
+            hovered: ctx.hovered,
+            pressed: ctx.pressed,
+            focused: ctx.focused,
+            disabled: ctx.disabled,
+            press_matched: ctx.press_matched,
+            modifiers: ctx.modifiers,
+            viewport: ctx.viewport,
+            bind_path: None,
+            action: None,
+            clipboard_text: &clipboard,
+            text_measurer: ctx.text_measurer,
+            active_drag: ctx.active_drag,
+            emitted_actions: Vec::new(),
+            write_proposals: Vec::new(),
+            request_capture: None,
+            clipboard_write: None,
+            request_file_dialog: None,
+            start_drag: None,
+            open_context_menu: None,
+            dirty_layout: false,
+            dirty_paint: false,
+        };
+        let handled = run(&mut inner);
+        let (capture, copied) = (inner.request_capture, inner.clipboard_write.take());
+        let paint = inner.dirty_paint;
+        ctx.request_capture = capture.or(ctx.request_capture);
+        ctx.clipboard_write = copied.or(ctx.clipboard_write.take());
+        ctx.dirty_paint |= paint;
+        handled
+    }
+
+    fn select_all(state: &mut IndexMap<String, TypedValue>) {
+        let len = state.get("text").and_then(TypedValue::as_str);
+        let len = len.map_or(0, str::len);
+        state.insert("sel_anchor".into(), TypedValue::Int(0));
+        state.insert("caret".into(), TypedValue::Int(len as i64));
+    }
+
+    /// Turn the field into a text field with all of its text selected.
+    fn start_edit(ctx: &mut WidgetEventCtx<'_>) {
+        Self::forget_edit(ctx.state);
+        let text = if prop_bool(ctx.props, "mixed").unwrap_or(false) {
+            String::new()
+        } else {
+            Self::format_value(ctx.props, Self::value_of(ctx.props, ctx.state))
+        };
+        ctx.state
+            .insert("edit_from".into(), TypedValue::String(text.clone()));
+        ctx.state.insert("text".into(), TypedValue::String(text));
+        ctx.state.insert("editing".into(), TypedValue::Bool(true));
+        Self::select_all(ctx.state);
+        ctx.dirty_paint = true;
+    }
+
+    fn forget_edit(state: &mut IndexMap<String, TypedValue>) {
+        InputWidget.reset_edit_state(&IndexMap::new(), state);
+        for key in ["editing", "edit_from", "text", "__last_prop"] {
+            state.shift_remove(key);
+        }
+    }
+
+    /// Stop editing the text. The value is written when `commit` is set and the text is another
+    /// number now: the text alone does not have all digits of the value it stands for.
+    fn end_edit(ctx: &mut WidgetEventCtx<'_>, commit: bool) {
+        if !Self::is_editing(ctx.state) {
+            return;
+        }
+        let text = |key: &str| ctx.state.get(key).and_then(TypedValue::as_str);
+        let typed = text("text").filter(|typed| commit && Some(*typed) != text("edit_from"));
+        let typed = typed.and_then(|typed| typed.trim().parse::<f64>().ok());
+        Self::forget_edit(ctx.state);
+        if let Some(v) = typed.filter(|v| v.is_finite()) {
+            let v = Self::clamp_and_snap(ctx.props, v);
+            Self::write(ctx, v);
+            Self::emit_commit(ctx, v);
+        }
+        ctx.dirty_paint = true;
+    }
+
+    fn drag_to(ctx: &mut WidgetEventCtx<'_>, x: f64) {
+        let number = |key: &str| ctx.state.get(key).and_then(TypedValue::as_f64);
+        let (last, raw) = (number("__drag_x"), number("__drag_raw"));
+        let (Some(last), Some(raw)) = (last, raw) else {
+            return;
+        };
+        if !Self::is_set(ctx.state, "__drag_moved") {
+            if (x - last).abs() <= 3.0 {
+                return;
+            }
+            ctx.state
+                .insert("__drag_moved".into(), TypedValue::Bool(true));
+        }
+        let scale = if ctx.modifiers.shift {
+            0.1
+        } else if ctx.modifiers.ctrl {
+            10.0
+        } else {
+            1.0
+        };
+        let speed = Self::number(ctx.props, "speed").unwrap_or(0.1);
+        // Each move by the keys held now: pressing one does not make the value jump.
+        let raw = Self::limit(ctx.props, raw + (x - last) * speed * scale);
+        let next = Self::nudged(ctx.props, raw);
+        for (key, value) in [("__drag_x", x), ("__drag_raw", raw), ("drag_value", next)] {
+            ctx.state.insert(key.into(), TypedValue::Float(value));
+        }
+        // Live preview: the action comes once, with the release (`C4`, `G-44`).
+        ctx.propose_bind_write(TypedValue::Float(next));
+        ctx.dirty_paint = true;
+    }
+
+    fn end_drag(state: &mut IndexMap<String, TypedValue>) {
+        for key in NUMBER_DRAG {
+            state.shift_remove(key);
         }
     }
 }
@@ -13827,6 +14070,21 @@ impl WidgetPaintProvider for NumberInputWidget {
         }
     }
 
+    fn ime_cursor_area_composing(
+        &self,
+        rect: Rect,
+        props: &IndexMap<String, TypedValue>,
+        state: &IndexMap<String, TypedValue>,
+        measurer: &dyn TextMeasurer,
+        preedit: &str,
+    ) -> Option<Rect> {
+        if !Self::is_editing(state) {
+            return None;
+        }
+        let (rect, props) = Self::editor(rect, props);
+        InputWidget.ime_cursor_area_composing(rect, &props, state, measurer, preedit)
+    }
+
     fn emit_display_cmds(
         &self,
         rect: Rect,
@@ -13856,12 +14114,10 @@ impl WidgetPaintProvider for NumberInputWidget {
     fn emit_display_cmds_ctx(&self, ctx: &WidgetPaintCtx<'_>, out: &mut Vec<DisplayCmd>) {
         let pal = WidgetPalette::for_theme(ctx.theme);
         let editing = Self::is_editing(ctx.state);
-        let dragging = matches!(ctx.state.get("__dragging"), Some(TypedValue::Bool(true)));
-        let mixed = prop_bool(ctx.props, "mixed").unwrap_or(false) && !editing && !dragging;
-        let prefix = prop_str(ctx.props, "prefix").unwrap_or("");
+        let dragging = Self::is_set(ctx.state, "__dragging");
+        let mixed = prop_bool(ctx.props, "mixed").unwrap_or(false) && !dragging;
         let unit = prop_str(ctx.props, "unit").unwrap_or("");
         let radius = prop_f32(ctx.props, "radius").unwrap_or(4.0);
-        let size = prop_f32(ctx.props, "font").unwrap_or(12.5);
 
         push_rect(
             out,
@@ -13888,8 +14144,8 @@ impl WidgetPaintProvider for NumberInputWidget {
         );
 
         let mut text_left = ctx.rect.x + 8.0;
-        if !prefix.is_empty() {
-            let pw = (prefix.chars().count() as f32 * 8.0 + 10.0).clamp(18.0, 36.0);
+        if let Some(pw) = Self::prefix_width(ctx.props) {
+            let prefix = prop_str(ctx.props, "prefix").unwrap_or("");
             let p_col = match prefix {
                 "X" | "R" => Color::rgb(218, 78, 78),
                 "Y" | "G" => Color::rgb(78, 186, 98),
@@ -13919,21 +14175,24 @@ impl WidgetPaintProvider for NumberInputWidget {
             text_left = ctx.rect.x + pw + 7.0;
         }
 
+        if editing {
+            let (rect, props) = Self::editor(ctx.rect, ctx.props);
+            let field = WidgetPaintCtx {
+                rect,
+                props: &props,
+                ..*ctx
+            };
+            InputWidget::paint_text(&field, out);
+            return;
+        }
         let val = Self::value_of(ctx.props, ctx.state);
-        let display = if editing {
-            ctx.state
-                .get("edit_buf")
-                .and_then(TypedValue::as_str)
-                .unwrap_or("")
-                .to_string()
-        } else if mixed {
+        let display = if mixed {
             "—".to_string()
         } else if unit.is_empty() {
             Self::format_value(ctx.props, val)
         } else {
             format!("{} {unit}", Self::format_value(ctx.props, val))
         };
-
         let fg = if ctx.disabled {
             pal.text_muted
         } else {
@@ -13944,31 +14203,13 @@ impl WidgetPaintProvider for NumberInputWidget {
             display.as_str(),
             text_left,
             ctx.rect.y + ctx.rect.h * 0.5,
-            size,
+            Self::font_size(ctx.props),
             500,
             fg,
             TextAlign::Left,
             Some((ctx.rect.right() - text_left - 6.0).max(12.0)),
             "monospace",
         );
-
-        if editing {
-            let cx = text_left
-                + ctx
-                    .text_measurer
-                    .measure_text(&display, "monospace", size, None)
-                    .0;
-            out.push(DisplayCmd::DrawLine {
-                x1: cx.min(ctx.rect.right() - 4.0),
-                y1: ctx.rect.y + 4.0,
-                x2: cx.min(ctx.rect.right() - 4.0),
-                y2: ctx.rect.bottom() - 4.0,
-                stroke: StrokeStyle {
-                    color: pal.accent_hover,
-                    width: 1.5,
-                },
-            });
-        }
     }
 
     fn on_pointer_event(
@@ -13977,211 +14218,141 @@ impl WidgetPaintProvider for NumberInputWidget {
         kind: &str,
         button: PointerButton,
         x: f32,
-        _y: f32,
+        y: f32,
     ) -> bool {
-        if button != PointerButton::Left {
-            return false;
-        }
+        self.on_pointer_event_with_preedit(ctx, "", kind, button, x, y)
+    }
+
+    fn on_pointer_event_with_preedit(
+        &self,
+        ctx: &mut WidgetEventCtx<'_>,
+        preedit: &str,
+        kind: &str,
+        button: PointerButton,
+        x: f32,
+        y: f32,
+    ) -> bool {
+        let left = button == PointerButton::Left;
+        let dragging = Self::is_set(ctx.state, "__dragging");
         match kind {
-            "pointerdown" => {
+            "pointerdown" if left && !Self::is_editing(ctx.state) => {
                 let cur = Self::value_of(ctx.props, ctx.state);
-                ctx.state
-                    .insert("__drag_start_x".into(), TypedValue::Float(x as f64));
-                ctx.state
-                    .insert("__drag_start_val".into(), TypedValue::Float(cur));
-                ctx.state
-                    .insert("__drag_moved".into(), TypedValue::Bool(false));
                 ctx.state
                     .insert("__dragging".into(), TypedValue::Bool(true));
+                ctx.state
+                    .insert("__drag_x".into(), TypedValue::Float(x as f64));
+                ctx.state
+                    .insert("__drag_raw".into(), TypedValue::Float(cur));
                 ctx.request_capture = Some(true);
-                true
-            }
-            "pointermove" => {
-                if !matches!(ctx.state.get("__dragging"), Some(TypedValue::Bool(true))) {
-                    return false;
-                }
-                let start_x = ctx
-                    .state
-                    .get("__drag_start_x")
-                    .and_then(TypedValue::as_f64)
-                    .unwrap_or(x as f64);
-                let dx = x as f64 - start_x;
-                let moved = matches!(ctx.state.get("__drag_moved"), Some(TypedValue::Bool(true)))
-                    || dx.abs() > 3.0;
-                if moved {
-                    ctx.state
-                        .insert("__drag_moved".into(), TypedValue::Bool(true));
-                    ctx.state.insert("editing".into(), TypedValue::Bool(false));
-                    let start_val = ctx
-                        .state
-                        .get("__drag_start_val")
-                        .and_then(TypedValue::as_f64)
-                        .unwrap_or(0.0);
-                    let speed = ctx
-                        .props
-                        .get("speed")
-                        .and_then(TypedValue::as_f64)
-                        .unwrap_or(0.1);
-                    let mult = if ctx.modifiers.shift {
-                        0.1
-                    } else if ctx.modifiers.ctrl {
-                        10.0
-                    } else {
-                        1.0
-                    };
-                    let next = Self::clamp_and_snap(ctx.props, start_val + dx * speed * mult);
-                    ctx.state.insert("value".into(), TypedValue::Float(next));
-                    // Live preview write during drag; commit action fires ONLY ONCE on pointerup (`C4`, `G-44`)!
-                    ctx.propose_bind_write(TypedValue::Float(next));
-                    ctx.dirty_paint = true;
-                }
-                true
-            }
-            "pointerup" => {
-                let was_dragging =
-                    matches!(ctx.state.get("__dragging"), Some(TypedValue::Bool(true)));
-                let moved = matches!(ctx.state.get("__drag_moved"), Some(TypedValue::Bool(true)));
-                ctx.state
-                    .insert("__dragging".into(), TypedValue::Bool(false));
-                ctx.state
-                    .insert("__drag_moved".into(), TypedValue::Bool(false));
-                ctx.request_capture = Some(false);
-                if was_dragging {
-                    if moved {
-                        let final_val = Self::value_of(ctx.props, ctx.state);
-                        Self::emit_commit(ctx, final_val);
-                    } else if ctx.press_matched {
-                        // Plain click without drag enters inline numeric text edit mode
-                        let cur = Self::value_of(ctx.props, ctx.state);
-                        ctx.state.insert("editing".into(), TypedValue::Bool(true));
-                        ctx.state
-                            .insert("pre_edit_val".into(), TypedValue::Float(cur));
-                        ctx.state.insert(
-                            "edit_buf".into(),
-                            TypedValue::String(Self::format_value(ctx.props, cur)),
-                        );
-                    }
-                    ctx.dirty_paint = true;
-                    return true;
-                }
-                false
-            }
-            "doubleclick" => {
-                let cur = Self::value_of(ctx.props, ctx.state);
-                ctx.state.insert("editing".into(), TypedValue::Bool(true));
-                ctx.state
-                    .insert("pre_edit_val".into(), TypedValue::Float(cur));
-                ctx.state.insert(
-                    "edit_buf".into(),
-                    TypedValue::String(Self::format_value(ctx.props, cur)),
-                );
                 ctx.dirty_paint = true;
                 true
             }
+            "pointermove" if dragging => {
+                Self::drag_to(ctx, x as f64);
+                true
+            }
+            "pointerup" if left && dragging => {
+                let moved = Self::is_set(ctx.state, "__drag_moved");
+                let value = Self::value_of(ctx.props, ctx.state);
+                Self::end_drag(ctx.state);
+                ctx.request_capture = Some(false);
+                if moved {
+                    if ctx.bind_path.is_none() {
+                        ctx.state.insert("value".into(), TypedValue::Float(value));
+                    }
+                    Self::emit_commit(ctx, value);
+                } else if ctx.press_matched {
+                    Self::start_edit(ctx);
+                }
+                ctx.dirty_paint = true;
+                true
+            }
+            "pointercancel" if dragging => {
+                Self::end_drag(ctx.state);
+                ctx.request_capture = Some(false);
+                ctx.dirty_paint = true;
+                true
+            }
+            "doubleclick" if left => {
+                if Self::is_editing(ctx.state) {
+                    Self::select_all(ctx.state);
+                    ctx.dirty_paint = true;
+                } else {
+                    Self::start_edit(ctx);
+                }
+                true
+            }
+            _ if Self::is_editing(ctx.state) => Self::edit(ctx, |ctx| {
+                InputWidget.on_pointer_event_with_preedit(ctx, preedit, kind, button, x, y)
+            }),
             _ => false,
         }
     }
 
-    fn on_text_input(&self, ctx: &mut WidgetEventCtx<'_>, text: &str) -> bool {
-        if !Self::is_editing(ctx.state) {
-            return false;
-        }
-        let mut buf = ctx
-            .state
-            .get("edit_buf")
-            .and_then(TypedValue::as_str)
-            .unwrap_or("")
-            .to_string();
-        for ch in text.chars() {
-            if ch.is_ascii_digit() || matches!(ch, '.' | '-' | '+' | 'e' | 'E') {
-                buf.push(ch);
-            }
-        }
-        ctx.state.insert("edit_buf".into(), TypedValue::String(buf));
-        ctx.dirty_paint = true;
+    fn owns_left_drag(&self) -> bool {
         true
     }
 
+    fn reset_edit_state(
+        &self,
+        _props: &IndexMap<String, TypedValue>,
+        state: &mut IndexMap<String, TypedValue>,
+    ) {
+        Self::forget_edit(state);
+    }
+
+    fn on_focus_lost(&self, ctx: &mut WidgetEventCtx<'_>) {
+        Self::end_edit(ctx, !ctx.disabled);
+    }
+
+    fn on_text_input(&self, ctx: &mut WidgetEventCtx<'_>, text: &str) -> bool {
+        let text = Self::numeric(text);
+        if !Self::is_editing(ctx.state) {
+            if text.is_empty() {
+                return false;
+            }
+            // Typing replaces the value.
+            Self::start_edit(ctx);
+        }
+        Self::edit(ctx, |ctx| InputWidget.on_text_input(ctx, &text))
+    }
+
     fn on_key(&self, ctx: &mut WidgetEventCtx<'_>, key: &UiKeyEvent) -> bool {
+        let name = key.key.as_str();
         if Self::is_editing(ctx.state) {
-            match key.key.as_str() {
-                "Backspace" => {
-                    let mut buf = ctx
-                        .state
-                        .get("edit_buf")
-                        .and_then(TypedValue::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    buf.pop();
-                    ctx.state.insert("edit_buf".into(), TypedValue::String(buf));
-                    ctx.dirty_paint = true;
-                    return true;
-                }
+            return match name {
                 "Enter" => {
-                    let buf = ctx
-                        .state
-                        .get("edit_buf")
-                        .and_then(TypedValue::as_str)
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
-                    ctx.state.insert("editing".into(), TypedValue::Bool(false));
-                    if let Ok(parsed) = buf.parse::<f64>() {
-                        let clamped = Self::clamp_and_snap(ctx.props, parsed);
-                        ctx.state.insert("value".into(), TypedValue::Float(clamped));
-                        ctx.propose_bind_write(TypedValue::Float(clamped));
-                        Self::emit_commit(ctx, clamped);
-                    }
-                    ctx.dirty_paint = true;
-                    return true;
+                    Self::end_edit(ctx, true);
+                    true
                 }
                 "Escape" => {
-                    ctx.state.insert("editing".into(), TypedValue::Bool(false));
-                    if let Some(prev) = ctx.state.get("pre_edit_val").and_then(TypedValue::as_f64) {
-                        ctx.state.insert("value".into(), TypedValue::Float(prev));
-                    }
-                    ctx.dirty_paint = true;
-                    return true;
+                    Self::end_edit(ctx, false);
+                    true
                 }
-                _ => {
-                    if let Some(ref t) = key.text {
-                        return self.on_text_input(ctx, t);
-                    }
-                    return false;
+                "Backspace" | "Delete" | "ArrowLeft" | "ArrowRight" | "Home" | "End" => {
+                    Self::edit(ctx, |ctx| InputWidget.on_key(ctx, key))
                 }
-            }
+                _ if key.modifiers.ctrl => Self::edit(ctx, |ctx| InputWidget.on_key(ctx, key)),
+                _ => match &key.text {
+                    Some(text) => self.on_text_input(ctx, text),
+                    None => false,
+                },
+            };
         }
-        match key.key.as_str() {
+        match name {
             "Enter" => {
-                let cur = Self::value_of(ctx.props, ctx.state);
-                ctx.state.insert("editing".into(), TypedValue::Bool(true));
-                ctx.state
-                    .insert("pre_edit_val".into(), TypedValue::Float(cur));
-                ctx.state.insert(
-                    "edit_buf".into(),
-                    TypedValue::String(Self::format_value(ctx.props, cur)),
-                );
-                ctx.dirty_paint = true;
+                Self::start_edit(ctx);
                 true
             }
             "ArrowUp" | "ArrowRight" | "ArrowDown" | "ArrowLeft" => {
-                let dir = if matches!(key.key.as_str(), "ArrowUp" | "ArrowRight") {
-                    1.0
-                } else {
-                    -1.0
-                };
-                let inc = ctx
-                    .props
-                    .get("step")
-                    .or_else(|| ctx.props.get("speed"))
-                    .and_then(TypedValue::as_f64)
+                let up = matches!(name, "ArrowUp" | "ArrowRight");
+                let step = Self::step(ctx.props)
+                    .or_else(|| Self::number(ctx.props, "speed"))
                     .unwrap_or(1.0);
                 let cur = Self::value_of(ctx.props, ctx.state);
-                let next = Self::clamp_and_snap(ctx.props, cur + dir * inc);
-                ctx.state.insert("value".into(), TypedValue::Float(next));
-                ctx.propose_bind_write(TypedValue::Float(next));
+                let next = Self::nudged(ctx.props, if up { cur + step } else { cur - step });
+                Self::write(ctx, next);
                 Self::emit_commit(ctx, next);
-                ctx.dirty_paint = true;
                 true
             }
             _ => false,

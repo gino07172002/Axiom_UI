@@ -441,6 +441,11 @@ pub trait WidgetPaintProvider: Send + Sync {
         false
     }
 
+    /// Another widget, or none, has the keyboard now. A widget that keeps what is typed to itself
+    /// writes it here. When `ctx.disabled` is set nothing it writes or emits is used: the widget is
+    /// disabled, or it was hidden and may stand for something else by now (`G-136`).
+    fn on_focus_lost(&self, _ctx: &mut WidgetEventCtx<'_>) {}
+
     /// Start editing afresh: forget undo history, selection, caret and scroll offsets, keeping the
     /// text itself. Called through [`UnifiedUiEngine::reset_edit_state`] when the host lets the same
     /// field edit something else (`G-92`).
@@ -607,6 +612,10 @@ pub struct UnifiedUiEngine {
     /// The lists of computed bindings the repeats were expanded from.
     last_computed_lists: IndexMap<String, TypedValue>,
     cancel_outcome: FrameInputOutcome,
+    /// The layout of the last good frame, while the next one is resolved.
+    good_layout: Option<LayoutOutput>,
+    /// Widgets that lost the focus and have not heard of it yet ([`Self::tell_blurred`]).
+    blurred: Vec<InstanceId>,
     borrowed_list_props: IndexMap<InstanceId, Vec<(String, String)>>,
     /// Revision snapshot `(bind_path, path_revision)` of borrowed list properties on non-fixed-box
     /// nodes so `check_borrowed_intrinsic_layout_changed` detects list edits without cloning lists.
@@ -725,6 +734,8 @@ impl UnifiedUiEngine {
             last_repeat_revs: IndexMap::new(),
             last_computed_lists: IndexMap::new(),
             cancel_outcome: FrameInputOutcome::default(),
+            blurred: Vec::new(),
+            good_layout: None,
             borrowed_list_props: IndexMap::new(),
             last_borrowed_list_revs: IndexMap::new(),
             last_borrowed_intrinsic_sizes: IndexMap::new(),
@@ -856,9 +867,127 @@ impl UnifiedUiEngine {
         self.cancel_outcome = told.after(earlier);
     }
 
+    /// Every change of the focus goes through here, so that the widget that had it hears about it.
+    fn move_focus(&mut self, to: Option<InstanceId>) -> Result<(), UiError> {
+        let before = self.instances.focus.clone();
+        self.instances.set_focus(to)?;
+        if self.instances.focus != before {
+            self.blurred.extend(before);
+        }
+        Ok(())
+    }
+
+    /// Tell the widgets that lost the focus. [`Writes::Drop`]: that was not in an event, so what they
+    /// show may have changed since, and nothing they do about it is used.
+    fn tell_blurred(&mut self, writes: Writes) {
+        for id in std::mem::take(&mut self.blurred) {
+            if self.instances.focus.as_ref() == Some(&id) {
+                continue;
+            }
+            let mut told = FrameInputOutcome::default();
+            self.call_widget(&id, writes, &mut told, |provider, ctx| {
+                provider.on_focus_lost(ctx);
+                true
+            });
+            self.keep_cancel_outcome(told);
+        }
+    }
+
+    /// Let `call` tell the widget `id` something that no pointer brought. Whether it was handled.
+    fn call_widget(
+        &mut self,
+        id: &InstanceId,
+        then: Writes,
+        outcome: &mut FrameInputOutcome,
+        call: impl FnOnce(&dyn WidgetPaintProvider, &mut WidgetEventCtx<'_>) -> bool,
+    ) -> bool {
+        let node = self
+            .id_to_node_index
+            .get(id)
+            .and_then(|path| node_at_path(&self.active_root, path))
+            .cloned();
+        let Some(node) = node else {
+            return false;
+        };
+        let Some(provider) = self.widget_registry.get(&node.kind).cloned() else {
+            return false;
+        };
+        let disabled = then == Writes::Drop || self.is_instance_disabled(id, &node);
+        let viewport = self
+            .last_viewport
+            .unwrap_or(Rect::new(0.0, 0.0, 1280.0, 720.0));
+        let rect = self
+            .screen_rect_for_instance(id)
+            .or_else(|| self.layout.rects.get(&id.author_id).copied())
+            .unwrap_or_default();
+        let parent_rect = self.parent_rect_for(id, viewport);
+        let mut props = self
+            .resolved_props
+            .get_mut(id)
+            .map(std::mem::take)
+            .unwrap_or_default();
+        let swapped_lists = self.swap_in_borrowed_lists(id, &mut props);
+        let clipboard = self.clipboard_text.clone();
+        let measurer = Arc::clone(&self.text_measurer);
+        let mut state = self.instances.state(id).cloned().unwrap_or_default();
+        let mut ctx = WidgetEventCtx {
+            author_id: &id.author_id,
+            kind: &node.kind,
+            rect,
+            parent_rect,
+            props: &props,
+            state: &mut state,
+            hovered: self.hovered.contains(id),
+            pressed: self.pressed.contains(id),
+            focused: self.instances.focus.as_ref() == Some(id),
+            disabled,
+            press_matched: false,
+            modifiers: self.current_modifiers,
+            viewport,
+            bind_path: node.bind.as_deref(),
+            action: node.action.as_ref(),
+            clipboard_text: &clipboard,
+            text_measurer: measurer.as_ref(),
+            active_drag: None,
+            emitted_actions: Vec::new(),
+            write_proposals: Vec::new(),
+            request_capture: None,
+            clipboard_write: None,
+            request_file_dialog: None,
+            start_drag: None,
+            open_context_menu: None,
+            dirty_layout: false,
+            dirty_paint: false,
+        };
+        let handled = call(provider.as_ref(), &mut ctx);
+        if disabled {
+            ctx.emitted_actions.clear();
+            ctx.write_proposals.clear();
+        }
+        let (mut actions, mut writes) = (Vec::new(), Vec::new());
+        self.apply_widget_event_side_effects(1, 0, id, ctx, &mut actions, &mut writes, outcome);
+        self.swap_out_borrowed_lists(swapped_lists, &mut props);
+        if let Some(slot) = self.resolved_props.get_mut(id) {
+            *slot = props;
+        }
+        if let Some(live) = self.instances.nodes.get_mut(id) {
+            live.state = state;
+        }
+        outcome.emitted_actions.extend(actions);
+        for (path, value) in writes {
+            if let Err(err) = self.reactive.request_write(&path, value) {
+                outcome.rejected_writes.push((path, err.to_string()));
+            }
+        }
+        if then == Writes::Commit {
+            outcome.write_proposals = self.commit_and_sync_writes();
+        }
+        handled
+    }
+
     /// What widgets did when [`Self::cancel_surface_interactions`] or [`Self::take_active_drag`]
-    /// took the pointer away from them, for the host to apply like the outcome of a pointer event.
-    /// When nobody asks, the outcome of the next pointer event has it.
+    /// took the pointer away from them, or when the host moved the focus, for the host to apply like
+    /// the outcome of a pointer event. When nobody asks, the outcome of the next event has it.
     pub fn take_cancel_outcome(&mut self) -> FrameInputOutcome {
         std::mem::take(&mut self.cancel_outcome)
     }
@@ -1088,7 +1217,8 @@ impl UnifiedUiEngine {
                 self.overlay_restore_focus_stack
                     .push((id.clone(), self.instances.focus.clone()));
             }
-            let _ = self.instances.set_focus(Some(id));
+            let _ = self.move_focus(Some(id));
+            self.tell_blurred(Writes::Commit);
             self.dirty_paint = true;
             return true;
         }
@@ -1515,10 +1645,10 @@ impl UnifiedUiEngine {
         if cur_in_closed || self.instances.focus.is_none() {
             match prev_opt {
                 Some(prev) if self.can_accept_focus(&prev) => {
-                    let _ = self.instances.set_focus(Some(prev));
+                    let _ = self.move_focus(Some(prev));
                 }
                 _ => {
-                    let _ = self.instances.set_focus(None);
+                    let _ = self.move_focus(None);
                 }
             }
             self.dirty_paint = true;
@@ -1568,7 +1698,7 @@ impl UnifiedUiEngine {
             let valid_prev = saved.into_iter().rev().find_map(|(_, prev_opt)| {
                 prev_opt.filter(|prev| self.can_accept_focus(prev) && !is_inside_dismissed(prev))
             });
-            let _ = self.instances.set_focus(valid_prev);
+            let _ = self.move_focus(valid_prev);
         }
     }
 
@@ -1656,6 +1786,33 @@ impl UnifiedUiEngine {
         true
     }
 
+    /// Whether `node` is a popup, menu, dropdown or menu bar that has something open over the rest.
+    fn has_open_overlay(&self, id: &InstanceId, node: &IrNode) -> bool {
+        match node.kind.as_str() {
+            "Popup" => self.overlay_can_open(id) && self.is_popup_open(id),
+            "ContextMenu" | "Menu" | "ComboBox" | "ColorPicker" => {
+                self.overlay_can_open(id) && self.is_context_menu_open(id)
+            }
+            // The title stays marked after its menu was closed.
+            "MenuBar" => self.instances.state(id).is_some_and(|state| {
+                state.contains_key("open_menu")
+                    && state.get("menu_open") != Some(&TypedValue::Bool(false))
+            }),
+            _ => false,
+        }
+    }
+
+    /// Author IDs of the visible popups, menus, dropdowns and menu bars that are open, in document
+    /// order (`G-134`).
+    pub fn open_overlays(&self) -> Vec<String> {
+        let open = |(id, path): (&InstanceId, &Vec<usize>)| {
+            let node = node_at_path(&self.active_root, path)?;
+            (self.has_open_overlay(id, node) && self.is_node_visible_in_tree(id))
+                .then(|| id.author_id.clone())
+        };
+        self.id_to_node_index.iter().filter_map(open).collect()
+    }
+
     /// Close all currently open popups, context menus, combobox dropdowns, and menu bar dropdowns (`C7`, `N9`).
     ///
     /// Explicit host dismissal also clears stale `open=true` state on currently hidden overlays
@@ -1694,12 +1851,7 @@ impl UnifiedUiEngine {
                     Some(TypedValue::Bool(true))
                 );
                 let is_open_now = if is_visible {
-                    self.overlay_can_open(inst_id)
-                        && if kind == "Popup" {
-                            self.is_popup_open(inst_id)
-                        } else {
-                            self.is_context_menu_open(inst_id)
-                        }
+                    self.has_open_overlay(inst_id, node)
                 } else if include_hidden {
                     explicit_state_open
                         || (Self::menu_open_bind_path(node).is_some()
@@ -1722,16 +1874,13 @@ impl UnifiedUiEngine {
                         },
                     });
                 }
-            } else if kind == "MenuBar" && (is_visible || include_hidden) {
-                let mb_open = self.instances.state(inst_id).is_some_and(|st| {
-                    st.get("open_menu").is_some()
-                        || matches!(st.get("menu_open"), Some(TypedValue::Bool(true)))
+            } else if kind == "MenuBar"
+                && (is_visible || include_hidden)
+                && self.has_open_overlay(inst_id, node)
+            {
+                pending.push(PendingOverlayClose::MenuBar {
+                    inst_id: inst_id.clone(),
                 });
-                if mb_open {
-                    pending.push(PendingOverlayClose::MenuBar {
-                        inst_id: inst_id.clone(),
-                    });
-                }
             }
         }
         if pending.is_empty() {
@@ -2656,6 +2805,15 @@ struct PaintLayerBuffers {
     drop_hits: Vec<HitNode>,
 }
 
+/// What becomes of what a widget writes when it is told something outside of its own events.
+#[derive(Clone, Copy, PartialEq)]
+enum Writes {
+    Commit,
+    /// For the host to commit ([`UnifiedUiEngine::commit_pending_writes`]).
+    Queue,
+    Drop,
+}
+
 struct BorrowedListRestore {
     prop_k: String,
     /// `Some((bind_path, from_pending))` when this entry moved the list out of `pending` or `pool`;
@@ -2864,6 +3022,9 @@ impl UnifiedUiEngine {
         );
         let events = self.instances.reconcile(&spec)?;
         for ev in &events {
+            if let LifecycleEvent::Blur { id } = ev {
+                self.blurred.push(id.clone());
+            }
             if let LifecycleEvent::Unmount { id } = ev {
                 self.animations.on_unmount(&id.author_id);
                 self.hovered.shift_remove(id);
@@ -2925,14 +3086,20 @@ impl UnifiedUiEngine {
         color_profile: ColorProfile,
         measurer: &dyn TextMeasurer,
     ) -> Result<&DisplayList, UiError> {
-        if let Err(e) = self.resolve_cached_frame(
+        let resolved = self.resolve_cached_frame(
             viewport,
             ui_unscaled_dt_ms,
             game_sim_dt_ms,
             color_profile,
             measurer,
-        ) {
-            // The layout may already belong to the frame that failed: never reuse it (`G-94`).
+        );
+        let good_layout = self.good_layout.take();
+        if let Err(e) = resolved {
+            // What is on the screen is still the last good frame: the pointer goes by that one
+            // (`G-129`), and the next frame is laid out anew (`G-94`).
+            if let Some(layout) = good_layout {
+                self.layout = layout;
+            }
             self.dirty_layout = true;
             return Err(e);
         }
@@ -2951,6 +3118,9 @@ impl UnifiedUiEngine {
         measurer: &dyn TextMeasurer,
     ) -> Result<(), UiError> {
         self.counters.total_frames += 1;
+        if !self.blurred.is_empty() {
+            self.tell_blurred(Writes::Drop);
+        }
 
         let anim_was_active = self.animations.active_count() > 0;
         if anim_was_active {
@@ -3034,7 +3204,8 @@ impl UnifiedUiEngine {
                 &mut borrowed_pool,
             );
             *self.reactive.inputs_mut() = borrowed_pool;
-            self.layout = compute_layout(&layout_root, viewport, &self.layout_registry, measurer)?;
+            let layout = compute_layout(&layout_root, viewport, &self.layout_registry, measurer)?;
+            self.good_layout = Some(std::mem::replace(&mut self.layout, layout));
             self.counters.layout_passes += 1;
         }
         // Apply container widget child layout overrides (`Dock`, `FloatingWindow`, `Popup`) and refresh metadata (`C6`, `N5`, `N6`, `N9`).
@@ -3143,12 +3314,12 @@ impl UnifiedUiEngine {
         let mut all_drop_hits = bg.drop_hits;
         all_drop_hits.extend(normal.drop_hits);
         all_drop_hits.extend(overlay.drop_hits);
+        dl.validate()?;
         self.hit_tree = all_hits;
         self.query_hit_tree = all_query_hits;
         self.drop_hit_tree = all_drop_hits;
         self.has_time_materials = uses_time_materials;
         self.has_spinners = has_spinners;
-        dl.validate()?;
 
         self.counters.paint_passes += 1;
         self.dirty_layout = false;
@@ -3193,8 +3364,10 @@ impl UnifiedUiEngine {
         y: f32,
         now_ms: u64,
     ) -> Result<FrameInputOutcome, UiError> {
+        self.tell_blurred(Writes::Drop);
         let outcome =
             self.pointer_event_inner(surface_id, pointer_id, kind, button, x, y, now_ms)?;
+        self.tell_blurred(Writes::Commit);
         Ok(outcome.after(self.take_cancel_outcome()))
     }
 
@@ -3220,6 +3393,16 @@ impl UnifiedUiEngine {
             .instances
             .capture_owner(surface_id, pointer_id)
             .cloned();
+        // A widget that was hidden while it was dragged learns that this is over (`G-130`).
+        let hidden = |id: &InstanceId| !self.is_node_visible_in_tree(id);
+        let captured_before =
+            if kind != "pointercancel" && captured_before.as_ref().is_some_and(hidden) {
+                let told = self.cancel_capture(pointer);
+                self.keep_cancel_outcome(told);
+                None
+            } else {
+                captured_before
+            };
         if captured_before.is_none() {
             self.capture_buttons.shift_remove(&pointer);
         }
@@ -3532,10 +3715,11 @@ impl UnifiedUiEngine {
                     self.dirty_paint = true;
                 }
                 if self.instances.focus.is_some() || self.focus_visible {
-                    let _ = self.instances.set_focus(None);
+                    let _ = self.move_focus(None);
                     self.focus_visible = false;
                     self.dirty_paint = true;
                 }
+                self.tell_blurred(Writes::Commit);
             } else if kind == "pointerup" || kind == "pointercancel" {
                 self.clear_pressed(pointer);
                 self.instances
@@ -3600,10 +3784,12 @@ impl UnifiedUiEngine {
                     Some(TypedValue::Bool(false))
                 );
                 if target_focusable {
-                    let _ = self.instances.set_focus(Some(target.clone()));
+                    let _ = self.move_focus(Some(target.clone()));
                 } else {
-                    let _ = self.instances.set_focus(None);
+                    let _ = self.move_focus(None);
                 }
+                // Before the widget under the pointer sees the press: it may go by what this writes.
+                self.tell_blurred(Writes::Commit);
                 // Pointer click never turns on keyboard `:focus-visible` ring (`G-16`, `M10a`)
                 self.focus_visible = false;
                 self.dirty_paint = true;
@@ -4353,6 +4539,13 @@ impl UnifiedUiEngine {
 
     /// Keyboard event routing to focused widget + `Tab` / `Shift+Tab` focus traversal + fallback actions (`M8.1`, `N14`).
     pub fn key_event(&mut self, key: &UiKeyEvent) -> Result<FrameInputOutcome, UiError> {
+        self.tell_blurred(Writes::Drop);
+        let outcome = self.key_event_inner(key)?;
+        self.tell_blurred(Writes::Commit);
+        Ok(outcome.after(self.take_cancel_outcome()))
+    }
+
+    fn key_event_inner(&mut self, key: &UiKeyEvent) -> Result<FrameInputOutcome, UiError> {
         let mut outcome = FrameInputOutcome::default();
         self.current_modifiers = key.modifiers;
         let focused_captures_modifiers = self
@@ -4380,6 +4573,8 @@ impl UnifiedUiEngine {
                 return Ok(outcome);
             }
             if self.close_overlays_inner(false) {
+                // Escape gives up what was typed in there.
+                self.tell_blurred(Writes::Drop);
                 outcome.consumed = true;
                 outcome.write_proposals = self.commit_and_sync_writes();
                 return Ok(outcome);
@@ -4560,87 +4755,12 @@ impl UnifiedUiEngine {
             return Ok(outcome);
         }
 
-        let mut staged_actions = Vec::new();
-        let mut staged_writes = Vec::new();
-        let viewport = self
-            .last_viewport
-            .unwrap_or(Rect::new(0.0, 0.0, 1280.0, 720.0));
-
-        if let Some(provider) = self.widget_registry.get(&ir_node.kind).cloned() {
-            let rect = self
-                .screen_rect_for_instance(&focused_id)
-                .or_else(|| self.layout.rects.get(&focused_id.author_id).copied())
-                .unwrap_or_default();
-            let parent_rect = self.parent_rect_for(&focused_id, viewport);
-            let mut props = self
-                .resolved_props
-                .get_mut(&focused_id)
-                .map(std::mem::take)
-                .unwrap_or_default();
-            let swapped_lists = self.swap_in_borrowed_lists(&focused_id, &mut props);
-            let clip_copy = self.clipboard_text.clone();
-            let measurer = Arc::clone(&self.text_measurer);
-            let mut state_buf = self
-                .instances
-                .state(&focused_id)
-                .cloned()
-                .unwrap_or_default();
-            let mut wctx = WidgetEventCtx {
-                author_id: &focused_id.author_id,
-                kind: &ir_node.kind,
-                rect,
-                parent_rect,
-                props: &props,
-                state: &mut state_buf,
-                hovered: self.hovered.contains(&focused_id),
-                pressed: self.pressed.contains(&focused_id),
-                focused: true,
-                disabled: false,
-                press_matched: false,
-                modifiers: self.current_modifiers,
-                viewport,
-                bind_path: ir_node.bind.as_deref(),
-                action: ir_node.action.as_ref(),
-                clipboard_text: &clip_copy,
-                text_measurer: measurer.as_ref(),
-                active_drag: None,
-                emitted_actions: Vec::new(),
-                write_proposals: Vec::new(),
-                request_capture: None,
-                clipboard_write: None,
-                request_file_dialog: None,
-                start_drag: None,
-                open_context_menu: None,
-                dirty_layout: false,
-                dirty_paint: false,
-            };
-            let handled = provider.on_text_input(&mut wctx, text);
-            self.apply_widget_event_side_effects(
-                1,
-                0,
-                &focused_id,
-                wctx,
-                &mut staged_actions,
-                &mut staged_writes,
-                &mut outcome,
-            );
-            self.swap_out_borrowed_lists(swapped_lists, &mut props);
-            if let Some(slot) = self.resolved_props.get_mut(&focused_id) {
-                *slot = props;
-            }
-            if let Some(live) = self.instances.nodes.get_mut(&focused_id) {
-                live.state = state_buf;
-            }
-            outcome.consumed = handled;
-        }
-
-        outcome.emitted_actions.extend(staged_actions);
-        for (path, tv) in staged_writes {
-            if let Err(err) = self.reactive.request_write(&path, tv) {
-                outcome.rejected_writes.push((path, err.to_string()));
-            }
-        }
-        outcome.write_proposals = self.commit_and_sync_writes();
+        outcome.consumed = self.call_widget(
+            &focused_id,
+            Writes::Commit,
+            &mut outcome,
+            |provider, ctx| provider.on_text_input(ctx, text),
+        );
         Ok(outcome)
     }
 
@@ -4756,8 +4876,8 @@ impl UnifiedUiEngine {
 
     /// Programmatically set or clear focus by author ID (`N8`, `M10a`).
     ///
-    /// Leaves any menu-dismissal `open=@!path` write queued on `self.reactive` so direct-engine
-    /// hosts can drain it via [`Self::commit_pending_writes`] without silently dropping it.
+    /// Leaves any menu-dismissal `open=@!path` write, and what the widget writes that had the focus,
+    /// queued on `self.reactive` so direct-engine hosts can drain it via [`Self::commit_pending_writes`] without silently dropping it.
     pub fn set_focus_by_author(&mut self, author_id: Option<&str>, focus_visible: bool) -> bool {
         self.set_focus_by_author_inner(author_id, focus_visible, false)
             .0
@@ -4779,6 +4899,11 @@ impl UnifiedUiEngine {
         focus_visible: bool,
         commit_writes: bool,
     ) -> (bool, Vec<crate::runtime::HostWriteCommand>) {
+        let then = if commit_writes {
+            Writes::Commit
+        } else {
+            Writes::Queue
+        };
         match author_id {
             None => {
                 let mut writes = Vec::new();
@@ -4797,7 +4922,8 @@ impl UnifiedUiEngine {
                     }
                 }
                 let changed = self.instances.focus.is_some() || self.focus_visible;
-                let _ = self.instances.set_focus(None);
+                let _ = self.move_focus(None);
+                self.tell_blurred(then);
                 self.focus_visible = false;
                 if changed {
                     self.dirty_paint = true;
@@ -4814,7 +4940,7 @@ impl UnifiedUiEngine {
                 let prev_focus = self.instances.focus.clone();
                 // Validate and apply focus transfer BEFORE dismissing any previously focused
                 // context menu so an invalid/hidden target leaves the menu open and unchanged.
-                if self.instances.set_focus(Some(id.clone())).is_err() {
+                if self.move_focus(Some(id.clone())).is_err() {
                     return (false, Vec::new());
                 }
                 let mut writes = Vec::new();
@@ -4834,6 +4960,7 @@ impl UnifiedUiEngine {
                         }
                     }
                 }
+                self.tell_blurred(then);
                 self.focus_visible = focus_visible;
                 self.dirty_paint = true;
                 (true, writes)
@@ -5063,9 +5190,7 @@ impl UnifiedUiEngine {
             None if reverse => visible_focusable.len() - 1,
             None => 0,
         };
-        let _ = self
-            .instances
-            .set_focus(Some(visible_focusable[next].clone()));
+        let _ = self.move_focus(Some(visible_focusable[next].clone()));
         self.focus_visible = true;
         self.dirty_paint = true;
     }
@@ -6093,16 +6218,16 @@ impl UnifiedUiEngine {
                     .get("border")
                     .or_else(|| props.get("border_color"))
                     .and_then(|v| match v {
-                        TypedValue::Color(c) => {
-                            let w = prop_f32(props, "stroke_width")
-                                .or_else(|| prop_f32(props, "border_width"))
-                                .unwrap_or(1.0);
-                            Some(StrokeStyle {
-                                color: *c,
-                                width: w,
-                            })
-                        }
+                        TypedValue::Color(c) => Some(*c),
+                        // As the widgets read it: `border` also takes the names of styles.
+                        TypedValue::String(s) => Color::parse(s).ok(),
                         _ => None,
+                    })
+                    .map(|color| StrokeStyle {
+                        color,
+                        width: prop_f32(props, "stroke_width")
+                            .or_else(|| prop_f32(props, "border_width"))
+                            .unwrap_or(1.0),
                     });
                 let shadow_blur = prop_f32(props, "shadow_blur")
                     .unwrap_or(0.0)
@@ -8083,6 +8208,12 @@ const LAYOUT_KEYS: &[&str] = &[
     "direction",
     "tabs",
     "options",
+    "icon",
+    "icon_texture",
+    "icon_size",
+    "right_icon",
+    "right_icon_texture",
+    "right_icon_size",
 ];
 
 fn is_explicit_fixed_dim(v: Option<&TypedValue>) -> bool {

@@ -1701,9 +1701,11 @@ impl UiSession {
         author_id: Option<&str>,
         focus_visible: bool,
     ) -> bool {
-        let (ok, writes) = self
-            .ensure_surface_engine(surface_id)
-            .set_focus_by_author_with_writes(author_id, focus_visible);
+        let engine = self.ensure_surface_engine(surface_id);
+        let (ok, writes) = engine.set_focus_by_author_with_writes(author_id, focus_visible);
+        // What the widget did that had the focus.
+        let told = engine.take_cancel_outcome();
+        self.process_input_outcome(&told);
         if !writes.is_empty() {
             let outcome = FrameInputOutcome {
                 write_proposals: writes,
@@ -1831,8 +1833,17 @@ impl UiSession {
 
     /// Programmatically open a `ContextMenu` or `Popup` by author ID at `(x, y)` (`C7`, `N9`).
     pub fn open_context_menu(&mut self, surface_id: u64, author_id: &str, x: f32, y: f32) -> bool {
-        self.ensure_surface_engine(surface_id)
-            .open_context_menu(author_id, x, y)
+        let engine = self.ensure_surface_engine(surface_id);
+        let ok = engine.open_context_menu(author_id, x, y);
+        let told = engine.take_cancel_outcome();
+        self.process_input_outcome(&told);
+        ok
+    }
+
+    /// Author IDs of the popups, menus, dropdowns and menu bars that are open on `surface_id`, in
+    /// document order (`G-134`).
+    pub fn open_overlays(&self, surface_id: u64) -> Vec<String> {
+        self.engine_for_surface(surface_id).open_overlays()
     }
 
     /// Close all open popups, context menus, combobox dropdowns, and menu bar dropdowns (`C7`, `N9`).
